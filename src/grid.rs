@@ -231,6 +231,23 @@ fn tile(s: &State, i: usize, width: f32, height: f32, scale: f32) -> El {
     let mut thumb = thumbnail(s, file, side * scale, false)
         .size(side, side)
         .shrink_by(0.0);
+    if let Some(change) = s.git.change_for(&file.path) {
+        let letter = match change {
+            crate::git::Change::Modified => "M",
+            crate::git::Change::New => "N",
+            crate::git::Change::Conflicted => "!",
+        };
+        thumb = thumb.child(
+            text(letter.to_owned())
+                .pin(Some(theme::GAP_TIGHT), None, None, Some(theme::GAP_TIGHT))
+                .px(theme::GAP_TIGHT)
+                .radius(theme::RADIUS)
+                .fill(theme::panel())
+                .font(theme::CAPTION)
+                .color(theme::accent_hover())
+                .help(change.words().to_owned()),
+        );
+    }
     if file.missing {
         thumb = thumb.opacity(theme::FADED);
     }

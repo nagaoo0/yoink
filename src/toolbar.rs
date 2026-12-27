@@ -333,7 +333,7 @@ fn chip_label(label: &'static str, on: bool, empty: bool) -> El {
 }
 
 pub fn filters(s: &State, kit: &Kit, layer: &mut Vec<El>) -> El {
-    let any = s.filtered();
+    let any = s.filtered() || s.git_filter.is_some();
     let mut bar = row()
         .w_full()
         .min_h(theme::FILTERS_H)
@@ -376,6 +376,24 @@ pub fn filters(s: &State, kit: &Kit, layer: &mut Vec<El>) -> El {
         );
     }
     bar = bar.child(extensions::filter(s, kit, layer));
+    if !s.git.repos.is_empty() {
+        for (change, key, label) in [
+            (crate::git::Change::Modified, "git-changed", "Changed"),
+            (crate::git::Change::New, "git-new", "New"),
+            (
+                crate::git::Change::Conflicted,
+                "git-conflicted",
+                "Conflicted",
+            ),
+        ] {
+            let on = s.git_filter == Some(change);
+            bar = bar.child(
+                chip(key.into(), label, on)
+                    .child(chip_label(label, on, false))
+                    .on_press(move |s: &mut State| s.toggle_git_filter(change)),
+            );
+        }
+    }
     for name in &s.tagged {
         let tag = name.clone();
         let remove = format!("Remove tag filter {name}");

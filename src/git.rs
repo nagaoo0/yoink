@@ -120,6 +120,10 @@ impl Git {
         changed
     }
 
+    pub fn change_for(&self, path: &str) -> Option<Change> {
+        self.info(path).and_then(|(_, change)| change)
+    }
+
     /// the repo a path is in, and what git says about the file
     pub fn info(&self, path: &str) -> Option<(&Repo, Option<Change>)> {
         let lower = path.replace('/', "\\").to_lowercase();

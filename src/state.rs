@@ -121,6 +121,8 @@ pub struct State {
     /// height of the preview at the top of the details panel, changed by dragging its edge
     pub preview_h: f32,
     pub git: crate::git::Git,
+    /// show only files git reports with this state
+    pub git_filter: Option<crate::git::Change>,
     agent: Option<crate::agent::AgentLink>,
     updates: Option<Receiver<Update>>,
     // wakes the window when a background check, like the AI connection test, has news
@@ -177,6 +179,7 @@ impl Default for State {
             queued_open: false,
             preview_h: theme::PREVIEW_H,
             git: crate::git::Git::default(),
+            git_filter: None,
             agent: None,
             updates: None,
             waker: None,
@@ -260,7 +263,11 @@ impl State {
                 self.apply(update);
             }
         }
-        changed |= self.git.poll();
+        let git_changed = self.git.poll();
+        changed |= git_changed;
+        if git_changed && self.git_filter.is_some() {
+            self.search();
+        }
         if library_changed && !self.git.repos.is_empty() {
             self.git.refresh();
         }
@@ -315,7 +322,11 @@ impl State {
     }
 
     pub fn show(&mut self, hits: Hits) {
-        self.hits = hits.files;
+        let mut files = hits.files;
+        if let Some(wanted) = self.git_filter {
+            files.retain(|f| self.git.change_for(&f.path) == Some(wanted));
+        }
+        self.hits = files;
         self.counts = hits.counts;
         self.views.extensions.counts = hits.extensions;
         self.hits_version += 1;
@@ -460,6 +471,12 @@ impl State {
         self.chips = [false; CHIPS.len()];
         self.tagged.clear();
         self.views.extensions.on.clear();
+        self.git_filter = None;
+        self.query_changed();
+    }
+
+    pub fn toggle_git_filter(&mut self, change: crate::git::Change) {
+        self.git_filter = (self.git_filter != Some(change)).then_some(change);
         self.query_changed();
     }
 
