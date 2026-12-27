@@ -34,6 +34,28 @@ impl State {
         }
     }
 
+    pub fn clear_queued(&mut self) {
+        let paths: Vec<String> = self.lists.queued.iter().map(|q| q.path.clone()).collect();
+        if paths.is_empty() {
+            return;
+        }
+        if let Some(indexer) = &self.indexer
+            && let Err(e) = indexer
+                .agent_handle()
+                .queue_delete(paths, String::new(), true)
+        {
+            self.error = Some(e);
+        }
+    }
+
+    pub fn clear_thumbnail_cache(&mut self) {
+        if let Some(thumbs) = &self.thumbs
+            && let Err(e) = thumbs.clear_cache()
+        {
+            self.error = Some(e);
+        }
+    }
+
     pub fn delete_queued(&mut self, path: &str) {
         if self.settings.max_delete_mb > 0 {
             let limit = self.settings.max_delete_mb.saturating_mul(1024 * 1024);

@@ -5,6 +5,7 @@ Rules:
 - use only tags from the vocabulary list;
 - pick the few that clearly fit, not every loose association;
 - a word in the path is good evidence, a word in the parent folder is weaker;
-- texture map names like _normal or _roughness mean the file is a texture, not a style;
+- texture map names like _normal or _roughness mean the file is a texture map, not a style;
+- documents, manuals and tutorials are not props, models or textures;
 - if nothing clearly applies, return an empty list.
 Answer with JSON only: {"tags": ["wood", "prop"]}.

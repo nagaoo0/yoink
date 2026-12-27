@@ -16,6 +16,8 @@ pub const DEFAULT_HOST: &str = OLLAMA_HOST;
 pub const DEFAULT_MODEL: &str = "qwen3:8b";
 /// the instructions sent to the model; `{max_tags}` is replaced by the limit
 pub const DEFAULT_RULES: &str = include_str!("../scripts/tag_rules.txt");
+/// automatic rules that need no model; run before any model pass
+pub const DEFAULT_AUTO_RULES: &str = include_str!("../scripts/tag_auto_rules.txt");
 /// one tag per line, optionally `tag = alias, alias`
 pub const DEFAULT_VOCAB: &str = include_str!("../scripts/tag_vocab.txt");
 
@@ -109,7 +111,14 @@ pub struct TagRules {
     /// also suggest tags for files that already have some
     pub include_tagged: bool,
     pub rules: String,
+    /// deterministic rules matched against names, folders, types and linked files; empty is off
+    #[serde(default = "default_auto_rules")]
+    pub auto_rules: String,
     pub vocab: String,
+}
+
+fn default_auto_rules() -> String {
+    DEFAULT_AUTO_RULES.into()
 }
 
 impl Default for TagRules {
@@ -118,6 +127,7 @@ impl Default for TagRules {
             max_tags: 5,
             include_tagged: false,
             rules: DEFAULT_RULES.into(),
+            auto_rules: DEFAULT_AUTO_RULES.into(),
             vocab: DEFAULT_VOCAB.into(),
         }
     }
@@ -276,6 +286,16 @@ impl Tagging {
         if self.tags.rules.trim().is_empty() {
             return Err("Write the rules the model should follow, or restore the defaults.".into());
         }
+        let auto = self
+            .tags
+            .auto_rules
+            .replace("\r\n", "\n")
+            .replace('\r', "\n");
+        self.tags.auto_rules = if auto.trim().is_empty() {
+            String::new()
+        } else {
+            format!("{}\n", auto.trim_end())
+        };
         let (vocab, entries) = normalize_vocab(&self.tags.vocab)?;
         if entries.is_empty() {
             return Err("Add at least one tag to the vocabulary.".into());
@@ -439,7 +459,34 @@ mod tests {
                 .any(|e| e.tag == "wood" && e.aliases.contains(&"timber".into()))
         );
         assert!(tagging.tags.rules.contains("{max_tags}"));
+        assert!(
+            tagging.tags.auto_rules.contains("folder: kitbash")
+                && tagging.tags.auto_rules.contains("=> kitbash")
+        );
+        // the file may have CRLF line endings in a Windows checkout; tidy writes LF
+        let expected = format!("{}\n", DEFAULT_AUTO_RULES.replace("\r\n", "\n").trim_end());
+        assert_eq!(tagging.tags.auto_rules, expected);
         assert_eq!(tagging.ai.host, DEFAULT_HOST);
+    }
+
+    #[test]
+    fn old_settings_without_automatic_rules_get_the_built_in_ones() {
+        // tagging.json written before automatic rules existed still gets them
+        let old: Tagging = serde_json::from_str(r#"{"tags": {"max_tags": 7}}"#).unwrap();
+        assert_eq!(old.tags.max_tags, 7);
+        assert_eq!(old.tags.auto_rules, DEFAULT_AUTO_RULES);
+        assert!(old.tags.rules.contains("{max_tags}"));
+        // an empty list is a choice, not a missing field: it turns automatic rules off
+        let off: Tagging = serde_json::from_str(r#"{"tags": {"auto_rules": ""}}"#).unwrap();
+        assert!(off.tags.auto_rules.is_empty());
+        let mut none = Tagging::default();
+        none.tags.auto_rules = " \r\n".into();
+        none.tidy().unwrap();
+        assert!(none.tags.auto_rules.is_empty());
+        let mut crlf = Tagging::default();
+        crlf.tags.auto_rules = "folder: kitbash => kitbash\r\n".into();
+        crlf.tidy().unwrap();
+        assert_eq!(crlf.tags.auto_rules, "folder: kitbash => kitbash\n");
     }
 
     #[test]
@@ -514,12 +561,14 @@ mod tests {
         tagging.ai.model = "llama3.1:8b".into();
         tagging.ai.host = "http://127.0.0.1:11434/".into();
         tagging.tags.vocab = "Wood = Wooden\n".into();
+        tagging.tags.auto_rules = "folder: crates => crate, prop\n".into();
         tagging.tidy().unwrap();
         tagging.save(&dir).unwrap();
         let back = Tagging::load(&dir);
         assert!(back == tagging);
         assert_eq!(back.ai.host, "http://127.0.0.1:11434");
         assert_eq!(back.tags.vocab, "wood = wooden\n");
+        assert_eq!(back.tags.auto_rules, "folder: crates => crate, prop\n");
 
         let mut bad = Tagging::default();
         bad.ai.host = "127.0.0.1:11434".into();

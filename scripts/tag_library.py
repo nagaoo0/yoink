@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Tag a Yoink library with a local LLM through Ollama, in batches.
+"""Tag a Yoink library with automatic rules and a local LLM through Ollama or LM Studio.
 
 Nothing is tagged until you pass --apply. By default the script only reads the
-library, asks the model for tags from a closed vocabulary, and writes a plan:
+library, tags from a closed vocabulary and writes a plan:
 
     yoink-cli export --links > library.jsonl
     python scripts/tag_library.py --in library.jsonl --sample 300
@@ -12,34 +12,44 @@ library, asks the model for tags from a closed vocabulary, and writes a plan:
 Settings come from the Settings window in Yoink, saved in tagging.json in
 Yoink's data folder (%LOCALAPPDATA%\\Yoink, or YOINK_DATA when set): the local
 server (Ollama or LM Studio), its address, the text model, an optional vision
-model, how many requests run at once, the tagging rules and the tag vocabulary.
-Command line flags override them for one run.
+model, how many requests run at once, the tagging rules, the automatic rules
+and the tag vocabulary. Command line flags override them for one run.
 
-Both servers are spoken to locally over http: Ollama through /api/chat, LM
-Studio through its OpenAI-compatible /v1/chat/completions (start it in LM
+Automatic rules run first and need no model at all. Lines like
+`folder: kitbash => kitbash` or `name: crates & kind: model => crate, container`
+match file names, folders, relative paths, types, extensions and linked files
+(words, simple plurals, | alternatives, & conditions and re: regular
+expressions) and add tags from the vocabulary. --auto-only (alias --no-llm)
+runs only these rules and never contacts a model; --no-auto leaves them out.
+
+Both model servers are spoken to locally over http: Ollama through /api/chat,
+LM Studio through its OpenAI-compatible /v1/chat/completions (start it in LM
 Studio's Developer tab; LM Studio answers the address with or without /v1).
 
-Two passes:
+Two model passes:
   * Names pass: untagged files from `yoink-cli export --links` are described by
     their path, folder, type, size and the names of the files linked to them.
     The model may only answer with tags from the vocabulary (constrained JSON
-    output), so it cannot invent new tags or spellings.
+    output), so it cannot invent new tags or spellings. Files whose automatic
+    tags already reach the tag limit are not sent to the model.
   * Vision pass (only when a vision model is set): files the names pass could
     not tag, files with generic names like IMG_0042 or mesh_01, or every
     eligible file with --vision-all, get their preview made by `yoink-cli
     preview` and sent to the vision model with the same vocabulary. Vision
-    tags come first, then any extra tags from the names pass, up to max tags.
+    tags come after automatic tags, then any extra tags from the names pass, up
+    to max tags.
 
-Every answer is cached in tag_cache.jsonl, keyed by the model, vocabulary,
+Every model answer is cached in tag_cache.jsonl, keyed by the model, vocabulary,
 rules, path, size and modified time. Running again only asks about new or
 changed files. --apply groups the plan by tag and calls `yoink-cli tag TAG
 PATH...` in batches. Yoink must be running with "Let coding agents make
 changes" on.
 
-Requires Python 3.10+ and a local model server: Ollama (https://ollama.com)
-with a model pulled, for example `ollama pull qwen3:8b` and, for the vision
-pass, `ollama pull gemma3:4b`; or LM Studio with the models downloaded and its
-local server running. Only the standard library is used.
+Requires Python 3.10+; automatic rules alone need nothing else. For model
+tagging a local server: Ollama (https://ollama.com) with a model pulled, for
+example `ollama pull qwen3:8b` and, for the vision pass, `ollama pull gemma3:4b`;
+or LM Studio with the models downloaded and its local server running. Only the
+standard library is used.
 """
 
 from __future__ import annotations
@@ -61,6 +71,8 @@ import urllib.request
 from pathlib import Path
 
 PROMPT_VERSION = "2"
+# enough context for the whole vocabulary, the instructions and the answer
+OLLAMA_NUM_CTX = 8192
 HERE = Path(__file__).resolve().parent
 
 # the local programs that can serve models, their names and default addresses
@@ -179,6 +191,7 @@ def default_config() -> dict:
             "max_tags": 5,
             "include_tagged": False,
             "rules": (HERE / "tag_rules.txt").read_text(encoding="utf-8"),
+            "auto_rules": (HERE / "tag_auto_rules.txt").read_text(encoding="utf-8"),
             "vocab": (HERE / "tag_vocab.txt").read_text(encoding="utf-8"),
         },
     }
@@ -227,6 +240,322 @@ def parse_vocab(text: str, where: str = "the vocabulary") -> tuple[list[str], di
         sys.exit(f"{where}: no tags in the vocabulary (add them in Yoink's Settings window)")
     digest = hashlib.sha1("\n".join(tags).encode("utf-8")).hexdigest()[:12]
     return tags, aliases, digest
+
+
+# ---------------------------------------------------------------- automatic rules (no model)
+
+
+# what an automatic rule can look at
+AUTO_TARGETS = ("any", "name", "stem", "folder", "path", "ext", "kind", "root", "linked", "missing")
+IRREGULAR_PLURALS = {
+    "foot": "feet",
+    "tooth": "teeth",
+    "man": "men",
+    "woman": "women",
+    "child": "children",
+    "person": "people",
+    "mouse": "mice",
+    "goose": "geese",
+    "knife": "knives",
+    "leaf": "leaves",
+    "wolf": "wolves",
+    "life": "lives",
+    "shelf": "shelves",
+    "elf": "elves",
+    "loaf": "loaves",
+    "thief": "thieves",
+    "scarf": "scarves",
+    "half": "halves",
+    "cactus": "cacti",
+    "fungus": "fungi",
+}
+
+
+def normalize_tokens(text: str) -> list[str]:
+    """lower-case words of a name or path; camelCase, _ - . & and spaces all break words"""
+    text = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", text)
+    text = re.sub(r"(?<=[A-Z])(?=[A-Z][a-z])", " ", text)
+    return re.findall(r"[a-z0-9]+", text.lower())
+
+
+def plural_forms(word: str) -> set[str]:
+    """simple plural spellings of a word, plus its irregular one"""
+    forms = {word + "s", word + "es", word}
+    if word.endswith("y") and len(word) > 1 and word[-2] not in "aeiouy":
+        forms.add(word[:-1] + "ies")
+    if word.endswith("f"):
+        forms.add(word[:-1] + "ves")
+    if word.endswith("fe"):
+        forms.add(word[:-2] + "ves")
+    if word in IRREGULAR_PLURALS:
+        forms.add(IRREGULAR_PLURALS[word])
+    for singular, plural in IRREGULAR_PLURALS.items():
+        if plural == word:
+            forms.add(singular)
+    return forms
+
+
+def matching_forms(word: str) -> set[str]:
+    """every token spelling a rule word matches: singular, plural or irregular"""
+    forms = plural_forms(word)
+    if word.endswith("ies") and len(word) > 3:
+        forms.add(word[:-3] + "y")
+    if word.endswith("ves") and len(word) > 3:
+        forms.add(word[:-3] + "f")
+        forms.add(word[:-3] + "fe")
+    if word.endswith("es") and len(word) > 2:
+        forms.add(word[:-2])
+        forms.add(word[:-1])
+    if word.endswith("s") and not word.endswith("ss") and len(word) > 1:
+        forms.add(word[:-1])
+    return forms
+
+
+def words_match(a: str, b: str) -> bool:
+    """crate matches crates, foot matches feet, and the other way round"""
+    return b in matching_forms(a)
+
+
+def phrase_matches(phrase: list[str], tokens: list[str]) -> bool:
+    """whether the words of phrase appear in order in tokens"""
+    if not phrase or len(phrase) > len(tokens):
+        return False
+    for start in range(len(tokens) - len(phrase) + 1):
+        if all(words_match(phrase[i], tokens[start + i]) for i in range(len(phrase))):
+            return True
+    return False
+
+
+def _plain_matcher(pattern: str, where: str, number: int) -> dict:
+    words = [alt.strip() for alt in pattern.split("|") if alt.strip()]
+    phrases = [normalize_tokens(alt) for alt in words]
+    if not words or not all(phrases):
+        sys.exit(f"{where}, auto rule line {number}: the pattern is empty")
+    return {
+        "kind": "plain",
+        "words": [w.lower() for w in words],
+        "words_set": {w.lower() for w in words},
+        "forms": [[matching_forms(word) for word in phrase] for phrase in phrases],
+    }
+
+
+def parse_auto_rules(text: str, where: str, vocab: set[str]) -> "AutoRules":
+    """reads `[target:] pattern => tag, tag` rules; plural word matching, | alternatives,
+    & conditions and `re:` regular expressions. Tags not in the vocabulary are skipped."""
+    rules: list[dict] = []
+    warned: set[str] = set()
+    for number, raw in enumerate(text.splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if "=>" not in line:
+            sys.exit(
+                f"{where}, auto rule line {number}: missing '=>' "
+                "(write for example: folder: kitbash => kitbash)"
+            )
+        left, right = line.split("=>", 1)
+        tags: list[str] = []
+        for part in right.split(","):
+            tag = part.strip().lower()
+            if not tag:
+                continue
+            if any(ch.isspace() for ch in tag):
+                sys.exit(
+                    f"{where}, auto rule line {number}: tag '{tag}' has a space; "
+                    "tags use hyphens, like hard-surface"
+                )
+            if tag not in vocab:
+                if tag not in warned:
+                    warned.add(tag)
+                    print(
+                        f"auto rules: '{tag}' is not in the vocabulary ({where}, line {number}); skipping it",
+                        file=sys.stderr,
+                    )
+                continue
+            if tag not in tags:
+                tags.append(tag)
+        if not tags:
+            continue
+        conditions: list[tuple[str, dict]] = []
+        for raw_cond in left.split("&"):
+            cond = raw_cond.strip()
+            if not cond:
+                sys.exit(f"{where}, auto rule line {number}: empty condition before or after '&'")
+            target, pattern = "any", cond
+            if ":" in cond:
+                prefix, rest = cond.split(":", 1)
+                prefix = prefix.strip().lower()
+                if prefix in AUTO_TARGETS:
+                    target, pattern = prefix, rest.strip()
+                elif prefix == "re":
+                    pass  # the whole condition is a regular expression
+                elif prefix.isalpha():
+                    sys.exit(
+                        f"{where}, auto rule line {number}: unknown target '{prefix}' "
+                        "(use any, name, stem, folder, path, ext, kind, root, linked or missing)"
+                    )
+            if not pattern:
+                sys.exit(f"{where}, auto rule line {number}: the pattern is empty")
+            if pattern.startswith("re:"):
+                expression = pattern[3:].strip()
+                if not expression:
+                    sys.exit(f"{where}, auto rule line {number}: the regular expression is empty")
+                try:
+                    matcher = {"kind": "regex", "regex": re.compile(expression, re.IGNORECASE)}
+                except re.error as error:
+                    sys.exit(f"{where}, auto rule line {number}: bad regular expression ({error})")
+            else:
+                matcher = _plain_matcher(pattern, where, number)
+            conditions.append((target, matcher))
+        rules.append({"line": number, "conditions": conditions, "tags": tags})
+    return AutoRules(rules)
+
+
+def _matcher_keys(target: str, matcher: dict) -> set[str]:
+    """tokens that can make this plain condition match, used to index rules"""
+    if target == "ext":
+        return set(matcher["words"])
+    keys: set[str] = set()
+    for forms in matcher["forms"]:
+        keys.update(forms[0])
+    return keys
+
+
+class AutoRules:
+    """automatic rules, indexed by the first word of each plain pattern so a big library
+    does not have to test every rule against every file"""
+
+    def __init__(self, rules: list[dict]):
+        self.rules = rules
+        # one-condition rules: target -> token -> rule numbers
+        self.single: dict[str, dict[str, set[int]]] = {}
+        # multi-condition rules (for example name & kind) are found by their first condition
+        # that is not just a type, then all conditions are checked on the candidate
+        self.driver: dict[str, dict[str, set[int]]] = {}
+        # regular expressions cannot be indexed by word; these rules are checked on every file
+        self.regex_rules: list[int] = []
+        for i, rule in enumerate(rules):
+            conditions = rule["conditions"]
+            if any(matcher["kind"] == "regex" for _, matcher in conditions):
+                self.regex_rules.append(i)
+                continue
+            if len(conditions) == 1:
+                target, matcher = conditions[0]
+                bucket = self.single.setdefault(target, {})
+            else:
+                pick = next(
+                    (j for j, (target, _) in enumerate(conditions) if target not in ("kind", "ext")),
+                    0,
+                )
+                target, matcher = conditions[pick]
+                bucket = self.driver.setdefault(target, {})
+            for key in _matcher_keys(target, matcher):
+                bucket.setdefault(key, set()).add(i)
+
+    def __len__(self) -> int:
+        return len(self.rules)
+
+    def __bool__(self) -> bool:
+        return bool(self.rules)
+
+
+def asset_sources(asset: dict) -> dict[str, tuple[str, list[list[str]]]]:
+    """what automatic rules can look at: the raw text (for re: patterns) and its words per part"""
+    name = str(asset.get("name") or basename(str(asset.get("path", ""))))
+    stem = name.rsplit(".", 1)[0] if "." in name else name
+    rel = str(asset.get("relative") or asset.get("path") or "").replace("/", "\\")
+    folder = rel.rsplit("\\", 1)[0] if "\\" in rel else ""
+    ext = str(asset.get("extension") or (name.rsplit(".", 1)[1] if "." in name else "")).lower().lstrip(".")
+    kind = str(asset.get("kind") or "")
+    root = basename(str(asset.get("root") or "").rstrip("\\/"))
+    linked = [
+        basename(str(item.get("path") if isinstance(item, dict) else item))
+        for item in (asset.get("linked") or [])
+        if item
+    ]
+    missing = [basename(str(item)) for item in (asset.get("missing") or []) if item]
+    sources: dict[str, tuple[str, list[list[str]]]] = {}
+    for key, value in (
+        ("name", name), ("stem", stem), ("folder", folder), ("path", rel),
+        ("ext", ext), ("kind", kind), ("root", root),
+    ):
+        sources[key] = (value, [normalize_tokens(value)])
+    sources["linked"] = ("\n".join(linked), [normalize_tokens(item) for item in linked])
+    sources["missing"] = ("\n".join(missing), [normalize_tokens(item) for item in missing])
+    any_text = [name, folder, *linked, *missing]
+    sources["any"] = ("\n".join(any_text), [normalize_tokens(item) for item in any_text])
+    return sources
+
+
+def _plain_matches(target: str, matcher: dict, raw: str, token_docs: list[list[str]]) -> bool:
+    if target == "ext":
+        return raw.lower() in matcher["words_set"]
+    for tokens in token_docs:
+        count = len(tokens)
+        for phrase in matcher["forms"]:
+            width = len(phrase)
+            for start in range(count - width + 1):
+                for offset in range(width):
+                    if tokens[start + offset] not in phrase[offset]:
+                        break
+                else:
+                    return True
+    return False
+
+
+def condition_matches(target: str, matcher: dict, sources: dict[str, tuple[str, list[list[str]]]]) -> bool:
+    raw, token_docs = sources[target]
+    if matcher["kind"] == "regex":
+        return matcher["regex"].search(raw) is not None
+    return _plain_matches(target, matcher, raw, token_docs)
+
+
+def auto_tags(asset: dict, rules: "AutoRules | list[dict]", max_tags: int) -> list[str]:
+    """the first tags from matching rules, in rule order, up to max_tags"""
+    if not rules or max_tags <= 0:
+        return []
+    if not isinstance(rules, AutoRules):
+        rules = AutoRules(rules)
+    if not rules.rules:
+        return []
+    sources = asset_sources(asset)
+    token_keys: dict[str, set[str]] = {}
+
+    def lookup_keys(target: str) -> set[str]:
+        keys = token_keys.get(target)
+        if keys is None:
+            raw, token_docs = sources[target]
+            if target == "ext":
+                keys = {raw.lower()}
+            else:
+                keys = {token for tokens in token_docs for token in tokens}
+            token_keys[target] = keys
+        return keys
+
+    candidates: set[int] = set()
+    for index in (rules.single, rules.driver):
+        for target, bucket in index.items():
+            for key in lookup_keys(target):
+                ids = bucket.get(key)
+                if ids:
+                    candidates.update(ids)
+    candidates.update(rules.regex_rules)
+
+    matching = [
+        i for i in candidates
+        if all(
+            condition_matches(target, matcher, sources)
+            for target, matcher in rules.rules[i]["conditions"]
+        )
+    ]
+    tags: list[str] = []
+    for i in sorted(matching):
+        for tag in rules.rules[i]["tags"]:
+            if tag not in tags:
+                tags.append(tag)
+                if len(tags) >= max_tags:
+                    return tags
+    return tags
 
 
 # ---------------------------------------------------------------- prompts
@@ -359,7 +688,7 @@ class Tagger:
                 ],
                 "stream": False,
                 "format": self.schema,
-                "options": {"temperature": 0, "num_ctx": 2048, "num_predict": 128},
+                "options": {"temperature": 0, "num_ctx": OLLAMA_NUM_CTX, "num_predict": 128},
                 "keep_alive": self.keep_alive,
                 "think": self.think,
             }
@@ -681,13 +1010,14 @@ def apply_plan(plan_path: Path, cli: str, max_files: int, max_chars: int) -> int
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Tag a Yoink library with a local LLM through Ollama, in batches. "
-        "Connection, models, rules and vocabulary come from Yoink's Settings window (tagging.json); "
-        "flags below override them for one run.",
+        description="Tag a Yoink library with automatic rules (no model needed) and a local LLM "
+        "through Ollama or LM Studio, in batches. Connection, models, rules, automatic rules and "
+        "vocabulary come from Yoink's Settings window (tagging.json); flags below override them.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "examples:\n"
             "  yoink-cli export --links > library.jsonl\n"
+            "  python scripts/tag_library.py --in library.jsonl --auto-only       # rules only, no model\n"
             "  python scripts/tag_library.py --in library.jsonl --sample 300\n"
             "  python scripts/tag_library.py --in library.jsonl --apply\n"
             "  python scripts/tag_library.py --apply            # re-apply an edited plan\n"
@@ -709,6 +1039,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--vision-all", action="store_true",
                         help="look at previews of every eligible file, not only ones the names left untagged or with generic names")
     parser.add_argument("--vocab", type=Path, default=None, help="read the vocabulary from this file instead of the settings")
+    parser.add_argument("--auto-rules", type=Path, default=None,
+                        help="read automatic rules from this file instead of the settings")
+    parser.add_argument("--no-auto", action="store_true",
+                        help="skip the automatic rules; let only the model tag files")
+    parser.add_argument("--auto-only", "--no-llm", dest="auto_only", action="store_true",
+                        help="apply only the automatic rules; no model is contacted")
     parser.add_argument("--max-tags", type=int, default=None, help="most tags per file; overrides the settings")
     parser.add_argument("--concurrency", type=int, default=None, help="requests in flight; overrides the settings")
     parser.add_argument("--timeout", type=float, default=None, help="seconds to wait for one answer; overrides the settings")
@@ -737,6 +1073,8 @@ def main() -> int:
         return 1 if apply_plan(args.out, args.cli, args.batch_files, args.batch_chars) else 0
     if not args.input:
         sys.exit("give --in library.jsonl (make it with: yoink-cli export --links > library.jsonl), or --apply alone to re-apply an existing plan")
+    if args.auto_only and args.no_auto:
+        sys.exit("--auto-only needs the automatic rules; do not combine it with --no-auto")
 
     config_path = args.config or default_config_path()
     saved = config_path.is_file()
@@ -745,27 +1083,16 @@ def main() -> int:
     def setting(cli_value, section: str, key: str):
         return cli_value if cli_value is not None else config[section][key]
 
-    provider = normalize_provider(setting(args.provider, "ai", "provider"))
-    if not provider:
-        sys.exit(f"unknown provider '{setting(args.provider, 'ai', 'provider')}'; use ollama or lmstudio (in Yoink's Settings window or with --provider)")
-    host = normalize_host(provider, str(setting(args.host, "ai", "host")))
-    model = str(setting(args.model, "ai", "model")).strip()
-    vision_model = "" if args.no_vision else str(setting(args.vision_model, "ai", "vision_model")).strip()
-    concurrency = max(1, int(setting(args.concurrency, "ai", "concurrency")))
-    timeout = float(setting(args.timeout, "ai", "timeout"))
-    keep_alive = str(setting(args.keep_alive, "ai", "keep_alive"))
-    think = bool(setting(args.think, "ai", "think"))
     max_tags = max(1, int(setting(args.max_tags, "tags", "max_tags")))
     include_tagged = bool(setting(args.include_tagged, "tags", "include_tagged"))
     rules = str(config["tags"].get("rules") or "")
-    if not rules.strip():
+    if not rules.strip() and not args.auto_only:
         sys.exit(f"the tagging rules in {config_path} are empty; write them in Yoink's Settings window")
     if args.vocab:
         vocab_text, where = args.vocab.read_text(encoding="utf-8"), str(args.vocab)
     else:
         vocab_text, where = str(config["tags"].get("vocab") or ""), str(config_path)
     vocab, aliases, vocab_hash = parse_vocab(vocab_text, where)
-    rules_hash = hashlib.sha1(rules.encode("utf-8")).hexdigest()[:12]
 
     assets = load_assets(args.input)
     chosen = select(assets, args, include_tagged)
@@ -773,168 +1100,221 @@ def main() -> int:
         print("nothing to do: no files match (untagged files only unless --include-tagged)")
         return 0
 
-    tagger = Tagger(
-        provider, host, model, system_prompt(rules, vocab, aliases, max_tags), vocab,
-        max_tags, timeout, think, keep_alive,
-    )
     print(
         f"settings: {config_path} ({'saved in Yoink' if saved else 'built-in defaults, nothing saved yet'})",
         file=sys.stderr, flush=True,
     )
-    tagger.check("model")
-    vision_tagger = None
-    if vision_model:
-        vision_tagger = Tagger(
-            provider, host, vision_model, system_prompt(rules, vocab, aliases, max_tags, vision=True), vocab,
-            max_tags, timeout, think, keep_alive,
-        )
-        vision_tagger.check("vision model", required=True)
-    print(
-        f"{len(chosen)} file(s) selected, {len(vocab)} tags in vocabulary, model {model}"
-        + (f", vision model {vision_model}" if vision_tagger else ", names only")
-        + f" at {PROVIDER_LABEL[provider]} {host}",
-        file=sys.stderr, flush=True,
-    )
 
-    cache = {} if args.refresh else load_cache(args.cache)
-    new_keys: set[str] = set()
+    # ---- automatic rules: no model needed; they run before any model pass
+    auto_rules: list[dict] = []
+    if not args.no_auto:
+        if args.auto_rules:
+            auto_where = str(args.auto_rules)
+            try:
+                auto_text = args.auto_rules.read_text(encoding="utf-8")
+            except OSError as error:
+                sys.exit(f"cannot read auto rules {args.auto_rules}: {error}")
+        else:
+            auto_where = str(config_path)
+            auto_text = str(config["tags"].get("auto_rules") or "")
+        auto_rules = parse_auto_rules(auto_text, auto_where, set(vocab))
+    auto_results: dict[str, list[str]] = {
+        asset["path"]: auto_tags(asset, auto_rules, max_tags) for asset in chosen
+    }
+
     text_results: dict[str, list[str]] = {}
     vision_results: dict[str, list[str] | None] = {}
     failures: list[tuple[str, str]] = []
     skipped_previews: list[str] = []
     started = time.monotonic()
-    args.cache.parent.mkdir(parents=True, exist_ok=True)
 
-    def remember(model_name: str, key: str, asset: dict, tags: list[str], cache_file) -> None:
-        if key in new_keys:
-            return
-        new_keys.add(key)
-        cache[key] = tags
-        cache_file.write(
-            json.dumps(
-                {"key": key, "model": model_name, "path": asset["path"],
-                 "size": asset.get("size"), "modified": asset.get("modified"), "tags": tags},
-                ensure_ascii=False,
-            ) + "\n"
-        )
-
-    def key_of(model_name: str, asset: dict, vision: bool = False) -> str:
-        return cache_key(provider, model_name, vocab_hash, rules_hash, max_tags, think, asset, vision=vision)
-
-    with args.cache.open("a", encoding="utf-8") as cache_file:
-        # ---- pass 1: names, folders and linked files
-        todo = []
-        cached_text = 0
-        for asset in chosen:
-            key = key_of(model, asset)
-            if key in cache:
-                cached_text += 1
-                text_results[asset["path"]] = cache[key]
-            else:
-                todo.append((asset, asset))
-        fetched_text = 0
-        asked = [0]
-
-        def text_done(asset: dict, tags: list[str] | None, error: str | None) -> None:
-            nonlocal fetched_text
-            asked[0] += 1
-            if error is not None:
-                failures.append((asset["path"], error))
-                return
-            assert tags is not None
-            fetched_text += 1
-            text_results[asset["path"]] = tags
-            remember(model, key_of(model, asset), asset, tags, cache_file)
-            if asked[0] % 250 == 0:
-                print(
-                    f"  names: {asked[0]}/{len(todo)} asked, {time.monotonic() - started:.0f}s",
-                    file=sys.stderr, flush=True,
-                )
-
-        fatal = run_pass(todo, tagger.ask, concurrency, text_done)
-        cache_file.flush()
-        if fatal:
-            print(f"stopped: {fatal}", file=sys.stderr)
-            return 2
+    if args.auto_only:
+        matched = sum(1 for tags in auto_results.values() if tags)
         print(
-            f"names pass: {len(text_results)} file(s), {fetched_text} asked, {cached_text} from cache, "
-            f"{len(failures)} failed, {time.monotonic() - started:.0f}s",
+            f"{len(chosen)} file(s) selected, {len(vocab)} tags in vocabulary, {len(auto_rules)} automatic rule(s), "
+            f"{matched} file(s) matched, no model (automatic rules only)",
+            file=sys.stderr, flush=True,
+        )
+    else:
+        provider = normalize_provider(setting(args.provider, "ai", "provider"))
+        if not provider:
+            sys.exit(f"unknown provider '{setting(args.provider, 'ai', 'provider')}'; use ollama or lmstudio (in Yoink's Settings window or with --provider)")
+        host = normalize_host(provider, str(setting(args.host, "ai", "host")))
+        model = str(setting(args.model, "ai", "model")).strip()
+        vision_model = "" if args.no_vision else str(setting(args.vision_model, "ai", "vision_model")).strip()
+        concurrency = max(1, int(setting(args.concurrency, "ai", "concurrency")))
+        timeout = float(setting(args.timeout, "ai", "timeout"))
+        keep_alive = str(setting(args.keep_alive, "ai", "keep_alive"))
+        think = bool(setting(args.think, "ai", "think"))
+        rules_hash = hashlib.sha1(rules.encode("utf-8")).hexdigest()[:12]
+
+        tagger = Tagger(
+            provider, host, model, system_prompt(rules, vocab, aliases, max_tags), vocab,
+            max_tags, timeout, think, keep_alive,
+        )
+        tagger.check("model")
+        vision_tagger = None
+        if vision_model:
+            vision_tagger = Tagger(
+                provider, host, vision_model, system_prompt(rules, vocab, aliases, max_tags, vision=True), vocab,
+                max_tags, timeout, think, keep_alive,
+            )
+            vision_tagger.check("vision model", required=True)
+        print(
+            f"{len(chosen)} file(s) selected, {len(vocab)} tags in vocabulary, model {model}"
+            + (f", vision model {vision_model}" if vision_tagger else ", names only")
+            + (f", {len(auto_rules)} automatic rules" if auto_rules else "")
+            + f" at {PROVIDER_LABEL[provider]} {host}",
             file=sys.stderr, flush=True,
         )
 
-        # ---- pass 2: previews, for files whose names say little or that got no tags
-        vision_fetched = vision_cached = 0
-        if vision_tagger is not None:
-            candidates: list[dict] = []
+        cache = {} if args.refresh else load_cache(args.cache)
+        new_keys: set[str] = set()
+        args.cache.parent.mkdir(parents=True, exist_ok=True)
+
+        def remember(model_name: str, key: str, asset: dict, tags: list[str], cache_file) -> None:
+            if key in new_keys:
+                return
+            new_keys.add(key)
+            cache[key] = tags
+            cache_file.write(
+                json.dumps(
+                    {"key": key, "model": model_name, "path": asset["path"],
+                     "size": asset.get("size"), "modified": asset.get("modified"), "tags": tags},
+                    ensure_ascii=False,
+                ) + "\n"
+            )
+
+        def key_of(model_name: str, asset: dict, vision: bool = False) -> str:
+            return cache_key(provider, model_name, vocab_hash, rules_hash, max_tags, think, asset, vision=vision)
+
+        with args.cache.open("a", encoding="utf-8") as cache_file:
+            # ---- pass 1: names, folders and linked files
+            todo = []
+            cached_text = 0
+            skipped_full = 0
             for asset in chosen:
                 path = asset["path"]
-                if path not in text_results:
-                    # the names pass failed for it; there is nothing to build on
+                if len(auto_results.get(path, [])) >= max_tags:
+                    # the automatic rules already filled every tag slot; no need to ask a model
+                    text_results[path] = []
+                    skipped_full += 1
                     continue
-                existing = {t.lower() for t in asset.get("tags") or []}
-                has_tags = bool(existing or text_results[path])
-                if wants_vision(asset, has_tags, args.vision_all):
-                    candidates.append(asset)
-            if candidates:
-                print(
-                    f"vision pass: {len(candidates)} of {len(chosen)} file(s) to look at with {vision_model}",
-                    file=sys.stderr, flush=True,
-                )
-                with tempfile.TemporaryDirectory(prefix="yoink-previews-") as thumbs:
-                    todo = []
-                    for i, asset in enumerate(candidates):
-                        key = key_of(vision_model, asset, vision=True)
-                        if key in cache:
-                            vision_cached += 1
-                            vision_results[asset["path"]] = cache[key]
-                        else:
-                            todo.append((asset, (i, asset)))
+                key = key_of(model, asset)
+                if key in cache:
+                    cached_text += 1
+                    text_results[path] = cache[key]
+                else:
+                    todo.append((asset, asset))
+            fetched_text = 0
+            asked = [0]
 
-                    def vision_done(asset: dict, tags: list[str] | None, error: str | None) -> None:
-                        nonlocal vision_fetched
-                        path = asset["path"]
-                        if error is not None:
-                            failures.append((path, f"vision: {error}"))
-                            vision_results[path] = None
-                            return
-                        if tags is None:
-                            # no preview to show (Yoink has no thumbnail for this kind of file)
-                            skipped_previews.append(path)
-                            vision_results[path] = None
-                            return
-                        vision_fetched += 1
-                        vision_results[path] = tags
-                        remember(vision_model, key_of(vision_model, asset, True), asset, tags, cache_file)
+            def text_done(asset: dict, tags: list[str] | None, error: str | None) -> None:
+                nonlocal fetched_text
+                asked[0] += 1
+                if error is not None:
+                    failures.append((asset["path"], error))
+                    return
+                assert tags is not None
+                fetched_text += 1
+                text_results[asset["path"]] = tags
+                remember(model, key_of(model, asset), asset, tags, cache_file)
+                if asked[0] % 250 == 0:
+                    print(
+                        f"  names: {asked[0]}/{len(todo)} asked, {time.monotonic() - started:.0f}s",
+                        file=sys.stderr, flush=True,
+                    )
 
-                    def look(payload: tuple[int, dict]) -> list[str] | None:
-                        i, asset = payload
-                        png = make_preview(args.cli, asset["path"], os.path.join(thumbs, f"{i}.png"))
-                        if png is None:
-                            return None
-                        return vision_tagger.ask(asset, base64.b64encode(png).decode("ascii"))
+            fatal = run_pass(todo, tagger.ask, concurrency, text_done)
+            cache_file.flush()
+            if fatal:
+                print(f"stopped: {fatal}", file=sys.stderr)
+                return 2
+            print(
+                f"names pass: {len(text_results)} file(s), {fetched_text} asked, {cached_text} from cache, "
+                f"{len(failures)} failed, {time.monotonic() - started:.0f}s"
+                + (f", {skipped_full} skipped (automatic tags filled the limit)" if skipped_full else ""),
+                file=sys.stderr, flush=True,
+            )
 
-                    fatal = run_pass(todo, look, concurrency, vision_done)
-                    cache_file.flush()
-                if fatal:
-                    print(f"stopped: {fatal}", file=sys.stderr)
-                    return 2
-                print(
-                    f"vision pass: {len(candidates)} file(s), {vision_fetched} asked, {vision_cached} from cache, "
-                    f"{len(skipped_previews)} had no preview, {time.monotonic() - started:.0f}s",
-                    file=sys.stderr, flush=True,
-                )
+            # ---- pass 2: previews, for files whose names say little or that got no tags
+            vision_fetched = vision_cached = 0
+            if vision_tagger is not None:
+                names_failed = {path for path, _ in failures}
+                candidates: list[dict] = []
+                for asset in chosen:
+                    path = asset["path"]
+                    if path in names_failed:
+                        # the names pass failed for it, so there is nothing to build on
+                        continue
+                    if len(auto_results.get(path, [])) >= max_tags:
+                        # automatic tags already fill every slot, so vision tags could not be kept
+                        continue
+                    existing = {t.lower() for t in asset.get("tags") or []}
+                    has_tags = bool(existing or text_results.get(path) or auto_results.get(path))
+                    if wants_vision(asset, has_tags, args.vision_all):
+                        candidates.append(asset)
+                if candidates:
+                    print(
+                        f"vision pass: {len(candidates)} of {len(chosen)} file(s) to look at with {vision_model}",
+                        file=sys.stderr, flush=True,
+                    )
+                    with tempfile.TemporaryDirectory(prefix="yoink-previews-") as thumbs:
+                        todo = []
+                        for i, asset in enumerate(candidates):
+                            key = key_of(vision_model, asset, vision=True)
+                            if key in cache:
+                                vision_cached += 1
+                                vision_results[asset["path"]] = cache[key]
+                            else:
+                                todo.append((asset, (i, asset)))
 
-    # ---- the plan: vision tags first (it looked at the file), then extra tags from the names
+                        def vision_done(asset: dict, tags: list[str] | None, error: str | None) -> None:
+                            nonlocal vision_fetched
+                            path = asset["path"]
+                            if error is not None:
+                                failures.append((path, f"vision: {error}"))
+                                vision_results[path] = None
+                                return
+                            if tags is None:
+                                # no preview to show (Yoink has no thumbnail for this kind of file)
+                                skipped_previews.append(path)
+                                vision_results[path] = None
+                                return
+                            vision_fetched += 1
+                            vision_results[path] = tags
+                            remember(vision_model, key_of(vision_model, asset, True), asset, tags, cache_file)
+
+                        def look(payload: tuple[int, dict]) -> list[str] | None:
+                            i, asset = payload
+                            png = make_preview(args.cli, asset["path"], os.path.join(thumbs, f"{i}.png"))
+                            if png is None:
+                                return None
+                            return vision_tagger.ask(asset, base64.b64encode(png).decode("ascii"))
+
+                        fatal = run_pass(todo, look, concurrency, vision_done)
+                        cache_file.flush()
+                    if fatal:
+                        print(f"stopped: {fatal}", file=sys.stderr)
+                        return 2
+                    print(
+                        f"vision pass: {len(candidates)} file(s), {vision_fetched} asked, {vision_cached} from cache, "
+                        f"{len(skipped_previews)} had no preview, {time.monotonic() - started:.0f}s",
+                        file=sys.stderr, flush=True,
+                    )
+
+    # ---- the plan: automatic tags first, then vision tags (it looked at the file), then extra tags from the names
     counts: dict[str, int] = {}
     planned = 0
     with args.out.open("w", encoding="utf-8") as plan:
         for asset in chosen:
             path = asset["path"]
-            if path not in text_results:
-                continue  # failed in the names pass, already reported
+            auto = auto_results.get(path, [])
+            if path not in text_results and not auto:
+                continue  # failed in the names pass and no automatic tags to fall back on
             existing = {t.lower() for t in asset.get("tags") or []}
             combined: list[str] = []
-            for tag in (vision_results.get(path) or []) + text_results.get(path, []):
+            for tag in auto + (vision_results.get(path) or []) + text_results.get(path, []):
                 if tag not in combined:
                     combined.append(tag)
             added = [t for t in combined[:max_tags] if t not in existing]
@@ -956,7 +1336,7 @@ def main() -> int:
             file=sys.stderr,
         )
     if failures:
-        print(f"{len(failures)} file(s) failed and were skipped:", file=sys.stderr)
+        print(f"{len(failures)} request(s) failed (files keep any automatic tags):", file=sys.stderr)
         for path, error in failures[:10]:
             print(f"  {path}: {error}", file=sys.stderr)
         if len(failures) > 10:

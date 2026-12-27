@@ -25,6 +25,7 @@ pub struct TagSettings {
     /// empty turns the vision pass off
     pub vision: TextEdit,
     pub rules: TextEdit,
+    pub auto_rules: TextEdit,
     pub vocab: TextEdit,
     /// comma or space separated extensions to leave out of the library view
     pub hidden: TextEdit,
@@ -60,6 +61,7 @@ impl TagSettings {
             model: TextEdit::new(config.ai.model.clone()),
             vision: TextEdit::new(config.ai.vision_model.clone()),
             rules: TextEdit::new(config.tags.rules.clone()),
+            auto_rules: TextEdit::new(config.tags.auto_rules.clone()),
             vocab: TextEdit::new(config.tags.vocab.clone()),
             hidden: TextEdit::default(),
             ignored: TextEdit::default(),
@@ -88,6 +90,7 @@ impl TagSettings {
         config.tags.max_tags = self.max_tags;
         config.tags.include_tagged = self.include_tagged;
         config.tags.rules = self.rules.text.clone();
+        config.tags.auto_rules = self.auto_rules.text.clone();
         config.tags.vocab = self.vocab.text.clone();
         config
     }
@@ -120,6 +123,24 @@ impl State {
 
     pub fn close_tag_settings(&mut self) {
         self.tag_settings = None;
+    }
+
+    pub fn open_data_folder(&mut self, tx: &mut rune::Tx) {
+        let Some(dir) = &self.data_dir else {
+            return;
+        };
+        if let Err(e) = tx.reveal_path(dir) {
+            self.error = Some(format!("Could not open {}: {e}", dir.display()));
+        }
+    }
+
+    pub fn reset_app_settings(&mut self) {
+        self.settings = crate::settings::Settings::default();
+        yoink::scan::set_ignored(Vec::new());
+        yoink::thumbs::set_max_makers(0);
+        self.save_settings();
+        self.tag_settings = None;
+        self.query_changed();
     }
 
     /// checks the fields, writes tagging.json and closes the window; on a mistake it stays open
@@ -554,6 +575,16 @@ pub fn overlay(s: &State) -> Option<El> {
         .on_change(|s: &mut State, _| s.clear_settings_error())
         .build(&kit)
         .key("set-rules");
+    let auto_rules = TextArea::new(&draft.auto_rules)
+        .rows(10)
+        .width(None)
+        .label("Automatic rules")
+        .return_inserts_newline(true)
+        .reveal_caret_on_focus(true)
+        .on_edit(|s: &mut State| &mut s.tag_settings.as_mut().unwrap().auto_rules)
+        .on_change(|s: &mut State, _| s.clear_settings_error())
+        .build(&kit)
+        .key("set-auto-rules");
     let vocab = TextArea::new(&draft.vocab)
         .rows(12)
         .width(None)
@@ -765,6 +796,23 @@ pub fn overlay(s: &State) -> Option<El> {
         )
         .child(include_tagged);
 
+    // ---- automatic rules (no model)
+    let auto_part = col()
+        .w_full()
+        .gap(theme::GAP)
+        .child(hline())
+        .child(heading("Automatic rules (no model)"))
+        .child(caption(
+            "These run first, need no model and add tags from the file name, folders, type, \
+             extension and linked files. One rule per line: [target:] pattern => tag, tag. \
+             Targets: name, stem, folder, path, ext, kind, root, linked, missing or any (the \
+             default). Separate alternatives with | and conditions with &; use re: for a regular \
+             expression, for example folder: kitbash => kitbash or \
+             name: crate | crates & kind: model => crate, prop. Only tags from the vocabulary are \
+             kept. Clear this list to turn automatic rules off.",
+        ))
+        .child(auto_rules);
+
     // ---- vocabulary
     let vocab_part = col()
         .w_full()
@@ -814,9 +862,31 @@ pub fn overlay(s: &State) -> Option<El> {
                         .child(delete_mb)
                         .child(default_list)
                         .child(allow_git)
-                        .child(no_anim),
+                        .child(no_anim)
+                        .child(
+                            row()
+                                .w_full()
+                                .gap(theme::GAP)
+                                .child(
+                                    button("settings-open-folder", "Open data folder")
+                                        .on_press(State::open_data_folder),
+                                )
+                                .child(
+                                    button("settings-reset", "Reset app settings")
+                                        .on_press(|s: &mut State| s.reset_app_settings()),
+                                )
+                                .child(
+                                    button("settings-clear-thumbs", "Clear thumbnail cache")
+                                        .on_press(|s: &mut State| s.clear_thumbnail_cache()),
+                                )
+                                .child(
+                                    button("settings-clear-queued", "Clear queued deletions")
+                                        .on_press(|s: &mut State| s.clear_queued()),
+                                ),
+                        ),
                 )
                 .child(rules_part)
+                .child(auto_part)
                 .child(vocab_part),
         );
 

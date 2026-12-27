@@ -451,6 +451,21 @@ impl Thumbs {
         self.0.blend.notify_all();
     }
 
+    /// removes every cached thumbnail and asks for them again
+    pub fn clear_cache(&self) -> Result<(), String> {
+        self.forget();
+        let data_dir = self.0.data_dir.clone();
+        let db = rusqlite::Connection::open(data_dir.join("thumbs.db"))
+            .map_err(|e| format!("cannot open the thumbnail cache: {e}"))?;
+        db.execute("delete from thumbs", [])
+            .map_err(|e| format!("cannot clear the thumbnail cache: {e}"))?;
+        let library = self.0.lock().library.clone();
+        if let Some(library) = library {
+            self.set_library(library);
+        }
+        Ok(())
+    }
+
     /// drops the pictures held for the window, the cache keeps them
     pub fn forget(&self) {
         let mut inner = self.0.lock();

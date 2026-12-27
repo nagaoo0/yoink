@@ -82,6 +82,7 @@ fn the_settings_window_edits_and_saves_tagging_settings() {
     assert_eq!(draft.max_tags, 5);
     assert_eq!(draft.vision.text, "");
     assert!(draft.vocab.text.contains("wood = wooden"));
+    assert!(draft.auto_rules.text.contains("folder: kitbash"));
 
     // typing into a field changes the draft, not the file
     rt.click_by_role("textbox", "Model");
@@ -100,6 +101,7 @@ fn the_settings_window_edits_and_saves_tagging_settings() {
         d.vision = TextEdit::new(" gemma3:4b ");
         d.vocab = TextEdit::new("# mine\nWood = Wooden,  Timber\nstone\n");
         d.rules = TextEdit::new("Tag carefully. At most {max_tags}.");
+        d.auto_rules = TextEdit::new("folder: crates => crate, prop\n");
         d.max_tags = 3;
         d.include_tagged = true;
     });
@@ -123,6 +125,7 @@ fn the_settings_window_edits_and_saves_tagging_settings() {
     assert_eq!(saved.ai.vision_model, "gemma3:4b");
     assert_eq!(saved.tags.vocab, "# mine\nwood = wooden, timber\nstone\n");
     assert_eq!(saved.tags.rules, "Tag carefully. At most {max_tags}.");
+    assert_eq!(saved.tags.auto_rules, "folder: crates => crate, prop\n");
     assert_eq!(saved.tags.max_tags, 3);
     assert!(saved.tags.include_tagged);
     // what the window does not show is still there
@@ -138,6 +141,15 @@ fn the_settings_window_edits_and_saves_tagging_settings() {
     assert_eq!(
         rt.state.tag_settings.as_ref().unwrap().vision.text,
         "gemma3:4b"
+    );
+    assert!(
+        rt.state
+            .tag_settings
+            .as_ref()
+            .unwrap()
+            .auto_rules
+            .text
+            .contains("=> crate, prop")
     );
     rt.update(|s, _| s.set_max_tags(9));
     settle(&mut rt);

@@ -12,11 +12,12 @@
 #
 # The model may only answer with the tag on the left. Edit this list freely,
 # but keep it to tags you are happy to see on your files: every file in the
-# library is tagged from this list only.
+# library is tagged from this list only. Tags use lower case and hyphens
+# instead of spaces (hard-surface, normal-map).
 #
 # Lines starting with # are ignored.
 
-# ---- materials
+# ---- materials and surfaces
 wood = wooden, timber, planks, lumber
 metal = metallic, steel, iron, aluminium, aluminum
 rust = rusty, corroded, corrosion
@@ -26,41 +27,46 @@ copper = coppery
 bronze
 brass
 chrome = polished chrome
-stone = rock, rocky, boulder, cobble
+patina
+stone = rocky, cobble, cobblestone
 concrete = cement
 brick = bricks, brickwork
 marble
 glass = glassy, transparent
 plastic
-rubber = tire, tyre
+rubber = rubbery
 leather = hide
 fabric = cloth, textile
 silk
 velvet
 wool = knitted
 denim
+linen
+canvas
+felt
+lace
+mesh
 paper
 cardboard
 ceramic = pottery
 clay
 terracotta
+porcelain
 bone
 skin
 fur
 hair
-feathers = feather
+feathers = feather, plumage
 crystal = gem, gemstone, jewel
-ice = icy, frozen
+ice = icy
 snow = snowy
 water = liquid
 sand = sandy
 dirt = soil, earth
 mud = muddy
-grass = grassy
 moss = mossy
 bark
-foliage = leaves, leaf
-asphalt = tarmac, road
+asphalt = tarmac
 gravel
 tile = tiles, tiled
 wax
@@ -71,102 +77,501 @@ wicker = rattan
 rope = cord, string
 chainmail
 enamel
+paint = painted
+plaster
+stucco
+thatch
+straw = hay
+obsidian
+jade
+pearl
+ivory
+coral
+lava = magma
+oil
+tar = bitumen
+soot
+ash
+dust
+powder
+blood
+slime = goo, ooze
+neon
+carbon-fiber
+fiberglass
+acrylic
+resin
+amber
 
-# ---- what the asset is
-prop
-character
-creature = monster, beast
-animal
-robot = mech, mechanical
-vehicle = car, truck, bike, motorcycle
-weapon = gun, sword, rifle, pistol, blade
-tool
-furniture = chair, table, desk, sofa, cabinet, shelf
-building = house, architecture
-environment = level, set
-terrain = landscape
-vegetation = tree, plant, bush, shrub
-food
-container = box, chest
-barrel
-crate
-door
-window
-stairs = staircase
-fence
-wall
-floor
-roof
-bridge
+# ---- nature, terrain and vegetation
+nature = natural
+terrain = landscape, landform
+rock = rocks, boulder, boulders
+cliff = cliffs, bluff
+mountain = mountains, peak, ridge
+hill = hills
+volcano = volcanic
+island = islands, isle
+coast = shoreline, seaside
+beach = shore
+ocean = sea
+lake = pond, lakes
+river = stream, creek
+waterfall = waterfalls, cascade
+forest = woods, woodland
+tree = trees
+bush = shrub, shrubs
+plant = plants
+flower = flowers, blossom, bloom
+grass = grassy, lawn
+fern = ferns
+mushroom = fungi, fungus, mushrooms
+cactus = cacti, succulent
+palm = palm tree
+pine = conifer, pine tree
+log = logs
+stump = tree stump, stumps
+branch = branches, bough
+root = roots
+leaf = leaves
+vegetation = greenery, flora, foliage
+vine = ivy, creeper, vines
+reed = reeds, cattail
+seaweed = kelp
+field = fields
+farm = farmland
+path = trail, footpath
+road = roads, roadway
+desert = deserts, dunes
+savanna = savannah
+jungle = rainforest
+swamp = marsh, bog
+tundra
+glacier = glaciers
+
+# ---- characters, creatures and body parts
+character = characters, avatar, npc
+creature = beast, critter
+human = person, people
+humanoid = humanlike
+male = man, masculine
+female = woman, feminine
+child = kid, children
+face = faces
+head = heads
+eye = eyes
+teeth = tooth, fang, fangs, tusk, tusks
+hand = hands
+arm = arms
+leg = legs
+foot = feet
+torso = body
+muscle = muscles, muscular
+skeleton = skull, skeletal
+tail = tails
+wing = wings
+horn = horns, antler, antlers
+claw = claws, talon, talons
+tentacle = tentacles
+robot = robotic, android, droid, automaton
+mech = mecha, exosuit, walker
+cyborg = bionic, cybernetic
+alien = extraterrestrial
+monster = monstrosity
+dragon = dragons, wyvern
+demon = devil, fiend
+angel = angelic, seraph
+undead = zombie, lich, revenant
+ghost = spirit, phantom, specter
+mutant = mutation
+animal = animals, wildlife
+mammal = mammals
+bird = avian, birds
+fish
+insect = bug, beetle, insects
+reptile = lizard, snake, serpent
+amphibian = frog
+arachnid = spider
+crustacean = crab, lobster
+dinosaur = dino, raptor, t-rex
+
+# ---- props, items and containers
+prop = props
+container = box, boxes, chest, chests
+barrel = barrels, drum
+crate = crates
+basket = baskets
+bag = sack, pouch, satchel
+backpack = rucksack
+bucket = pail
+pot = cauldron, saucepan
+bottle = flask, vial, jar
+can = tin, canister
+vase = urn
+candle = candles, candlestick
+book = books, tome, grimoire
+scroll = parchment
+map = maps, chart
+clock = clocks, timepiece
+mirror = mirrors
+frame = picture frame, photo frame
+carpet = rug
+curtain = drapes, drape
+pillow = cushion
 lamp = light, lantern, chandelier
-decoration = decor, ornament
-book
-bottle
-armor = armour
-clothing = clothes, garment, outfit
-helmet = headgear
-machine = machinery, engine, gadget
-electronics = electronic, circuit, computer
-pipe = pipes, plumbing
-cable = wire, wires
+torch = firebrand
+flashlight
+coffin = sarcophagus
+statue = statues
+banner = flag, pennant
 sign = signage, label
+cage = cages
+key = keys
+lock = padlock
+coin = coins, currency
+treasure = loot, riches
+potion = elixir
+food = foods, meal
+fruit = fruits
+vegetable = vegetables, veggies
+meat
+bread
+cheese
+cake = dessert, pastry
+drink = beverage
 
-# ---- style and theme
+# ---- furniture and interior
+furniture = furnishing, furnishings
+chair = seat, chairs
+table = desk, tables
+sofa = couch
+bench = benches
+stool = stools
+shelf = shelves, bookcase, shelving
+cabinet = cupboard, wardrobe, dresser, drawers
+bed = beds
+
+# ---- buildings, structures and places
+environment = scene, scenery, level, level art
+building = architecture, structure
+house = home, cottage, cabin
+hut = shack, shed
+tower = towers
+castle = fortress
+church = cathedral, chapel
+temple = shrine
+well
+windmill
+lighthouse
+gate = gates, gateway
+arch = arches
+pillar = column, columns
+stairs = staircase, steps
+railing = balustrade, handrail
+fence = fences, fencing
+ladder = ladders
+platform
+ramp
+tunnel = tunnels
+bridge = bridges
+wall = walls
+floor = floors, flooring
+ceiling = ceilings
+roof = roofs, rooftop
+window = windows
+door = doors, doorway
+room = rooms, interior
+corridor = hallway, hallways
+hall = chamber, chambers
+kitchen
+bedroom
+bathroom
+dungeon = dungeons
+cave = cavern, grotto
+bunker = shelter
+hangar
+warehouse = depot
+factory
+laboratory = lab
+smithy = forge
+tavern = inn, pub
+shop = store
+stall = market stall
+village = villages, hamlet
+town = towns
+city = cities, metropolis
+street = streets, avenue
+
+# ---- vehicles
+vehicle = vehicles
+car = automobile, sedan, coupe
+truck = lorry, pickup
+van = minivan
+bus = coach
+motorcycle = motorbike
+bike = bicycle, cycle
+boat = rowboat, dinghy, speedboat
+ship = vessel, sailboat, galleon, freighter
+submarine = submersible
+aircraft = airplane, plane, jet, airliner
+helicopter = chopper
+drone = uav, quadcopter
+spaceship = starship, spacecraft
+rocket = launch vehicle
+train = locomotive, railcar, tram
+wagon = cart, carriage
+sled = sledge
+wheel = wheels, rim
+tire = tyre, tires
+cockpit = flight deck
+propeller = rotor
+thruster = jet engine
+
+# ---- weapons and combat
+weapon = weapons, armament, armaments
+sword = blade, blades, katana, longsword
+knife = dagger, bayonet
+axe = hatchet, axes
+mace = flail, morningstar
+club = bat, cudgel
+spear = lance, pike
+polearm = halberd, glaive
+bow = longbow, archery
+crossbow
+arrow = arrows
+shield = shields, buckler
+gun = firearm, firearms
+pistol = handgun, revolver
+rifle = carbine, assault rifle
+shotgun
+sniper = sniper rifle, marksman rifle
+cannon = artillery
+launcher = bazooka, rpg
+grenade = grenades
+bomb = explosive, dynamite, explosives
+ammo = ammunition, bullets, shells, magazine
+scope = telescopic sight, sight
+staff = wizard staff, magic staff
+wand
+scythe
+whip
+
+# ---- tools, machinery and technology
+tool = tools, implement
+wrench = spanner
+screwdriver
+pliers
+drill
+saw
+shovel = spade
+pickaxe = pick
+crowbar = pry bar
+chain = chains
+hook = hooks
+buckle = buckles
+hinge = hinges
+bolt = screw, nut, fastener
+gear = cog, cogwheel, gears
+coil-spring = springs, coil
+lever = levers
+valve = valves
+pipe = pipes, plumbing, tubing
+vent = grille, grate
+hatch = hatches
+panel = panels, plating
+bracket = brackets
+clamp = clamps
+handle = handles, grip
+knob = dial, switch
+machine = machinery, apparatus
+engine = motor, motors
+turbine = turbines
+reactor = reactors
+generator = generators
+battery = batteries
+electronics = electronic, gadget, gadgets
+circuit = circuit board, pcb, motherboard
+chip = microchip, cpu, processor
+screen = monitor, display
+keyboard = keyboards
+console = control panel, terminal
+antenna = aerial, antennae
+satellite = satellites
+sensor = sensors
+camera = cameras
+speaker = speakers
+microphone = mic, mics
+cable = wire, wires
+hologram = holographic, projection
+laser = lasers
+cyberware = implant, implants, augmentation
+
+# ---- style, genre, era and mood
 realistic = photoreal, photorealistic
 stylized = stylised, stylization
 lowpoly = low-poly, low poly
 highpoly = high-poly, high poly
-scifi = sci-fi, science fiction, futuristic
+scifi = sci-fi, science fiction
+futuristic
 cyberpunk
 steampunk
-medieval
+dieselpunk
+solarpunk
+biopunk
+retro-futurism = retrofuturism, atompunk
+post-apocalyptic = post apocalyptic, wasteland, fallout, apocalypse
+medieval = middle ages
 fantasy
-modern
+dark-fantasy = grimdark
+mythology = mythical, myth, legend, legendary
+folklore = fairy tale, fairytale
+modern = contemporary
 industrial
-ancient = antique
-ruined = ruin, ruins, abandoned, derelict
-damaged = broken, cracked, destroyed
-dirty = grimy, grunge, stained
+ancient = antique, antiquity
+prehistoric = stone age, caveman
+roman = rome, gladiator
+greek = greece, hellenic
+norse = viking, vikings, nordic
+egyptian = egypt
+celtic
+samurai = bushido
+japanese = japan
+chinese = china
+aztec = mayan, mesoamerican
+tribal = indigenous, primitive
+renaissance
+victorian
+gothic
+baroque
+art-deco
+art-nouveau
+western = wild west, cowboy
+urban = cityscape, townscape, metropolitan
+rural = countryside, country
+military = army, soldier, war, tactical, warfare
+horror = scary, creepy, spooky
+festive = christmas, holiday, celebration
+halloween
+winter = frost, frosty, cold
+spring = springtime
+summer = summertime, sunny
+autumn = fall
+tropical = tropic
+arctic = polar, freezing
+underwater = subaquatic, deep sea
+space = cosmic, galaxy, outer space
+sky = clouds, celestial
+heaven = paradise
+hell = infernal, underworld
+ruined = ruin, ruins, abandoned, derelict, remains
+damaged = broken, cracked, destroyed, wrecked
+dirty = grimy, stained, filthy
 clean
-worn = weathered, aged
-ornate = intricate, baroque, carved
+worn = weathered, aged, worn out
+polished = shiny, glossy
+burned = burnt, charred, scorched
+melted = molten
+frozen
+overgrown = overgrowth
+retro = vintage, old-school, old school, nostalgic
+ornate = intricate, decorative, embellished
+minimalist = minimal, simple, clean lines
 cartoon = toon, comic
 anime = manga
-pixel = pixelart, 8-bit
-nature = natural
-urban = city, street, town
-military = army, soldier, war, tactical
-horror = scary, creepy, spooky
-festive = christmas, holiday
-winter = cold, frost, frosty
-desert
-forest = woods, woodland
-ocean = sea, beach, coast
-cave = cavern
-dungeon
-castle = fortress
-village
-space = cosmic, galaxy
-alien
-western
-gothic
-victorian
-japanese = japan
-tropical = jungle, palm
-arctic = polar
-post-apocalyptic = wasteland, fallout
+pixel = pixelart, pixel-art, 8-bit, 16-bit
+voxel = blocky
+chibi
+cel-shaded = cel shaded, toon shaded
+painterly = brush strokes
+hand-painted = handpainted, hand painted
+sketch = drawing, doodle
+line-art = lineart, outline, outlines
+abstract = non-representational
+surreal = surrealism, dreamlike
+concept-art = concept art, conceptart
+illustration = illustrations
+eldritch = lovecraftian, cosmic horror
+dark = gloomy, shadowy, grim
+bright = luminous, radiant
+cozy = homely, inviting
+eerie = unsettling, haunting
+mysterious = enigmatic
+peaceful = serene, tranquil, calm
+epic = grand, heroic
+gritty = raw, coarse
+moody = atmospheric
+dramatic = cinematic
+whimsical = playful, fanciful
+cute = kawaii, adorable
+romantic = romance
 
-# ---- texture and 2D roles
-texture
-material
+# ---- production, textures, 2d and documents
+texture = textures, tex
+material = materials, mat
+shader = shaders, shader graph, node graph
 pbr
 tileable = seamless, repeating
-sprite
-icon
-ui = interface, hud
-hdri = skybox, panorama
-backdrop = background
-decal
-pattern
-logo
-font
+albedo = base color, basecolor, diffuse, diffuse map, color map
+normal-map = normal, normal map, nrm, normals
+roughness-map = roughness, roughness map, rough, rgh
+metallic-map = metallic map, metalness, metalness map
+ao-map = ambient occlusion, ao, occlusion
+displacement-map = displacement, height map, heightmap, height, disp
+specular-map = specular, spec mask, gloss, glossiness
+opacity-map = opacity, alpha, alpha mask, cutout
+emissive-map = emissive, emission, glow map
+orm = packed map, channel packed, mrao, rma
+mask-map = mask, masks, id map
+detail-map = detail, details
+noise-map = noise
+grunge-map = grunge, dirt map
+matcap
+hdri = skybox, panorama, environment map
+backdrop = background, backplate
+decal = decals, sticker, stickers
+sprite = sprites, 2d asset
+spritesheet = sprite sheet, sprite-sheet
+tileset = tile set, tilemap
+texture-atlas = atlas, uv atlas
+flipbook = sequence sheet
+ui = interface, hud, gui
+icon = icons
+logo = logos, emblem
+font = typeface, lettering
+pattern = motif
+brush = brushes, brush tip
+stamp = alpha stamp, sculpt stamp
+reference = reference image, ref
+photo = photograph, photography
+scan = scans, photogrammetry, 3d scan
+screenshot
+render = render pass, beauty render
+animated = animation, anim, motion
+rigged = rig, rigging, armature
+static = static mesh
+lod = lods, level of detail, levels of detail
+game-ready = game ready, gameready
+kitbash = kitbashing, kit bashing, kit-bash
+greeble = greebles, greebled
+modular = module, modules, modular kit
+hard-surface = hard surface, hardsurface
+organic = organic shape, organic form
+sculpt = sculpted, sculpture, zbrush
+base-mesh = basemesh, base mesh
+retopology = retopo, retopologized
+uv = uv map, uvs, unwrapped
+blueprint = blueprints, schematic, schematics, diagram, diagrams
+manual = guide, documentation, instructions, help
+tutorial = tutorials, walkthrough
+document = doc, docs, pdf
+code = script, scripts, source code, programming
+
+# ---- audio and video
+sound = audio, sfx, sound effect, sound effects
+music = soundtrack, song, track
+ambient = ambience
+loop = loops, looping, loopable
+voice = dialogue, speech, vocal, vocals
+foley
+ui-sound = interface sound, notification sound
+video = footage, clip, movie
