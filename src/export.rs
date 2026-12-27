@@ -831,6 +831,34 @@ fn copy_tree(folder: &Path, files: &[PathBuf]) -> Result<String, String> {
     }
     stage.remove();
     let mut message = format!("{} copied to {}", files_text(copied), name_of(folder));
+    if let Some(repo) = files.iter().find_map(|f| {
+        let mut at = f.parent()?;
+        loop {
+            if at.join(".git").exists() {
+                return Some(at.to_path_buf());
+            }
+            at = at.parent()?;
+        }
+    }) {
+        let lfs = ["\\.gitattributes", "gitattributes"]
+            .iter()
+            .filter_map(|name| fs::read_to_string(repo.join(name)).ok())
+            .any(|text| text.to_lowercase().contains("filter=lfs"));
+        if !lfs {
+            let big: Vec<String> = files
+                .iter()
+                .filter(|f| fs::metadata(f).is_ok_and(|m| m.len() > 50 * 1024 * 1024))
+                .map(|f| name_of(f))
+                .collect();
+            if !big.is_empty() {
+                message += &format!(
+                    ". Warning: {} over 50 MB and no Git LFS rule was found in this repo: {}",
+                    files_text(big.len()),
+                    big.join(", ")
+                );
+            }
+        }
+    }
     if skipped > 0 {
         message += &format!(", {skipped} already there and left alone");
     }
