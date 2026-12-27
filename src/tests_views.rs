@@ -251,6 +251,25 @@ fn extensions_combine_with_folder_and_search() {
 }
 
 #[test]
+fn following_a_linked_file_clears_filters_that_would_hide_it() {
+    let mut rt = app();
+    rt.update(|s, _| s.toggle_extension("fbx"));
+    settle(&mut rt);
+    let target = rt
+        .state
+        .lib
+        .files
+        .iter()
+        .find(|f| f.name() == "knight_albedo_4k.png")
+        .expect("demo file")
+        .clone();
+    rt.update(|s, tx| s.show_linked(&target, tx));
+    settle(&mut rt);
+    assert!(rt.state.views.extensions.on.is_empty());
+    assert!(names(&rt).contains(&"knight_albedo_4k.png"));
+}
+
+#[test]
 fn typed_extensions_filter_too() {
     for typed in [".fbx", "ext:fbx"] {
         let mut rt = app();

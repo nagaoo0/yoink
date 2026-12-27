@@ -35,6 +35,7 @@ const FAILED: u8 = 1;
 const UNAVAILABLE: u8 = 2;
 /// tells a child that nobody is waiting at the screen for its work
 const BACKGROUND: &str = "--background";
+const UNREADABLE_NAME: &str = "the file name has characters that cannot be read";
 
 #[derive(Debug)]
 pub enum Answer {
@@ -135,11 +136,17 @@ impl Worker {
     }
 
     pub fn make(&mut self, path: &str) -> Answer {
+        if path.contains(['\n', '\r', '\t']) {
+            return Answer::Failed(UNREADABLE_NAME.into());
+        }
         self.ask(path)
     }
 
     /// `Answer::Picture` holds what `large` wrote
     pub fn picture(&mut self, path: &str, side: u32) -> Answer {
+        if path.contains(['\n', '\r', '\t']) {
+            return Answer::Failed(UNREADABLE_NAME.into());
+        }
         self.ask(&format!("{side}\t{path}"))
     }
 

@@ -354,7 +354,7 @@ impl Names {
         let mut c = Cur::new(data, offset.into())?;
         let hashes = if s.ue4 >= NAME_HASHES { 4 } else { 0 };
         let count = c.fits(count, 4 + hashes)?;
-        let mut names = Vec::with_capacity(count);
+        let mut names = Vec::with_capacity(count.min(1 << 16));
         for _ in 0..count {
             let name = c.string()?;
             if name.len() > MAX_NAME {
@@ -391,7 +391,7 @@ fn imports(data: &[u8], s: &Summary, names: &Names) -> Result<Vec<Import>> {
     let (count, offset) = s.imports;
     let mut c = Cur::new(data, offset.into())?;
     let count = c.fits(count, 28)?;
-    let mut out = Vec::with_capacity(count);
+    let mut out = Vec::with_capacity(count.min(1 << 16));
     for _ in 0..count {
         names.next(&mut c)?;
         let (class, _) = names.next(&mut c)?;
@@ -420,7 +420,7 @@ fn exports(data: &[u8], s: &Summary, names: &Names) -> Result<Vec<Export>> {
     let (count, offset) = s.exports;
     let mut c = Cur::new(data, offset.into())?;
     let count = c.fits(count, 60)?;
-    let mut out = Vec::with_capacity(count);
+    let mut out = Vec::with_capacity(count.min(1 << 16));
     let since = |v: i32, bytes: usize| if s.ue4.max(s.ue5) >= v { bytes } else { 0 };
     for _ in 0..count {
         let class = c.i32()?;
@@ -516,7 +516,7 @@ fn soft_references(data: &[u8], s: &Summary, names: &Names) -> Result<Vec<String
     let mut c = Cur::new(data, offset.into())?;
     let by_name = s.ue4 >= SOFT_OBJECT_PATH;
     let count = c.fits(count, if by_name { 8 } else { 4 })?;
-    let mut out = Vec::with_capacity(count);
+    let mut out = Vec::with_capacity(count.min(1 << 16));
     for _ in 0..count {
         let mut path = if by_name {
             names.full(&mut c)?

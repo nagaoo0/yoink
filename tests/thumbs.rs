@@ -106,6 +106,18 @@ fn a_child_that_hangs_or_dies_is_replaced() {
 }
 
 #[test]
+fn names_with_separators_are_refused_without_starting_a_worker() {
+    let mut worker = Worker::new("missing.exe".into(), Duration::from_secs(1));
+    for name in ["a\tb.png", "a\nb.png", "a\rb.png"] {
+        assert!(matches!(worker.make(name), Answer::Failed(_)), "{name:?}");
+        assert!(
+            matches!(worker.picture(name, 64), Answer::Failed(_)),
+            "{name:?}"
+        );
+    }
+}
+
+#[test]
 fn a_library_gets_its_pictures() {
     let temp = Temp::new("library");
     let files = ["broken.png", "good.png"].map(|name| {

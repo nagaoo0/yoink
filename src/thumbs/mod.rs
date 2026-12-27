@@ -446,7 +446,7 @@ impl Thumbs {
         let left: usize = lanes.iter().map(|j| j.rest.len() + j.busy.len()).sum();
         lanes
             .iter()
-            .any(|j| !j.rest.is_empty())
+            .any(|j| !j.rest.is_empty() || !j.busy.is_empty())
             .then(|| (inner.total.saturating_sub(left), inner.total))
     }
 

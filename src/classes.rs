@@ -45,7 +45,11 @@ fn work(jobs: &Receiver<Arc<File>>, stop: &AtomicBool, done: impl Fn(Classes)) {
                 continue;
             };
             let stem = file.name().rsplit_once('.').map_or("", |n| n.0);
-            let class = unreal::read_from(&mut open, stem).map(|p| p.class);
+            let class = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                unreal::read_from(&mut open, stem).map(|p| p.class).ok()
+            }))
+            .ok()
+            .flatten();
             found.push((file, class.unwrap_or_default()));
             if since.elapsed() >= BATCH {
                 done(std::mem::take(&mut found));

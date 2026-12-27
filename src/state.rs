@@ -312,8 +312,10 @@ impl State {
         self.lists = lists;
         // a tag that is gone cannot be unchosen in the sidebar
         let names = &self.lists.tags;
+        let had_tag = !self.tagged.is_empty();
         self.tagged.retain(|t| names.iter().any(|n| &n.name == t));
-        let searched = tags_changed && !(self.query.text.is_empty() && self.tagged.is_empty());
+        let searched =
+            tags_changed && !(self.query.text.is_empty() && !had_tag && self.tagged.is_empty());
         if let Some(name) = &self.created
             && let Some(new) = self.lists.collections.iter().find(|c| &c.name == name)
         {

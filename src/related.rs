@@ -178,6 +178,10 @@ impl State {
         self.query.clear();
         self.chips = [false; CHIPS.len()];
         self.tagged.clear();
+        self.views.extensions.on.clear();
+        if file.kind == yoink::library::Kind::Code {
+            self.show_code = true;
+        }
         if let Some(folder) = parent_folder(&file.path) {
             self.set_place(Place::Folder(folder));
         }
