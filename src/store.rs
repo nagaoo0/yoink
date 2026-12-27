@@ -1,0 +1,278 @@
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::Path;
+use std::sync::Arc;
+
+use rusqlite::{Connection, Result, ToSql};
+
+use crate::indexer::{Collection, Links, Lists, Tag};
+use crate::library::File;
+
+pub struct Store(Connection);
+
+#[derive(Default)]
+pub struct Changes {
+    /// the full new list of roots, if it changed
+    pub roots: Option<Vec<String>>,
+    pub put: Vec<Arc<File>>,
+    pub remove: Vec<String>,
+}
+
+impl Changes {
+    pub fn is_empty(&self) -> bool {
+        self.roots.is_none() && self.put.is_empty() && self.remove.is_empty()
+    }
+}
+
+impl Store {
+    pub fn open(data_dir: &Path) -> Result<Store> {
+        // if this fails, opening the database reports it
+        let _ = std::fs::create_dir_all(data_dir);
+        let db = Connection::open(data_dir.join("index.db"))?;
+        db.execute_batch(
+            "create table if not exists roots (path text primary key);
+             create table if not exists files (
+                 path text primary key, size integer not null, modified integer not null
+             ) without rowid;
+             create table if not exists classes (
+                 path text primary key, size integer not null, modified integer not null,
+                 class text not null
+             ) without rowid;
+             create table if not exists favourites (path text primary key);
+             create table if not exists collections (id integer primary key, name text not null);
+             create table if not exists members (
+                 collection integer not null, path text not null, primary key (collection, path)
+             ) without rowid;
+             create table if not exists tags (
+                 name text not null, path text not null, primary key (name, path)
+             ) without rowid;
+             create table if not exists links (
+                 a text not null, b text not null, linked integer not null, primary key (a, b)
+             ) without rowid;",
+        )?;
+        Ok(Store(db))
+    }
+
+    pub fn load(&self) -> Result<(Vec<String>, Vec<File>)> {
+        let roots = self
+            .0
+            .prepare("select path from roots order by path")?
+            .query_map((), |row| row.get(0))?
+            .collect::<Result<_>>()?;
+        let mut classes: HashMap<String, (i64, i64, String)> = self
+            .0
+            .prepare("select path, size, modified, class from classes")?
+            .query_map((), |row| {
+                Ok((row.get(0)?, (row.get(1)?, row.get(2)?, row.get(3)?)))
+            })?
+            .collect::<Result<_>>()?;
+        let files = self
+            .0
+            .prepare("select path, size, modified from files")?
+            .query_map((), |row| {
+                let size: i64 = row.get(1)?;
+                let mut file = File::new(row.get(0)?, size as u64, row.get(2)?);
+                if let Some((s, m, class)) = classes.remove(&file.path)
+                    && (s, m) == (size, file.modified)
+                {
+                    file.set_class(class);
+                }
+                Ok(file)
+            })?
+            .collect::<Result<_>>()?;
+        Ok((roots, files))
+    }
+
+    pub fn load_lists(&self) -> Result<Lists> {
+        let favourites = self
+            .0
+            .prepare("select path from favourites order by path")?
+            .query_map((), |row| row.get(0))?
+            .collect::<Result<_>>()?;
+        let mut members = self
+            .0
+            .prepare("select path from members where collection = ?1")?;
+        let collections = self
+            .0
+            .prepare("select id, name from collections")?
+            .query_map((), |row| {
+                let id = row.get(0)?;
+                let files: BTreeSet<String> = members
+                    .query_map([id], |row| row.get(0))?
+                    .collect::<Result<_>>()?;
+                Ok(Collection {
+                    id,
+                    name: row.get(1)?,
+                    files: Arc::new(files),
+                })
+            })?
+            .collect::<Result<_>>()?;
+
+        let mut tags: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut statement = self.0.prepare("select name, path from tags")?;
+        let mut rows = statement.query(())?;
+        while let Some(row) = rows.next()? {
+            tags.entry(row.get(0)?).or_default().insert(row.get(1)?);
+        }
+        let tags = tags
+            .into_iter()
+            .map(|(name, files)| Tag {
+                name,
+                files: Arc::new(files),
+            })
+            .collect();
+
+        let mut links = Links::default();
+        let mut statement = self.0.prepare("select a, b, linked from links")?;
+        let mut rows = statement.query(())?;
+        while let Some(row) = rows.next()? {
+            let (a, b): (String, String) = (row.get(0)?, row.get(1)?);
+            links.set(&a, &b, row.get(2)?);
+        }
+
+        Ok(Lists {
+            favourites,
+            collections,
+            tags,
+            links: Arc::new(links),
+        })
+    }
+
+    pub fn set_favourite(&mut self, folder: &str, on: bool) -> Result<()> {
+        let sql = if on {
+            "insert or ignore into favourites values (?1)"
+        } else {
+            "delete from favourites where path = ?1"
+        };
+        self.0.execute(sql, [folder])?;
+        Ok(())
+    }
+
+    pub fn create_collection(
+        &mut self,
+        id: i64,
+        name: &str,
+        files: &BTreeSet<String>,
+    ) -> Result<()> {
+        let tx = self.0.transaction()?;
+        tx.execute("insert into collections values (?1, ?2)", (id, name))?;
+        {
+            let mut add = tx.prepare("insert into members values (?1, ?2)")?;
+            for file in files {
+                add.execute((id, file))?;
+            }
+        }
+        tx.commit()
+    }
+
+    pub fn rename_collection(&mut self, id: i64, name: &str) -> Result<()> {
+        self.0
+            .execute("update collections set name = ?2 where id = ?1", (id, name))?;
+        Ok(())
+    }
+
+    pub fn delete_collection(&mut self, id: i64) -> Result<()> {
+        let tx = self.0.transaction()?;
+        tx.execute("delete from members where collection = ?1", [id])?;
+        tx.execute("delete from collections where id = ?1", [id])?;
+        tx.commit()
+    }
+
+    pub fn add_members(&mut self, id: i64, files: &[String]) -> Result<()> {
+        self.each_file("insert or ignore into members values (?1, ?2)", id, files)
+    }
+
+    pub fn remove_members(&mut self, id: i64, files: &[String]) -> Result<()> {
+        let sql = "delete from members where collection = ?1 and path = ?2";
+        self.each_file(sql, id, files)
+    }
+
+    pub fn tag(&mut self, name: &str, files: &[String]) -> Result<()> {
+        self.each_file("insert or ignore into tags values (?1, ?2)", name, files)
+    }
+
+    pub fn untag(&mut self, name: &str, files: &[String]) -> Result<()> {
+        let sql = "delete from tags where name = ?1 and path = ?2";
+        self.each_file(sql, name, files)
+    }
+
+    fn each_file(&mut self, sql: &str, key: impl ToSql, files: &[String]) -> Result<()> {
+        let tx = self.0.transaction()?;
+        {
+            let mut statement = tx.prepare(sql)?;
+            for file in files {
+                statement.execute((&key, file))?;
+            }
+        }
+        tx.commit()
+    }
+
+    /// a pair is stored in both directions, so renaming needs no order between them
+    pub fn set_link(&mut self, a: &str, b: &str, linked: bool) -> Result<()> {
+        let tx = self.0.transaction()?;
+        for pair in [(a, b), (b, a)] {
+            tx.execute(
+                "insert or replace into links values (?1, ?2, ?3)",
+                (pair.0, pair.1, linked),
+            )?;
+        }
+        tx.commit()
+    }
+
+    /// writes every path of the lists anew, after files were renamed
+    pub fn rewrite_lists(&mut self, lists: &Lists) -> Result<()> {
+        let tx = self.0.transaction()?;
+        tx.execute_batch(
+            "delete from favourites; delete from members; delete from tags; delete from links;",
+        )?;
+        {
+            let mut favourite = tx.prepare("insert into favourites values (?1)")?;
+            for folder in &lists.favourites {
+                favourite.execute([folder])?;
+            }
+            let mut member = tx.prepare("insert into members values (?1, ?2)")?;
+            for collection in &lists.collections {
+                for file in collection.files.iter() {
+                    member.execute((collection.id, file))?;
+                }
+            }
+            let mut tag = tx.prepare("insert into tags values (?1, ?2)")?;
+            for t in &lists.tags {
+                for file in t.files.iter() {
+                    tag.execute((&t.name, file))?;
+                }
+            }
+            let mut link = tx.prepare("insert into links values (?1, ?2, ?3)")?;
+            for (a, b, linked) in lists.links.pairs() {
+                link.execute((a, b, linked))?;
+            }
+        }
+        tx.commit()
+    }
+
+    pub fn apply(&mut self, changes: &Changes) -> Result<()> {
+        let tx = self.0.transaction()?;
+        if let Some(roots) = &changes.roots {
+            tx.execute("delete from roots", ())?;
+            for root in roots {
+                tx.execute("insert into roots values (?1)", [root])?;
+            }
+        }
+        {
+            let mut remove = tx.prepare("delete from files where path = ?1")?;
+            let mut forget = tx.prepare("delete from classes where path = ?1")?;
+            for path in &changes.remove {
+                remove.execute([path])?;
+                forget.execute([path])?;
+            }
+            let mut class = tx.prepare("insert or replace into classes values (?1, ?2, ?3, ?4)")?;
+            let mut put = tx.prepare("insert or replace into files values (?1, ?2, ?3)")?;
+            for file in &changes.put {
+                put.execute((&file.path, file.size as i64, file.modified))?;
+                if let Some(name) = &file.class {
+                    class.execute((&file.path, file.size as i64, file.modified, name))?;
+                }
+            }
+        }
+        tx.commit()
+    }
+}

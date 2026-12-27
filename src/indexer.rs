@@ -1,0 +1,1220 @@
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::fs;
+use std::io::ErrorKind;
+use std::ops::Bound;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use notify::event::{EventKind, ModifyKind, RenameMode};
+use notify::{RecommendedWatcher, RecursiveMode, Watcher};
+
+use crate::classes::{self, Classes};
+use crate::library::{File, Library, prefix};
+use crate::scan::{self, Scan};
+use crate::store::{Changes, Store};
+use crate::unreal;
+
+const BATCH: Duration = Duration::from_millis(200);
+/// how often the roots are looked at, to notice one going away or coming back
+const RECHECK: Duration = Duration::from_secs(2);
+
+pub enum Update {
+    Library(Arc<Library>),
+    /// folder being scanned, None when idle
+    Scanning(Option<String>),
+    Error(String),
+    /// sent after loading and after every change
+    Lists(Arc<Lists>),
+}
+
+/// what the user put together by hand, kept even while the files are not indexed
+#[derive(Clone, Default)]
+pub struct Lists {
+    /// sorted folder paths
+    pub favourites: Vec<String>,
+    /// sorted by name, ignoring case
+    pub collections: Vec<Collection>,
+    /// sorted by name, ignoring case
+    pub tags: Vec<Tag>,
+    pub links: Arc<Links>,
+}
+
+#[derive(Clone)]
+pub struct Collection {
+    pub id: i64,
+    pub name: String,
+    pub files: Arc<BTreeSet<String>>,
+}
+
+#[derive(Clone)]
+pub struct Tag {
+    pub name: String,
+    pub files: Arc<BTreeSet<String>>,
+}
+
+/// pairs of files linked by hand, and pairs the user does not want linked
+#[derive(Clone, Default)]
+pub struct Links(BTreeMap<String, BTreeMap<String, bool>>);
+
+impl Links {
+    /// the other file of each pair with this one; true if linked, false if hidden
+    pub fn of(&self, path: &str) -> impl Iterator<Item = (&str, bool)> {
+        let others = self.0.get(path).into_iter().flatten();
+        others.map(|(other, linked)| (other.as_str(), *linked))
+    }
+
+    pub fn set(&mut self, a: &str, b: &str, linked: bool) {
+        for (from, to) in [(a, b), (b, a)] {
+            let others = self.0.entry(from.to_owned()).or_default();
+            others.insert(to.to_owned(), linked);
+        }
+    }
+
+    /// every pair, once in each direction
+    pub(crate) fn pairs(&self) -> impl Iterator<Item = (&str, &str, bool)> {
+        self.0.iter().flat_map(|(a, others)| {
+            others
+                .iter()
+                .map(move |(b, linked)| (a.as_str(), b.as_str(), *linked))
+        })
+    }
+}
+
+enum Msg {
+    Add(PathBuf),
+    Remove(String),
+    Watch(String, notify::Result<notify::Event>),
+    Scanned(PathBuf, Scan),
+    Classed(Classes),
+    /// whether each root can be read
+    Probed(Vec<(String, bool)>),
+    Favourite(String, bool),
+    Create(String, Vec<String>),
+    Rename(i64, String),
+    Delete(i64),
+    AddFiles(i64, Vec<String>),
+    RemoveFiles(i64, Vec<String>),
+    Tag(String, Vec<String>),
+    Untag(String, Vec<String>),
+    Link(String, String, bool),
+    Rescan(String),
+    Stop,
+}
+
+/// dropping it saves what was sent so far and stops the background threads
+pub struct Indexer {
+    tx: Sender<Msg>,
+    stop: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl Indexer {
+    pub fn start(data_dir: PathBuf, publish: impl Fn(Update) + Send + 'static) -> Indexer {
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let own = own_folder(&data_dir);
+        Indexer::launch(data_dir, publish, stop, move |dir| {
+            scan::scan(dir, &own, &flag)
+        })
+    }
+
+    fn launch(
+        data_dir: PathBuf,
+        publish: impl Fn(Update) + Send + 'static,
+        stop: Arc<AtomicBool>,
+        scan: impl Fn(&Path) -> Scan + Send + 'static,
+    ) -> Indexer {
+        let (tx, rx) = mpsc::channel();
+
+        // neither thread is joined: a read from a dead network drive can take very long
+        let (scanner, jobs) = mpsc::channel::<PathBuf>();
+        let (results, stopped) = (tx.clone(), stop.clone());
+        thread::spawn(move || {
+            for dir in jobs {
+                let found = scan(&dir);
+                if stopped.load(Ordering::Relaxed) {
+                    break;
+                }
+                let _ = results.send(Msg::Scanned(dir, found));
+            }
+        });
+        let (prober, asked) = mpsc::channel::<Vec<String>>();
+        let results = tx.clone();
+        thread::spawn(move || {
+            for roots in asked {
+                let readable = |root: String| {
+                    let ok = fs::read_dir(&root).is_ok();
+                    (root, ok)
+                };
+                let found = roots.into_iter().map(readable).collect();
+                let _ = results.send(Msg::Probed(found));
+            }
+        });
+
+        let results = tx.clone();
+        let classer = classes::start(stop.clone(), move |found| {
+            let _ = results.send(Msg::Classed(found));
+        });
+
+        let events = tx.clone();
+        let worker = thread::spawn(move || {
+            Worker {
+                own: own_folder(&data_dir),
+                roots: Vec::new(),
+                offline: BTreeSet::new(),
+                files: BTreeMap::new(),
+                lists: Lists::default(),
+                next_id: 1,
+                store: None,
+                watchers: HashMap::new(),
+                unwatchable: HashSet::new(),
+                jobs: VecDeque::new(),
+                scanning: None,
+                scanner,
+                prober,
+                classer,
+                probe_at: None,
+                events,
+                publish: Box::new(publish),
+            }
+            .run(&data_dir, &rx)
+        });
+        Indexer {
+            tx,
+            stop,
+            worker: Some(worker),
+        }
+    }
+
+    fn send(&self, msg: Msg) {
+        let _ = self.tx.send(msg);
+    }
+
+    pub fn add_folder(&self, path: PathBuf) {
+        self.send(Msg::Add(path));
+    }
+
+    /// only forgets it in the index, never touches the disk
+    pub fn remove_folder(&self, path: &str) {
+        self.send(Msg::Remove(path.to_owned()));
+    }
+
+    /// reads a source folder again, or looks for it if it is away
+    pub fn rescan(&self, root: &str) {
+        self.send(Msg::Rescan(root.to_owned()));
+    }
+
+    pub fn set_favourite(&self, folder: &str, on: bool) {
+        self.send(Msg::Favourite(folder.to_owned(), on));
+    }
+
+    pub fn create_collection(&self, name: &str, files: Vec<String>) {
+        self.send(Msg::Create(name.to_owned(), files));
+    }
+
+    pub fn rename_collection(&self, id: i64, name: &str) {
+        self.send(Msg::Rename(id, name.to_owned()));
+    }
+
+    pub fn delete_collection(&self, id: i64) {
+        self.send(Msg::Delete(id));
+    }
+
+    pub fn add_to_collection(&self, id: i64, files: Vec<String>) {
+        self.send(Msg::AddFiles(id, files));
+    }
+
+    pub fn remove_from_collection(&self, id: i64, files: Vec<String>) {
+        self.send(Msg::RemoveFiles(id, files));
+    }
+
+    /// creates the tag if it is new
+    pub fn tag(&self, name: &str, files: Vec<String>) {
+        self.send(Msg::Tag(name.to_owned(), files));
+    }
+
+    /// a tag left without files disappears
+    pub fn untag(&self, name: &str, files: Vec<String>) {
+        self.send(Msg::Untag(name.to_owned(), files));
+    }
+
+    pub fn link(&self, a: &str, b: &str) {
+        self.send(Msg::Link(a.to_owned(), b.to_owned(), true));
+    }
+
+    /// also hides a link that was only suggested
+    pub fn unlink(&self, a: &str, b: &str) {
+        self.send(Msg::Link(a.to_owned(), b.to_owned(), false));
+    }
+}
+
+impl Drop for Indexer {
+    fn drop(&mut self) {
+        // abandons a running scan; everything sent before is still handled
+        self.stop.store(true, Ordering::Relaxed);
+        self.send(Msg::Stop);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+pub fn data_dir() -> PathBuf {
+    match std::env::var_os("YOINK_DATA") {
+        Some(dir) => dir.into(),
+        None => PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("Yoink"),
+    }
+}
+
+/// the data folder as scans compare it
+fn own_folder(data_dir: &Path) -> String {
+    normalize(data_dir).unwrap_or_default().to_lowercase()
+}
+
+/// what the watchers reported since the last flush
+#[derive(Default)]
+struct Pending {
+    /// true if a folder there has to be scanned
+    paths: BTreeMap<PathBuf, bool>,
+    renames: Vec<(String, PathBuf, PathBuf)>,
+    /// the first half of a rename, per root
+    from: HashMap<String, PathBuf>,
+}
+
+struct Worker {
+    own: String,
+    roots: Vec<String>,
+    /// roots that cannot be read now
+    offline: BTreeSet<String>,
+    files: BTreeMap<String, Arc<File>>,
+    lists: Lists,
+    next_id: i64,
+    store: Option<Store>,
+    watchers: HashMap<String, RecommendedWatcher>,
+    /// readable roots that refused a watcher, so they are not rescanned over and over
+    unwatchable: HashSet<String>,
+    /// folders sent to the scanner and not answered yet, oldest first
+    jobs: VecDeque<PathBuf>,
+    /// the root last reported as being scanned
+    scanning: Option<String>,
+    scanner: Sender<PathBuf>,
+    prober: Sender<Vec<String>>,
+    /// reads the class of unreal packages
+    classer: Sender<Arc<File>>,
+    /// None while the prober is busy
+    probe_at: Option<Instant>,
+    events: Sender<Msg>,
+    publish: Box<dyn Fn(Update) + Send>,
+}
+
+impl Worker {
+    fn run(mut self, data_dir: &Path, rx: &Receiver<Msg>) {
+        self.load(data_dir);
+        self.publish_lists();
+        self.publish_library();
+        // the first look at the roots watches and scans them
+        self.probe_at = Some(Instant::now());
+
+        let mut pending = Pending::default();
+        let mut deadline: Option<Instant> = None;
+        loop {
+            let now = Instant::now();
+            if self.probe_at.is_some_and(|at| at <= now) {
+                self.probe_at = None;
+                let _ = self.prober.send(self.roots.clone());
+            }
+            // changes on disk wait while a scan runs, its result may be older than they are
+            let flush_at = deadline.filter(|_| self.jobs.is_empty());
+            // checked first, so a steady stream of events cannot hold it back
+            if flush_at.is_some_and(|at| at <= now) {
+                deadline = None;
+                self.flush(std::mem::take(&mut pending));
+                continue;
+            }
+            let msg = match flush_at.into_iter().chain(self.probe_at).min() {
+                None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+                Some(at) => rx.recv_timeout(at.saturating_duration_since(now)),
+            };
+            match msg {
+                Ok(Msg::Add(path)) => self.add(&path),
+                Ok(Msg::Remove(path)) => self.remove(&path),
+                Ok(Msg::Rescan(root)) => self.rescan(root),
+                Ok(Msg::Favourite(folder, on)) => self.set_favourite(folder, on),
+                Ok(Msg::Create(name, files)) => self.create_collection(&name, files),
+                Ok(Msg::Rename(id, name)) => self.rename_collection(id, &name),
+                Ok(Msg::Delete(id)) => self.delete_collection(id),
+                Ok(Msg::AddFiles(id, files)) => self.add_files(id, files),
+                Ok(Msg::RemoveFiles(id, files)) => self.remove_files(id, &files),
+                Ok(Msg::Tag(name, files)) => self.tag(&name, files),
+                Ok(Msg::Untag(name, files)) => self.untag(&name, &files),
+                Ok(Msg::Link(a, b, linked)) => self.set_link(&a, &b, linked),
+                Ok(Msg::Watch(root, event)) => {
+                    self.collect(root, event, &mut pending);
+                    deadline.get_or_insert_with(|| Instant::now() + BATCH);
+                }
+                Ok(Msg::Scanned(dir, found)) => {
+                    self.jobs.pop_front();
+                    self.scanned(&dir, found);
+                    self.publish_scanning();
+                }
+                Ok(Msg::Probed(roots)) => self.probed(roots),
+                Ok(Msg::Classed(found)) => self.classed(found),
+                Err(RecvTimeoutError::Timeout) => {}
+                Ok(Msg::Stop) | Err(RecvTimeoutError::Disconnected) => {
+                    // renames seen but not handled yet would be lost for the lists
+                    self.flush(pending);
+                    return;
+                }
+            }
+        }
+    }
+
+    fn load(&mut self, data_dir: &Path) {
+        let loaded =
+            Store::open(data_dir).and_then(|store| Ok((store.load()?, store.load_lists()?, store)));
+        match loaded {
+            Ok(((roots, files), lists, store)) => {
+                self.next_id = lists.collections.iter().map(|c| c.id).max().unwrap_or(0) + 1;
+                self.lists = lists;
+                self.sort_lists();
+                self.roots = roots;
+                self.files = files
+                    .into_iter()
+                    .map(|f| (f.path.clone(), Arc::new(f)))
+                    .collect();
+                self.store = Some(store);
+                self.files.values().for_each(|f| self.ask_class(f));
+            }
+            Err(e) => self.error(format!(
+                "Can't open the index in {}, changes will not be saved: {e}",
+                data_dir.display()
+            )),
+        }
+    }
+
+    fn error(&self, message: String) {
+        (self.publish)(Update::Error(message));
+    }
+
+    fn publish_library(&self) {
+        let files = self.files.values().cloned().collect();
+        let mut library = Library::new(self.roots.clone(), files);
+        library.offline = self.offline.iter().cloned().collect();
+        (self.publish)(Update::Library(Arc::new(library)));
+    }
+
+    /// saves changed files and roots and publishes the result
+    fn commit(&mut self, changes: Changes) {
+        if changes.is_empty() {
+            return;
+        }
+        if let Some(Err(e)) = self.store.as_mut().map(|s| s.apply(&changes)) {
+            self.error(format!("Can't save the index: {e}"));
+        }
+        changes.put.iter().for_each(|f| self.ask_class(f));
+        self.publish_library();
+    }
+
+    fn ask_class(&self, file: &Arc<File>) {
+        if file.class.is_none() && unreal::is_package(&file.path) {
+            let _ = self.classer.send(file.clone());
+        }
+    }
+
+    fn classed(&mut self, found: Classes) {
+        let mut changes = Changes::default();
+        for (read, class) in found {
+            // not if it changed or went while it was being read
+            let now = self.files.get(&read.path);
+            if now.is_some_and(|f| Arc::ptr_eq(f, &read)) {
+                let mut file = File::new(read.path.clone(), read.size, read.modified);
+                file.set_class(class);
+                let file = Arc::new(file);
+                self.files.insert(file.path.clone(), file.clone());
+                changes.put.push(file);
+            }
+        }
+        self.commit(changes);
+    }
+
+    fn publish_lists(&self) {
+        (self.publish)(Update::Lists(Arc::new(self.lists.clone())));
+    }
+
+    /// writes one change of the lists and publishes the result
+    fn save_lists(&mut self, write: impl FnOnce(&mut Store) -> rusqlite::Result<()>) {
+        match self.store.as_mut().map(write) {
+            Some(Ok(())) => {}
+            Some(Err(e)) => self.error(format!("Can't save: {e}")),
+            None => self.error("Not saved, the index could not be opened".into()),
+        }
+        self.publish_lists();
+    }
+
+    fn set_favourite(&mut self, folder: String, on: bool) {
+        match (self.lists.favourites.binary_search(&folder), on) {
+            (Err(i), true) => self.lists.favourites.insert(i, folder.clone()),
+            (Ok(i), false) => {
+                self.lists.favourites.remove(i);
+            }
+            _ => return,
+        }
+        self.save_lists(|store| store.set_favourite(&folder, on));
+    }
+
+    /// the trimmed name, if no other collection than `id` has it
+    fn free_name(&self, name: &str, id: Option<i64>) -> Option<String> {
+        let name = name.trim();
+        if name.is_empty() {
+            self.error("A collection needs a name".into());
+            return None;
+        }
+        let lower = name.to_lowercase();
+        let taken = |c: &Collection| Some(c.id) != id && c.name.to_lowercase() == lower;
+        if self.lists.collections.iter().any(taken) {
+            self.error(format!("There is already a collection called {name}"));
+            return None;
+        }
+        Some(name.to_owned())
+    }
+
+    fn sort_lists(&mut self) {
+        self.lists
+            .collections
+            .sort_by_cached_key(|c| c.name.to_lowercase());
+        self.lists
+            .tags
+            .sort_by_cached_key(|t| t.name.to_lowercase());
+    }
+
+    fn collection(&mut self, id: i64) -> Option<&mut Collection> {
+        self.lists.collections.iter_mut().find(|c| c.id == id)
+    }
+
+    fn create_collection(&mut self, name: &str, files: Vec<String>) {
+        let Some(name) = self.free_name(name, None) else {
+            return;
+        };
+        let id = self.next_id;
+        self.next_id += 1;
+        let files: BTreeSet<String> = files.into_iter().collect();
+        let collection = Collection {
+            id,
+            name: name.clone(),
+            files: Arc::new(files),
+        };
+        let files = collection.files.clone();
+        self.lists.collections.push(collection);
+        self.sort_lists();
+        self.save_lists(|store| store.create_collection(id, &name, &files));
+    }
+
+    fn rename_collection(&mut self, id: i64, name: &str) {
+        let Some(name) = self.free_name(name, Some(id)) else {
+            return;
+        };
+        let Some(collection) = self.collection(id) else {
+            return;
+        };
+        collection.name.clone_from(&name);
+        self.sort_lists();
+        self.save_lists(|store| store.rename_collection(id, &name));
+    }
+
+    fn delete_collection(&mut self, id: i64) {
+        self.lists.collections.retain(|c| c.id != id);
+        self.save_lists(|store| store.delete_collection(id));
+    }
+
+    fn add_files(&mut self, id: i64, files: Vec<String>) {
+        let Some(collection) = self.collection(id) else {
+            return;
+        };
+        Arc::make_mut(&mut collection.files).extend(files.iter().cloned());
+        self.save_lists(|store| store.add_members(id, &files));
+    }
+
+    fn remove_files(&mut self, id: i64, files: &[String]) {
+        let Some(collection) = self.collection(id) else {
+            return;
+        };
+        let members = Arc::make_mut(&mut collection.files);
+        for file in files {
+            members.remove(file);
+        }
+        self.save_lists(|store| store.remove_members(id, files));
+    }
+
+    /// where the tag with this name is, ignoring case
+    fn find_tag(&self, name: &str) -> Option<usize> {
+        let lower = name.to_lowercase();
+        let tags = &self.lists.tags;
+        tags.iter().position(|t| t.name.to_lowercase() == lower)
+    }
+
+    fn tag(&mut self, name: &str, files: Vec<String>) {
+        let name = name.trim();
+        if name.is_empty() {
+            return self.error("A tag needs a name".into());
+        }
+        if files.is_empty() {
+            return;
+        }
+        let i = self.find_tag(name).unwrap_or_else(|| {
+            self.lists.tags.push(Tag {
+                name: name.to_owned(),
+                files: Arc::default(),
+            });
+            self.lists.tags.len() - 1
+        });
+        let tag = &mut self.lists.tags[i];
+        let name = tag.name.clone();
+        Arc::make_mut(&mut tag.files).extend(files.iter().cloned());
+        self.sort_lists();
+        self.save_lists(|store| store.tag(&name, &files));
+    }
+
+    fn untag(&mut self, name: &str, files: &[String]) {
+        let Some(i) = self.find_tag(name.trim()) else {
+            return;
+        };
+        let tag = &mut self.lists.tags[i];
+        let name = tag.name.clone();
+        let members = Arc::make_mut(&mut tag.files);
+        for file in files {
+            members.remove(file);
+        }
+        if members.is_empty() {
+            self.lists.tags.remove(i);
+        }
+        self.save_lists(|store| store.untag(&name, files));
+    }
+
+    fn set_link(&mut self, a: &str, b: &str, linked: bool) {
+        if a == b {
+            return;
+        }
+        Arc::make_mut(&mut self.lists.links).set(a, b, linked);
+        self.save_lists(|store| store.set_link(a, b, linked));
+    }
+
+    /// gives every entry of the lists that `moved` has a new path for that path,
+    /// true if there was one; `save_moved` writes them
+    fn move_lists(&mut self, moved: impl Fn(&str) -> Option<String>) -> bool {
+        let mut changed = false;
+        for folder in &mut self.lists.favourites {
+            if let Some(new) = moved(folder) {
+                *folder = new;
+                changed = true;
+            }
+        }
+        self.lists.favourites.sort_unstable();
+        self.lists.favourites.dedup();
+
+        let collections = self.lists.collections.iter_mut().map(|c| &mut c.files);
+        let tags = self.lists.tags.iter_mut().map(|t| &mut t.files);
+        for files in collections.chain(tags) {
+            let found: Vec<_> = files
+                .iter()
+                .filter_map(|old| Some((old.clone(), moved(old)?)))
+                .collect();
+            if !found.is_empty() {
+                let files = Arc::make_mut(files);
+                for (old, _) in &found {
+                    files.remove(old);
+                }
+                files.extend(found.into_iter().map(|(_, new)| new));
+                changed = true;
+            }
+        }
+
+        let links: Vec<_> = self
+            .lists
+            .links
+            .pairs()
+            .filter(|(a, b, _)| moved(a).is_some() || moved(b).is_some())
+            .map(|(a, b, linked)| (a.to_owned(), b.to_owned(), linked))
+            .collect();
+        if !links.is_empty() {
+            let all = Arc::make_mut(&mut self.lists.links);
+            // both directions are in there, so this takes each pair out whole
+            for (a, b, _) in &links {
+                if let Some(others) = all.0.get_mut(a) {
+                    others.remove(b);
+                    if others.is_empty() {
+                        all.0.remove(a);
+                    }
+                }
+            }
+            for (a, b, linked) in links {
+                let a = moved(&a).unwrap_or(a);
+                let b = moved(&b).unwrap_or(b);
+                if a != b {
+                    all.set(&a, &b, linked);
+                }
+            }
+            changed = true;
+        }
+        changed
+    }
+
+    fn save_moved(&mut self) {
+        let lists = self.lists.clone();
+        self.save_lists(|store| store.rewrite_lists(&lists));
+    }
+
+    fn watch(&self, root: &str) -> notify::Result<RecommendedWatcher> {
+        let events = self.events.clone();
+        let name = root.to_owned();
+        let mut watcher = notify::recommended_watcher(move |event| {
+            let _ = events.send(Msg::Watch(name.clone(), event));
+        })?;
+        watcher.watch(Path::new(root), RecursiveMode::Recursive)?;
+        Ok(watcher)
+    }
+
+    /// watches and scans a root that can be read and has no watcher
+    fn connect(&mut self, root: &str) {
+        self.offline.remove(root);
+        // watched first, so that nothing changing during the scan is missed
+        match self.watch(root) {
+            Ok(watcher) => {
+                self.watchers.insert(root.to_owned(), watcher);
+                self.unwatchable.remove(root);
+            }
+            Err(e) => {
+                if !self.unwatchable.insert(root.to_owned()) {
+                    return;
+                }
+                self.error(format!("Can't watch {root}: {e}"));
+            }
+        }
+        self.scan(PathBuf::from(root));
+    }
+
+    fn disconnect(&mut self, root: &str) {
+        self.watchers.remove(root);
+        self.unwatchable.remove(root);
+        self.offline.remove(root);
+    }
+
+    fn lost(&mut self, root: &str) {
+        let new = !self.offline.contains(root);
+        self.disconnect(root);
+        self.offline.insert(root.to_owned());
+        if new {
+            self.publish_library();
+        }
+    }
+
+    fn probed(&mut self, roots: Vec<(String, bool)>) {
+        self.probe_at = Some(Instant::now() + RECHECK);
+        for (root, readable) in roots {
+            if !self.roots.contains(&root) {
+                continue;
+            }
+            if !readable {
+                self.lost(&root);
+            } else if !self.watchers.contains_key(&root) {
+                let was_offline = self.offline.contains(&root);
+                self.connect(&root);
+                if was_offline {
+                    self.publish_library();
+                }
+            }
+        }
+    }
+
+    fn scan(&mut self, dir: PathBuf) {
+        let _ = self.scanner.send(dir.clone());
+        self.jobs.push_back(dir);
+        self.publish_scanning();
+    }
+
+    /// small folders picked up by the watchers are not worth reporting
+    fn publish_scanning(&mut self) {
+        let jobs = self.jobs.iter().filter_map(|dir| dir.to_str());
+        let root = jobs
+            .filter(|dir| self.roots.iter().any(|r| r == dir))
+            .map(str::to_owned)
+            .next();
+        if root != self.scanning {
+            self.scanning.clone_from(&root);
+            (self.publish)(Update::Scanning(root));
+        }
+    }
+
+    fn scanned(&mut self, dir: &Path, found: Scan) {
+        let Some(text) = dir.to_str() else {
+            return;
+        };
+        let is_root = self.roots.iter().any(|r| r == text);
+        // the folder may have been removed from the index meanwhile
+        if !is_root && !self.roots.iter().any(|r| text.starts_with(&prefix(r))) {
+            return;
+        }
+        if found.failed.first().is_some_and(|f| f == text) {
+            if is_root {
+                return self.lost(text);
+            }
+            // gone since it was queued, the watcher reports that
+            if !dir.exists() {
+                return;
+            }
+        }
+        let mut changes = Changes::default();
+        self.sync(text, found, &mut changes);
+        self.commit(changes);
+    }
+
+    fn add(&mut self, path: &Path) {
+        let Some(root) = normalize(path).filter(|p| Path::new(p).is_dir()) else {
+            self.error(format!("Can't open folder {}", path.display()));
+            return;
+        };
+        let lower = prefix(&root).to_lowercase();
+        let parent = self
+            .roots
+            .iter()
+            .find(|r| lower.starts_with(&prefix(r).to_lowercase()))
+            .cloned();
+        if let Some(parent) = parent {
+            // already indexed, but a way to say that it is back
+            if !self.watchers.contains_key(&parent) {
+                let was_offline = self.offline.contains(&parent);
+                self.unwatchable.remove(&parent);
+                self.connect(&parent);
+                if was_offline {
+                    self.publish_library();
+                }
+            } else if prefix(&parent).to_lowercase() == lower {
+                self.error(format!("{root} is already added."));
+            } else {
+                self.error(format!("{root} is already added, inside {parent}."));
+            }
+            return;
+        }
+
+        let mut changes = Changes::default();
+        let (children, mut roots): (Vec<String>, Vec<String>) = std::mem::take(&mut self.roots)
+            .into_iter()
+            .partition(|r| prefix(r).to_lowercase().starts_with(&lower));
+        // files of the folders being replaced take the new root's letter case
+        let mut listed = false;
+        for child in children {
+            self.disconnect(&child);
+            let below = prefix(&child);
+            listed |= self.move_lists(|path| {
+                let inside = path == child || path.starts_with(&below);
+                recase(path, &root).filter(|new| inside && new != path)
+            });
+            for old in self.below(&child) {
+                if let Some(new) = recase(&old, &root).filter(|new| *new != old) {
+                    self.move_file(&old, new, &mut changes);
+                }
+            }
+        }
+        if listed {
+            self.save_moved();
+        }
+        roots.push(root.clone());
+        roots.sort_unstable();
+        self.roots = roots;
+        changes.roots = Some(self.roots.clone());
+        // saved before the scan, which may take long or never finish
+        self.commit(changes);
+        self.connect(&root);
+    }
+
+    fn rescan(&mut self, root: String) {
+        if !self.roots.contains(&root) {
+            return;
+        }
+        if self.watchers.contains_key(&root) {
+            self.scan(PathBuf::from(root));
+        } else {
+            // the prober looks for it, so that a dead drive holds nothing up
+            self.unwatchable.remove(&root);
+            if self.probe_at.is_some() {
+                self.probe_at = Some(Instant::now());
+            }
+        }
+    }
+
+    fn remove(&mut self, root: &str) {
+        let Some(i) = self.roots.iter().position(|r| r == root) else {
+            return;
+        };
+        self.roots.remove(i);
+        self.disconnect(root);
+        let mut changes = Changes {
+            roots: Some(self.roots.clone()),
+            ..Changes::default()
+        };
+        for path in self.below(root) {
+            self.drop_file(&path, &mut changes);
+        }
+        self.commit(changes);
+        self.publish_scanning();
+    }
+
+    /// brings the index below a folder in line with a fresh scan of it
+    fn sync(&mut self, dir: &str, found: Scan, changes: &mut Changes) {
+        let mut gone: HashSet<String> = self.below(dir).into_iter().collect();
+        for file in found.files {
+            gone.remove(&file.path);
+            self.put(file, changes);
+        }
+        if let Some(first) = found.failed.first() {
+            for failed in &found.failed {
+                gone.remove(failed);
+                for path in self.below(failed) {
+                    gone.remove(&path);
+                }
+            }
+            let more = match found.failed.len() - 1 {
+                0 => String::new(),
+                n => format!(" and {n} more"),
+            };
+            self.error(format!(
+                "Can't read {first}{more}, keeping what was indexed"
+            ));
+        }
+        for path in gone {
+            self.drop_file(&path, changes);
+        }
+    }
+
+    fn below(&self, dir: &str) -> Vec<String> {
+        let prefix = prefix(dir);
+        self.files
+            .range::<str, _>((Bound::Included(prefix.as_str()), Bound::Unbounded))
+            .map(|(path, _)| path)
+            .take_while(|path| path.starts_with(&prefix))
+            .cloned()
+            .collect()
+    }
+
+    fn put(&mut self, file: File, changes: &mut Changes) {
+        let same = self
+            .files
+            .get(&file.path)
+            .is_some_and(|old| old.size == file.size && old.modified == file.modified);
+        if !same {
+            let file = Arc::new(file);
+            self.files.insert(file.path.clone(), file.clone());
+            changes.put.push(file);
+        }
+    }
+
+    fn drop_file(&mut self, path: &str, changes: &mut Changes) {
+        if self.files.remove(path).is_some() {
+            changes.remove.push(path.to_owned());
+        }
+    }
+
+    fn move_file(&mut self, old: &str, new: String, changes: &mut Changes) {
+        if let Some(file) = self.files.get(old) {
+            let mut moved = File::new(new, file.size, file.modified);
+            if let Some(class) = &file.class {
+                moved.set_class(class.clone());
+            }
+            self.drop_file(old, changes);
+            self.put(moved, changes);
+        }
+    }
+
+    fn collect(&mut self, root: String, event: notify::Result<notify::Event>, to: &mut Pending) {
+        let event = match event {
+            Ok(event) if !event.need_rescan() => event,
+            Ok(_) => {
+                // events were lost; a scan that has not started yet will do
+                let queued = self.jobs.iter().skip(1).any(|d| d == Path::new(&root));
+                if !queued && self.watchers.contains_key(&root) {
+                    self.scan(PathBuf::from(root));
+                }
+                return;
+            }
+            // the next look at the roots watches it again, or reports it gone
+            Err(_) => {
+                self.watchers.remove(&root);
+                return;
+            }
+        };
+        if event.kind.is_remove() && event.paths.iter().any(|p| p == Path::new(&root)) {
+            self.watchers.remove(&root);
+        }
+        // windows sends the two halves of a rename one right after the other
+        match (event.kind, event.paths.as_slice()) {
+            (EventKind::Modify(ModifyKind::Name(RenameMode::From)), [from]) => {
+                to.from.insert(root.clone(), from.clone());
+            }
+            (EventKind::Modify(ModifyKind::Name(RenameMode::To)), [new]) => {
+                if let Some(old) = to.from.remove(&root) {
+                    to.renames.push((root.clone(), old, new.clone()));
+                }
+            }
+            (EventKind::Modify(ModifyKind::Name(RenameMode::Both)), [old, new]) => {
+                to.renames.push((root.clone(), old.clone(), new.clone()));
+            }
+            _ => {}
+        }
+        // windows reports a folder as modified whenever something in it changes,
+        // and those changes arrive as events of their own
+        let deep = !matches!(
+            event.kind,
+            EventKind::Access(_)
+                | EventKind::Modify(
+                    ModifyKind::Any | ModifyKind::Data(_) | ModifyKind::Metadata(_)
+                )
+        );
+        for path in event.paths {
+            *to.paths.entry(path).or_default() |= deep;
+        }
+    }
+
+    fn flush(&mut self, pending: Pending) {
+        let mut changes = Changes::default();
+        let mut listed = false;
+        for (root, old, new) in &pending.renames {
+            listed |= self.follow(root, old, new, &mut changes);
+        }
+        if listed {
+            self.save_moved();
+        }
+        let mut scanned: Option<PathBuf> = None;
+        for (path, deep) in pending.paths {
+            // sorted, so the content of a scanned folder follows right after it
+            if !scanned.as_ref().is_some_and(|dir| path.starts_with(dir))
+                && self.touch(&path, deep, &mut changes)
+            {
+                scanned = Some(path);
+            }
+        }
+        self.commit(changes);
+    }
+
+    /// takes the lists, and the index, along with a renamed file or folder;
+    /// true if the lists changed
+    fn follow(&mut self, root: &str, old: &Path, new: &Path, changes: &mut Changes) -> bool {
+        let (Some(from), Some(to)) = (old.to_str(), new.to_str()) else {
+            return false;
+        };
+        // a program saving a file often renames it away and writes it anew
+        if old.exists() && !renamed_case(old, root) {
+            return false;
+        }
+        let below = prefix(from);
+        let moved = |path: &str| {
+            if path == from {
+                return Some(to.to_owned());
+            }
+            let rest = path.strip_prefix(&below)?;
+            Some(format!("{}{rest}", prefix(to)))
+        };
+        let listed = self.move_lists(moved);
+        // moved in the index at once, so that nothing disappears while a folder is scanned
+        let name = new.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        if new.exists() && !renamed_case(new, root) && !scan::skipped(name) {
+            let mut paths = self.below(from);
+            paths.push(from.to_owned());
+            for path in paths {
+                if let Some(new) = moved(&path) {
+                    self.move_file(&path, new, changes);
+                }
+            }
+        }
+        listed
+    }
+
+    /// updates one path from the disk, true if it is to be scanned as a folder
+    fn touch(&mut self, path: &Path, deep: bool, changes: &mut Changes) -> bool {
+        let lossy = path.to_string_lossy();
+        let Some(root) = self.roots.iter().find(|r| lossy.starts_with(&prefix(r))) else {
+            return false;
+        };
+        let root = root.clone();
+        if lossy[prefix(&root).len()..].split('\\').any(scan::skipped) {
+            return false;
+        }
+        let lower = lossy.to_lowercase();
+        if lower == self.own || lower.starts_with(&prefix(&self.own)) {
+            return false;
+        }
+        let Some(text) = path.to_str().map(str::to_owned) else {
+            self.error(format!("Can't read {lossy}, its name is not valid"));
+            return false;
+        };
+        let meta = match fs::symlink_metadata(path) {
+            // a link, or the old spelling of a name that only changed its letter case
+            Ok(meta) if meta.is_symlink() || renamed_case(path, &root) => None,
+            Ok(meta) => Some(meta),
+            Err(e) if e.kind() == ErrorKind::NotFound => None,
+            Err(e) => {
+                self.error(format!("Can't read {text}, keeping what was indexed: {e}"));
+                return false;
+            }
+        };
+        match meta {
+            Some(meta) if meta.is_dir() => {
+                self.drop_file(&text, changes);
+                if deep {
+                    self.scan(path.to_owned());
+                }
+                deep
+            }
+            Some(meta) => {
+                for old in self.below(&text) {
+                    self.drop_file(&old, changes);
+                }
+                self.put(scan::file(text, &meta), changes);
+                false
+            }
+            None => {
+                // an unplugged or renamed root makes everything look gone
+                if fs::read_dir(&root).is_ok() {
+                    self.drop_file(&text, changes);
+                    for old in self.below(&text) {
+                        self.drop_file(&old, changes);
+                    }
+                }
+                false
+            }
+        }
+    }
+}
+
+/// the path with its leading folders spelled as in `root`
+fn recase(path: &str, root: &str) -> Option<String> {
+    // counts the empty parts of a network path too
+    let depth = prefix(root).matches('\\').count();
+    let rest = path.splitn(depth + 1, '\\').nth(depth)?;
+    Some(format!("{}{rest}", prefix(root)))
+}
+
+/// whether the disk spells some part of the path below `root` differently
+fn renamed_case(path: &Path, root: &str) -> bool {
+    let below = path.components().count() - Path::new(root).components().count();
+    fs::canonicalize(path).is_ok_and(|real| {
+        !real
+            .components()
+            .rev()
+            .take(below)
+            .eq(path.components().rev().take(below))
+    })
+}
+
+/// absolute, backslashes, no trailing one except on a drive root
+fn normalize(path: &Path) -> Option<String> {
+    let mut text = std::path::absolute(path).ok()?.to_str()?.to_owned();
+    while text.ends_with('\\') {
+        text.pop();
+    }
+    if text.as_bytes().get(1) == Some(&b':') {
+        text[..1].make_ascii_uppercase();
+    }
+    if text.ends_with(':') {
+        text.push('\\');
+    }
+    Some(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp(test: &str) -> PathBuf {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/unit-test")
+            .join(format!("{}-{test}", std::process::id()));
+        fs::create_dir_all(dir.join("lib")).unwrap();
+        dir
+    }
+
+    /// an indexer whose scans run `after` once the disk is read
+    fn start(dir: &Path, after: impl Fn() + Send + 'static) -> (Indexer, Receiver<Update>) {
+        let (tx, rx) = mpsc::channel();
+        let publish = move |update| {
+            let _ = tx.send(update);
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let indexer = Indexer::launch(dir.join("data"), publish, stop, move |path| {
+            let found = scan::scan(path, "", &flag);
+            after();
+            found
+        });
+        (indexer, rx)
+    }
+
+    #[test]
+    fn recasing_a_network_path() {
+        let recased = |path, root| recase(path, root).unwrap();
+        assert_eq!(
+            recased(r"\\nas\assets\props\a.png", r"\\NAS\Assets"),
+            r"\\NAS\Assets\props\a.png"
+        );
+        assert_eq!(recased(r"d:\x\a.png", r"D:\"), r"D:\x\a.png");
+        assert_eq!(recased(r"d:\x\a.png", r"D:\X"), r"D:\X\a.png");
+    }
+
+    #[test]
+    fn changes_during_a_scan_are_not_lost_to_its_result() {
+        let dir = temp("stale");
+        let lib = dir.join("lib");
+        fs::write(lib.join("old.png"), "x").unwrap();
+        let (changed, first) = (lib.clone(), AtomicBool::new(true));
+        let (indexer, updates) = start(&dir, move || {
+            if first.swap(false, Ordering::Relaxed) {
+                fs::write(changed.join("new.png"), "x").unwrap();
+                fs::remove_file(changed.join("old.png")).unwrap();
+                // long enough for the watcher to report it and the batch to end
+                thread::sleep(3 * BATCH);
+            }
+        });
+        indexer.add_folder(lib);
+        indexer.create_collection("made during the scan", Vec::new());
+        let (mut names, mut listed_first, mut idle) = (Vec::new(), false, false);
+        while !(idle && names == ["new.png"]) {
+            match updates.recv_timeout(Duration::from_secs(10)).unwrap() {
+                Update::Library(l) => names = l.files.iter().map(|f| f.name().to_owned()).collect(),
+                Update::Lists(l) => listed_first |= !idle && !l.collections.is_empty(),
+                Update::Scanning(dir) => idle = dir.is_none(),
+                Update::Error(e) => panic!("{e}"),
+            }
+        }
+        assert!(listed_first);
+        // nothing comes after that would undo it
+        while let Ok(update) = updates.recv_timeout(3 * BATCH) {
+            if let Update::Library(l) = update {
+                assert_eq!(l.files.len(), 1);
+                assert_eq!(l.files[0].name(), "new.png");
+            }
+        }
+        drop(indexer);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn dropping_abandons_a_scan_and_keeps_what_was_sent() {
+        let dir = temp("abandon");
+        fs::write(dir.join("lib/a.png"), "x").unwrap();
+        let (indexer, updates) = start(&dir, || thread::sleep(Duration::from_secs(5)));
+        indexer.add_folder(dir.join("lib"));
+        indexer.create_collection("c", Vec::new());
+        let time = Instant::now();
+        drop(indexer);
+        assert!(time.elapsed() < Duration::from_secs(3));
+        drop(updates);
+
+        let store = Store::open(&dir.join("data")).unwrap();
+        assert_eq!(store.load().unwrap().0.len(), 1);
+        assert_eq!(store.load_lists().unwrap().collections.len(), 1);
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

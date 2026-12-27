@@ -1,0 +1,1204 @@
+//! Sending files elsewhere: Blender, Unreal, another program or a folder.
+//! Everything blocks, so call it off the ui thread. The source files are only read:
+//! Blender and Unreal get copies, see export_stage.rs.
+
+use std::collections::HashSet;
+use std::ffi::OsStr;
+use std::fs::{self, File};
+use std::io::{self, ErrorKind, Read, Write};
+use std::net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant, SystemTime};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use socket2::{Domain, Protocol, Socket, Type};
+
+#[path = "export_stage.rs"]
+mod stage;
+use stage::Stage;
+
+// --- shared ---
+
+fn files_text(count: usize) -> String {
+    format!("{count} file{}", if count == 1 { "" } else { "s" })
+}
+
+fn name_of(path: &Path) -> String {
+    path.file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn extension(path: &Path) -> String {
+    path.extension()
+        .and_then(OsStr::to_str)
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+}
+
+/// a number that differs between calls and between runs
+fn unique() -> u128 {
+    static COUNT: AtomicU32 = AtomicU32::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    nanos << 32
+        | u128::from(std::process::id() & 0xffff) << 16
+        | u128::from(COUNT.fetch_add(1, Ordering::Relaxed) & 0xffff)
+}
+
+fn temp_folder() -> Result<PathBuf, String> {
+    let folder = std::env::temp_dir()
+        .join("yoink")
+        .join(format!("export-{:x}", unique()));
+    fs::create_dir_all(&folder).map_err(|e| format!("Cannot make a temp folder: {e}"))?;
+    Ok(folder)
+}
+
+/// paths as json strings; a name that is not valid unicode cannot be handed over
+fn as_text(files: &[PathBuf]) -> Result<Vec<&str>, String> {
+    files
+        .iter()
+        .map(|f| {
+            f.to_str()
+                .ok_or_else(|| format!("{} has a name that cannot be sent", name_of(f)))
+        })
+        .collect()
+}
+
+// --- blender ---
+
+const BLENDER_SCRIPT: &str = include_str!("export_blender.py");
+const BLENDER_TYPES: &[&str] = &[
+    "blend", "fbx", "obj", "gltf", "glb", "stl", "ply", "usd", "usda", "usdc", "usdz", "abc",
+    "png", "jpg", "jpeg", "tga", "bmp", "tif", "tiff", "exr", "hdr", "webp", "dds", "psd", "wav",
+    "mp3", "ogg", "flac", "aif", "aiff",
+];
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// installed Blenders, newest first, then Steam's and the one on PATH
+pub fn blenders() -> Vec<PathBuf> {
+    let env = |name: &str| std::env::var_os(name).map(PathBuf::from);
+    let mut found = Vec::new();
+    if let Some(programs) = env("ProgramFiles") {
+        found = versions_in(&programs.join("Blender Foundation"));
+    }
+    let steam =
+        env("ProgramFiles(x86)").map(|p| p.join(r"Steam\steamapps\common\Blender\blender.exe"));
+    let on_path = std::env::var_os("PATH")
+        .into_iter()
+        .flat_map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
+        .map(|folder| folder.join("blender.exe"));
+    for exe in steam.into_iter().chain(on_path) {
+        if exe.is_file() && !found.contains(&exe) {
+            found.push(exe);
+        }
+    }
+    found
+}
+
+fn versions_in(foundation: &Path) -> Vec<PathBuf> {
+    let mut found: Vec<(Vec<u32>, PathBuf)> = fs::read_dir(foundation)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let version = name
+                .strip_prefix("Blender ")?
+                .split('.')
+                .map(|n| n.parse().ok())
+                .collect::<Option<Vec<u32>>>()?;
+            let exe = entry.path().join("blender.exe");
+            exe.is_file().then_some((version, exe))
+        })
+        .collect();
+    found.sort_by(|a, b| b.0.cmp(&a.0));
+    found.into_iter().map(|(_, exe)| exe).collect()
+}
+
+/// types that keep reading their file for animation, so Blender is also told the original,
+/// which it only reads
+const CACHED: &[&str] = &["abc", "usd", "usda", "usdc", "usdz"];
+
+/// the command for an import of copies of the files. `before` and `after` are extra switches
+/// on either side of the script
+fn blender_command(
+    exe: &Path,
+    before: &[&str],
+    after: &[&str],
+    files: &[PathBuf],
+) -> Result<Command, String> {
+    let (known, unknown): (Vec<PathBuf>, Vec<PathBuf>) = files
+        .iter()
+        .cloned()
+        .partition(|f| BLENDER_TYPES.contains(&extension(f).as_str()));
+    let stage = Stage::make(&known)?;
+    let originals = known.iter().map(|f| {
+        CACHED
+            .contains(&extension(f).as_str())
+            .then_some(f.as_path())
+    });
+    let mut list: Vec<(String, Option<&Path>)> = as_text(&stage.files)?
+        .into_iter()
+        .map(String::from)
+        .zip(originals)
+        .collect();
+    // those it cannot take go by name only, so that Blender can list them
+    list.extend(unknown.iter().map(|f| (name_of(f), None)));
+    let folder = temp_folder()?;
+    let script = folder.join("import.py");
+    let job = folder.join("job.json");
+    fs::write(&script, BLENDER_SCRIPT)
+        .and_then(|()| fs::write(&job, json!(list).to_string()))
+        .map_err(|e| format!("Cannot write to the temp folder: {e}"))?;
+    let mut command = Command::new(exe);
+    command
+        .args(before)
+        .arg("--disable-autoexec")
+        .arg("--python")
+        .arg(script)
+        .args(after)
+        .arg("--")
+        .arg(job);
+    Ok(command)
+}
+
+/// opens the newest Blender with copies of the files in a new scene, textures packed into it.
+/// files it cannot take are listed by Blender itself
+pub fn send_to_blender(files: &[PathBuf]) -> Result<String, String> {
+    let known = files
+        .iter()
+        .filter(|f| BLENDER_TYPES.contains(&extension(f).as_str()))
+        .count();
+    if known == 0 {
+        return Err("Blender cannot import any of the selected files".into());
+    }
+    let exe = blenders()
+        .into_iter()
+        .next()
+        .ok_or("Blender was not found. Install it from blender.org, then try again.")?;
+    blender_command(&exe, &[], &[], files)?
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("Blender did not start: {e}"))?;
+    let mut message = format!("{} sent to Blender", files_text(known));
+    if known < files.len() {
+        message += &format!(", {} not supported", files.len() - known);
+    }
+    Ok(message)
+}
+
+// --- unreal ---
+// the protocol of the engine's remote_execution.py: json messages, discovery
+// over udp multicast, then the editor connects back to us over tcp
+
+const UNREAL_SCRIPT: &str = include_str!("export_unreal.py");
+const UNREAL_TYPES: &[&str] = &[
+    "fbx", "obj", "gltf", "glb", "usd", "usda", "usdc", "usdz", "abc", "png", "jpg", "jpeg", "tga",
+    "bmp", "psd", "exr", "hdr", "tif", "tiff", "dds", "wav", "ogg", "flac", "aif", "aiff", "mp3",
+];
+const GROUP: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(239, 0, 0, 1), 6766);
+const NO_EDITOR: &str = "No Unreal editor answered. Start the editor with your project, check that \
+the \"Python Editor Script Plugin\" is enabled, and turn on \"Enable Remote Execution?\" under Edit, \
+Project Settings, Plugins, Python (leave Multicast Bind Address at 127.0.0.1). An editor that is \
+busy, for example still importing, does not answer until it is done.";
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Editor {
+    pub node: String,
+    pub project: String,
+}
+
+struct Link {
+    socket: UdpSocket,
+    group: SocketAddrV4,
+    id: String,
+}
+
+impl Link {
+    fn open(group: SocketAddrV4) -> io::Result<Link> {
+        let local = Ipv4Addr::LOCALHOST;
+        let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+        // the editor holds the same port
+        socket.set_reuse_address(true)?;
+        // loopback only: any other address asks the user to let us through the firewall
+        socket.bind(&SocketAddrV4::new(local, group.port()).into())?;
+        socket.set_multicast_if_v4(&local)?;
+        socket.set_multicast_loop_v4(true)?;
+        socket.set_multicast_ttl_v4(0)?;
+        socket.join_multicast_v4(group.ip(), &local)?;
+        socket.set_read_timeout(Some(Duration::from_millis(100)))?;
+        Ok(Link {
+            socket: socket.into(),
+            group,
+            id: format!("{:032x}", unique()),
+        })
+    }
+
+    fn message(&self, kind: &str, dest: Option<&str>, data: Option<Value>) -> Vec<u8> {
+        let mut message = json!({"version": 1, "magic": "ue_py", "type": kind, "source": self.id});
+        if let Some(dest) = dest {
+            message["dest"] = dest.into();
+        }
+        if let Some(data) = data {
+            message["data"] = data;
+        }
+        message.to_string().into_bytes()
+    }
+
+    fn send(&self, kind: &str, dest: Option<&str>, data: Option<Value>) -> io::Result<()> {
+        self.socket
+            .send_to(&self.message(kind, dest, data), self.group)
+            .map(drop)
+    }
+
+    /// a message of this kind from someone else, meant for us or for all
+    fn read(&self, message: &Value, kind: &str) -> bool {
+        message["version"] == 1
+            && message["magic"] == "ue_py"
+            && message["type"] == kind
+            && message["source"] != self.id.as_str()
+            && (message["dest"].is_null() || message["dest"] == self.id.as_str())
+    }
+
+    fn discover(&self, wait: Duration) -> io::Result<Vec<Editor>> {
+        let mut editors: Vec<Editor> = Vec::new();
+        let mut deadline = Instant::now() + wait;
+        let mut next_ping = Instant::now();
+        let mut buffer = vec![0; 65536];
+        while Instant::now() < deadline {
+            if Instant::now() >= next_ping {
+                self.send("ping", None, None)?;
+                next_ping += Duration::from_millis(250);
+            }
+            // errors here are timeouts or a stray datagram
+            let Ok(length) = self.socket.recv(&mut buffer) else {
+                continue;
+            };
+            let Ok(message) = serde_json::from_slice::<Value>(&buffer[..length]) else {
+                continue;
+            };
+            let Some(node) = message["source"].as_str() else {
+                continue;
+            };
+            if !self.read(&message, "pong") || editors.iter().any(|e| e.node == node) {
+                continue;
+            }
+            if editors.is_empty() {
+                // a little longer for further editors, no need for the full wait
+                deadline = deadline.min(Instant::now() + Duration::from_millis(600));
+            }
+            editors.push(Editor {
+                node: node.into(),
+                project: message["data"]["project_name"]
+                    .as_str()
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or("Unreal project")
+                    .into(),
+            });
+        }
+        Ok(editors)
+    }
+
+    /// asks the editor to connect to us, then runs the script there
+    fn run(&self, node: &str, script: &str) -> Result<Value, String> {
+        let fail = |e: io::Error| format!("The connection to Unreal failed: {e}");
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(fail)?;
+        listener.set_nonblocking(true).map_err(fail)?;
+        let port = listener.local_addr().map_err(fail)?.port();
+        let endpoint = json!({"command_ip": "127.0.0.1", "command_port": port});
+        let mut stream = self.accept(&listener, node, &endpoint).map_err(fail)?;
+        let data = json!({"command": script, "unattended": true, "exec_mode": "ExecuteFile"});
+        let answer = self.command(&mut stream, node, data);
+        // the editor drops the connection either way
+        let _ = self.send("close_connection", Some(node), None);
+        answer.map_err(fail)
+    }
+
+    fn accept(
+        &self,
+        listener: &TcpListener,
+        node: &str,
+        endpoint: &Value,
+    ) -> io::Result<TcpStream> {
+        for _ in 0..5 {
+            self.send("open_connection", Some(node), Some(endpoint.clone()))?;
+            let until = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < until {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        stream.set_nonblocking(false)?;
+                        return Ok(stream);
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        Err(io::Error::other("the editor did not connect back"))
+    }
+
+    fn command(&self, stream: &mut TcpStream, node: &str, data: Value) -> io::Result<Value> {
+        stream.write_all(&self.message("command", Some(node), Some(data)))?;
+        // large imports take minutes
+        stream.set_read_timeout(Some(Duration::from_secs(1800)))?;
+        // no framing: read until the bytes are one whole json document
+        let mut bytes = Vec::new();
+        let mut chunk = [0; 65536];
+        loop {
+            let length = stream.read(&mut chunk)?;
+            if length == 0 {
+                return Err(io::Error::other("the editor closed the connection"));
+            }
+            bytes.extend_from_slice(&chunk[..length]);
+            if bytes.ends_with(b"}")
+                && let Ok(mut message) = serde_json::from_slice::<Value>(&bytes)
+            {
+                if !self.read(&message, "command_result") {
+                    return Err(io::Error::other("the editor sent an unexpected answer"));
+                }
+                return Ok(message["data"].take());
+            }
+        }
+    }
+}
+
+/// the editors that accept remote python. ask which one if there are several
+pub fn unreal_editors() -> Result<Vec<Editor>, String> {
+    editors_on(GROUP, Duration::from_secs(2))
+}
+
+fn editors_on(group: SocketAddrV4, wait: Duration) -> Result<Vec<Editor>, String> {
+    let editors = Link::open(group)
+        .and_then(|link| link.discover(wait))
+        .map_err(|e| format!("Cannot look for Unreal editors: {e}"))?;
+    if editors.is_empty() {
+        return Err(NO_EDITOR.into());
+    }
+    Ok(editors)
+}
+
+/// imports copies of the files into /Game/Yoink, leaving assets that are already there. their
+/// import source is the copy, which is removed, so "Reimport" in Unreal finds no file
+pub fn send_to_unreal(editor: &Editor, files: &[PathBuf]) -> Result<String, String> {
+    send_on(GROUP, editor, files)
+}
+
+fn send_on(group: SocketAddrV4, editor: &Editor, files: &[PathBuf]) -> Result<String, String> {
+    let (known, unknown): (Vec<PathBuf>, Vec<PathBuf>) = files
+        .iter()
+        .cloned()
+        .partition(|f| UNREAL_TYPES.contains(&extension(f).as_str()));
+    if known.is_empty() {
+        return Err("Unreal cannot import any of the selected files".into());
+    }
+    let stage = Stage::make(&known)?;
+    let folder = temp_folder()?;
+    let report = folder.join("report.json");
+    let job = folder.join("job.json");
+    let files = as_text(&stage.files)?;
+    let text = json!({"files": files, "report": report.to_string_lossy()}).to_string();
+    fs::write(&job, text).map_err(|e| format!("Cannot write to the temp folder: {e}"))?;
+    // the editor reads the command in one go and drops one that arrives in pieces, so the list of
+    // files stays on disk. its path travels as base64, so it is never read as python
+    let script = format!(
+        "import base64\nJOB_FILE = base64.b64decode('{}').decode()\n{UNREAL_SCRIPT}",
+        base64(job.to_string_lossy().as_bytes())
+    );
+    let answer = Link::open(group)
+        .map_err(|e| format!("Cannot reach Unreal: {e}"))
+        .and_then(|link| link.run(&editor.node, &script));
+    let results = fs::read(&report)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Vec<[String; 3]>>(&bytes).ok());
+    let _ = fs::remove_dir_all(&folder);
+    // without an answer the editor may still be reading the copies, a later export removes them
+    if answer.is_ok() {
+        stage.remove();
+    }
+    let answer = answer?;
+    let Some(results) = results else {
+        let why = answer["result"].as_str().unwrap_or("no reason given");
+        return Err(format!("Unreal could not run the import: {why}"));
+    };
+    summary(&editor.project, &results, unknown.len())
+}
+
+fn summary(project: &str, results: &[[String; 3]], unsupported: usize) -> Result<String, String> {
+    let with = |state: &'static str| results.iter().filter(move |r| r[1] == state);
+    let done = with("done").count();
+    let mut message = format!("{} sent to Unreal ({project})", files_text(done));
+    let there: Vec<&str> = with("there").map(|r| r[0].as_str()).collect();
+    if !there.is_empty() {
+        message += &format!(". Already in /Game/Yoink, left as is: {}", there.join(", "));
+    }
+    let failed: Vec<String> = with("failed")
+        .map(|r| format!("{} ({})", r[0], r[2]))
+        .collect();
+    if !failed.is_empty() {
+        message += &format!(". Failed: {}", failed.join(", "));
+    }
+    if unsupported > 0 {
+        message += &format!(". {} not supported", files_text(unsupported));
+    }
+    if done == 0 && !failed.is_empty() {
+        Err(message)
+    } else {
+        Ok(message)
+    }
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const ABC: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let mut three = [0; 3];
+        three[..chunk.len()].copy_from_slice(chunk);
+        let bits = u32::from_be_bytes([0, three[0], three[1], three[2]]);
+        for i in 0..4 {
+            out.push(if i <= chunk.len() {
+                ABC[(bits >> (18 - 6 * i) & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+    }
+    out
+}
+
+// --- other programs ---
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Program {
+    pub name: String,
+    pub exe: PathBuf,
+}
+
+/// Windows allows 32,767 characters, leave room
+const COMMAND_LINE: usize = 32_000;
+
+fn batches<'a>(exe: &Path, files: &'a [PathBuf]) -> Vec<&'a [PathBuf]> {
+    // quotes and a space around each, and a path cannot hold a quote itself
+    let length = |p: &Path| p.to_string_lossy().encode_utf16().count() + 3;
+    let mut out = Vec::new();
+    let (mut start, mut used) = (0, length(exe));
+    for (i, file) in files.iter().enumerate() {
+        if used + length(file) > COMMAND_LINE && i > start {
+            out.push(&files[start..i]);
+            (start, used) = (i, length(exe));
+        }
+        used += length(file);
+    }
+    if start < files.len() {
+        out.push(&files[start..]);
+    }
+    out
+}
+
+/// starts the program with the files as arguments, more than once if they do
+/// not fit on one command line. it gets the original paths, not copies: the user
+/// chose this program to open these files
+pub fn open_in(program: &Program, files: &[PathBuf]) -> Result<String, String> {
+    let name = &program.name;
+    if files.is_empty() {
+        return Err("Select a file first".into());
+    }
+    // Windows would run these through cmd.exe instead of directly
+    if ["bat", "cmd"].contains(&extension(&program.exe).as_str()) {
+        return Err(format!(
+            "Choose the program itself for {name}, not a script"
+        ));
+    }
+    for batch in batches(&program.exe, files) {
+        Command::new(&program.exe)
+            .args(batch)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("{name} did not start: {e}"))?;
+    }
+    Ok(format!("{} opened in {name}", files_text(files.len())))
+}
+
+// --- copy to folder ---
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum OnConflict {
+    Skip,
+    KeepBoth,
+    Replace,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Conflict {
+    pub source: PathBuf,
+    pub target: PathBuf,
+}
+
+/// files whose name is taken, in the folder or by an earlier one of the selection
+pub fn conflicts(folder: &Path, files: &[PathBuf]) -> Vec<Conflict> {
+    let mut names = HashSet::new();
+    let mut out = Vec::new();
+    for source in files {
+        let Some(name) = source.file_name() else {
+            continue;
+        };
+        let target = folder.join(name);
+        let repeated = !names.insert(name.to_string_lossy().to_lowercase());
+        if repeated || target.symlink_metadata().is_ok() {
+            out.push(Conflict {
+                source: source.clone(),
+                target,
+            });
+        }
+    }
+    out
+}
+
+/// lower case parts without the \\?\ that canonicalize adds, to compare paths
+fn parts(path: &Path) -> Vec<String> {
+    let text = path.to_string_lossy().to_lowercase().replace('/', "\\");
+    let text = match text.strip_prefix(r"\\?\unc\") {
+        Some(share) => share,
+        None => text.strip_prefix(r"\\?\").unwrap_or(&text),
+    };
+    text.split('\\')
+        .filter(|p| !p.is_empty() && *p != ".")
+        .map(String::from)
+        .collect()
+}
+
+/// true if the folder is a root or below one, by its written or its real path
+fn in_library(folder: &Path, roots: &[PathBuf]) -> io::Result<bool> {
+    let written = std::path::absolute(folder)?;
+    let real = fs::canonicalize(folder)?;
+    Ok(roots.iter().any(|root| {
+        let real_root = fs::canonicalize(root).unwrap_or_else(|_| root.clone());
+        parts(&real).starts_with(&parts(&real_root)) || parts(&written).starts_with(&parts(root))
+    }))
+}
+
+/// "name.ext", then "name (2).ext" and so on
+fn numbered(folder: &Path, name: &OsStr, n: u32) -> PathBuf {
+    if n == 1 {
+        return folder.join(name);
+    }
+    let name = Path::new(name);
+    let mut out = name.file_stem().unwrap_or_default().to_os_string();
+    out.push(format!(" ({n})"));
+    if let Some(extension) = name.extension() {
+        out.push(".");
+        out.push(extension);
+    }
+    folder.join(out)
+}
+
+/// writes a file that must not exist yet, removing it again if that fails
+fn copy_new(from: &mut File, target: &Path) -> io::Result<()> {
+    let mut to = File::create_new(target)?;
+    let written = io::copy(from, &mut to).and_then(|_| {
+        if let Ok(time) = from.metadata()?.modified() {
+            to.set_modified(time)?;
+        }
+        Ok(())
+    });
+    if written.is_err() {
+        drop(to);
+        let _ = fs::remove_file(target);
+    }
+    written
+}
+
+/// writes beside the old file and renames over it. the old one stays whole if
+/// anything fails, and a link there is replaced, never written through
+fn copy_over(from: &mut File, target: &Path) -> io::Result<()> {
+    let beside = target.with_file_name(format!("yoink-{:x}.part", unique()));
+    copy_new(from, &beside)?;
+    let renamed = fs::rename(&beside, target);
+    if renamed.is_err() {
+        let _ = fs::remove_file(&beside);
+    }
+    renamed
+}
+
+enum Copied {
+    New,
+    Replaced,
+    Skipped,
+}
+
+fn copy_one(
+    folder: &Path,
+    source: &Path,
+    on_conflict: OnConflict,
+    taken: &mut HashSet<String>,
+) -> io::Result<Copied> {
+    let name = source
+        .file_name()
+        .ok_or_else(|| io::Error::other("not a file"))?;
+    if !source.metadata()?.is_file() {
+        return Err(io::Error::other("not a file"));
+    }
+    let mut from = File::open(source)?;
+    let repeated = !taken.insert(name.to_string_lossy().to_lowercase());
+    // a second selected file of one name never replaces the first
+    if on_conflict == OnConflict::Replace && !repeated {
+        let target = folder.join(name);
+        let existed = target.symlink_metadata().is_ok();
+        if existed && fs::canonicalize(&target).ok() == fs::canonicalize(source).ok() {
+            return Ok(Copied::Skipped);
+        }
+        copy_over(&mut from, &target)?;
+        return Ok(if existed {
+            Copied::Replaced
+        } else {
+            Copied::New
+        });
+    }
+    if on_conflict == OnConflict::Skip && repeated {
+        return Ok(Copied::Skipped);
+    }
+    for n in 1.. {
+        match copy_new(&mut from, &numbered(folder, name, n)) {
+            Ok(()) => break,
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                if on_conflict == OnConflict::Skip {
+                    return Ok(Copied::Skipped);
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(Copied::New)
+}
+
+/// copies into a folder outside the library's roots
+pub fn copy_to(
+    folder: &Path,
+    files: &[PathBuf],
+    on_conflict: OnConflict,
+    library_roots: &[PathBuf],
+) -> Result<String, String> {
+    match in_library(folder, library_roots) {
+        Ok(false) => {}
+        Ok(true) => {
+            return Err(
+                "That folder is in your library, which Yoink never changes. \
+                        Choose a folder outside it."
+                    .into(),
+            );
+        }
+        Err(e) => return Err(format!("Cannot use {}: {e}", folder.display())),
+    }
+    let (mut copied, mut replaced, mut skipped) = (0, 0, 0);
+    let mut failed = Vec::new();
+    let mut taken = HashSet::new();
+    for source in files {
+        match copy_one(folder, source, on_conflict, &mut taken) {
+            Ok(Copied::New) => copied += 1,
+            Ok(Copied::Replaced) => {
+                copied += 1;
+                replaced += 1;
+            }
+            Ok(Copied::Skipped) => skipped += 1,
+            Err(e) => failed.push(format!("{} ({e})", name_of(source))),
+        }
+    }
+    let mut message = format!("{} copied to {}", files_text(copied), name_of(folder));
+    if replaced > 0 {
+        message += &format!(", {replaced} replaced");
+    }
+    if skipped > 0 {
+        message += &format!(", {skipped} skipped");
+    }
+    if !failed.is_empty() {
+        message += &format!(". Failed: {}", failed.join(", "));
+    }
+    if copied == 0 && !failed.is_empty() {
+        Err(message)
+    } else {
+        Ok(message)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn folder(name: &str) -> PathBuf {
+        let folder = std::env::temp_dir().join(format!("yoink-test-{name}-{:x}", unique()));
+        fs::create_dir_all(&folder).unwrap();
+        folder
+    }
+
+    fn file(path: PathBuf, text: &str) -> PathBuf {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, text).unwrap();
+        path
+    }
+
+    fn read(path: PathBuf) -> String {
+        fs::read_to_string(path).unwrap()
+    }
+
+    #[test]
+    fn copying_never_overwrites_unless_replace() {
+        let root = folder("copy");
+        let library = root.join("library");
+        let a = file(library.join("a/x.txt"), "first");
+        let b = file(library.join("b/X.txt"), "second");
+        let files = [a.clone(), b];
+        let roots = [library];
+        let out = root.join("out");
+        fs::create_dir(&out).unwrap();
+
+        // two selected files of one name clash in an empty folder
+        assert_eq!(conflicts(&out, &files).len(), 1);
+        file(out.join("x.txt"), "old");
+        assert_eq!(conflicts(&out, &files).len(), 2);
+
+        let message = copy_to(&out, &files, OnConflict::Skip, &roots).unwrap();
+        assert!(message.contains("2 skipped"), "{message}");
+        assert_eq!(read(out.join("x.txt")), "old");
+
+        copy_to(&out, &files, OnConflict::KeepBoth, &roots).unwrap();
+        assert_eq!(read(out.join("x.txt")), "old");
+        assert_eq!(read(out.join("x (2).txt")), "first");
+        assert_eq!(read(out.join("X (3).txt")), "second");
+
+        let message = copy_to(&out, &files, OnConflict::Replace, &roots).unwrap();
+        assert!(message.contains("1 replaced"), "{message}");
+        assert_eq!(read(out.join("x.txt")), "first");
+        assert_eq!(read(a), "first");
+        assert!(
+            fs::read_dir(&out)
+                .unwrap()
+                .flatten()
+                .all(|e| { !e.file_name().to_string_lossy().ends_with(".part") })
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn replace_leaves_a_linked_library_file_alone() {
+        let root = folder("link");
+        let precious = file(root.join("library/x.txt"), "precious");
+        let other = file(root.join("elsewhere/x.txt"), "other");
+        let out = root.join("out");
+        fs::create_dir(&out).unwrap();
+        fs::hard_link(&precious, out.join("x.txt")).unwrap();
+        copy_to(&out, &[other], OnConflict::Replace, &[root.join("library")]).unwrap();
+        assert_eq!(read(out.join("x.txt")), "other");
+        assert_eq!(read(precious), "precious");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_library_is_never_a_target() {
+        let root = folder("root");
+        let library = root.join("Library");
+        fs::create_dir_all(library.join("inner")).unwrap();
+        fs::create_dir(root.join("Library2")).unwrap();
+        let source = file(root.join("s.txt"), "s");
+        let junction = root.join("junction");
+        let made = Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&library)
+            .stdout(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(made.success());
+
+        let shouted = PathBuf::from(library.to_string_lossy().to_uppercase() + "\\INNER\\");
+        let inside = [
+            library.clone(),
+            shouted,
+            junction.clone(),
+            junction.join("inner"),
+            library.join("inner/../inner"),
+        ];
+        let roots = [PathBuf::from(format!("{}/", library.display()))];
+        for target in inside {
+            let result = copy_to(
+                &target,
+                std::slice::from_ref(&source),
+                OnConflict::Replace,
+                &roots,
+            );
+            assert!(result.is_err(), "{}", target.display());
+        }
+        // a root that is itself given through the junction
+        let through = copy_to(
+            &library,
+            std::slice::from_ref(&source),
+            OnConflict::Skip,
+            std::slice::from_ref(&junction),
+        );
+        assert!(through.is_err());
+        assert_eq!(fs::read_dir(&library).unwrap().count(), 1);
+        copy_to(&root.join("Library2"), &[source], OnConflict::Skip, &roots).unwrap();
+
+        fs::remove_dir(junction).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn long_selections_are_split() {
+        let exe = Path::new(r"C:\p.exe");
+        let files: Vec<PathBuf> = (0..1000)
+            .map(|i| PathBuf::from(format!(r"C:\{}\{i}", "d".repeat(100))))
+            .collect();
+        let batches = batches(exe, &files);
+        assert!(batches.len() > 3);
+        assert_eq!(batches.concat(), files);
+        for batch in batches {
+            let line: usize = batch.iter().map(|f| f.as_os_str().len() + 3).sum();
+            assert!(line < 32_767);
+        }
+    }
+
+    #[test]
+    fn newest_blender_first() {
+        let root = folder("blenders");
+        for version in ["4.5", "5.2", "5.0", "4.10"] {
+            file(root.join(format!("Blender {version}/blender.exe")), "");
+        }
+        fs::create_dir(root.join("Blender 9.9")).unwrap();
+        let names: Vec<String> = versions_in(&root)
+            .iter()
+            .map(|exe| name_of(exe.parent().unwrap()))
+            .collect();
+        assert_eq!(
+            names,
+            ["Blender 5.2", "Blender 5.0", "Blender 4.10", "Blender 4.5"]
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn base64_matches_the_standard() {
+        let pairs = [
+            ("", ""),
+            ("f", "Zg=="),
+            ("fo", "Zm8="),
+            ("foo", "Zm9v"),
+            ("foob", "Zm9vYg=="),
+        ];
+        for (text, coded) in pairs {
+            assert_eq!(base64(text.as_bytes()), coded);
+        }
+    }
+
+    /// answers like an editor: pong, connect back, one command, a long result
+    fn fake_editor(
+        group: SocketAddrV4,
+        name: &'static str,
+        serve: bool,
+    ) -> std::thread::JoinHandle<String> {
+        let editor = Link::open(group).unwrap();
+        std::thread::spawn(move || {
+            let mut buffer = vec![0; 65536];
+            let until = Instant::now() + Duration::from_secs(8);
+            while Instant::now() < until {
+                let Ok(length) = editor.socket.recv(&mut buffer) else {
+                    continue;
+                };
+                let message: Value = serde_json::from_slice(&buffer[..length]).unwrap();
+                let from = message["source"].as_str().unwrap().to_string();
+                if editor.read(&message, "ping") {
+                    let data = json!({"project_name": name});
+                    editor.send("pong", Some(&from), Some(data)).unwrap();
+                } else if serve && editor.read(&message, "open_connection") {
+                    let port = message["data"]["command_port"].as_u64().unwrap() as u16;
+                    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+                    let mut bytes = Vec::new();
+                    let command = loop {
+                        let n = stream.read(&mut buffer).unwrap();
+                        bytes.extend_from_slice(&buffer[..n]);
+                        if let Ok(value) = serde_json::from_slice::<Value>(&bytes) {
+                            break value;
+                        }
+                    };
+                    assert!(editor.read(&command, "command"));
+                    assert_eq!(command["data"]["exec_mode"], "ExecuteFile");
+                    let script = command["data"]["command"].as_str().unwrap().to_string();
+                    // the report path is in the job, so write it as the script would
+                    let job = script.split('\'').nth(1).unwrap();
+                    let job = String::from_utf8(unbase64(job)).unwrap();
+                    let job = fs::read_to_string(job).unwrap();
+                    let listed = job.clone();
+                    let job: Value = serde_json::from_str(&job).unwrap();
+                    // what the editor is told to read is there while it reads
+                    for file in job["files"].as_array().unwrap() {
+                        assert!(Path::new(file.as_str().unwrap()).is_file(), "{file}");
+                    }
+                    let report = json!([["a.fbx", "done", ""], ["b.fbx", "there", ""]]);
+                    fs::write(job["report"].as_str().unwrap(), report.to_string()).unwrap();
+                    let data = json!({"success": true, "result": "x}".repeat(100_000)});
+                    let answer = editor.message("command_result", Some(&from), Some(data));
+                    for piece in answer.chunks(3000) {
+                        stream.write_all(piece).unwrap();
+                    }
+                    return format!("{script}\n{listed}");
+                }
+            }
+            String::new()
+        })
+    }
+
+    fn unbase64(text: &str) -> Vec<u8> {
+        let (mut bits, mut count, mut out) = (0u32, 0, Vec::new());
+        for c in text.bytes().take_while(|c| *c != b'=') {
+            let value = match c {
+                b'A'..=b'Z' => c - b'A',
+                b'a'..=b'z' => c - b'a' + 26,
+                b'0'..=b'9' => c - b'0' + 52,
+                b'+' => 62,
+                _ => 63,
+            };
+            bits = bits << 6 | u32::from(value);
+            count += 6;
+            if count >= 8 {
+                count -= 8;
+                out.push((bits >> count) as u8);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn talks_to_a_fake_editor() {
+        // not the engine's port, so a real editor never hears this
+        let group = SocketAddrV4::new(Ipv4Addr::new(239, 0, 0, 1), 47_611);
+        let server = fake_editor(group, "Game", true);
+        let editors = editors_on(group, Duration::from_secs(2)).unwrap();
+        assert_eq!(editors.len(), 1);
+        assert_eq!(editors[0].project, "Game");
+        let source = folder("fake").join("a 'b' ünï");
+        let files = [file(source.join("a.fbx"), "x"), source.join("x.zip")];
+        let message = send_on(group, &editors[0], &files).unwrap();
+        assert!(
+            message.starts_with("1 file sent to Unreal (Game)"),
+            "{message}"
+        );
+        assert!(message.contains("left as is: b.fbx"), "{message}");
+        assert!(message.contains("1 file not supported"), "{message}");
+        let script = server.join().unwrap();
+        assert!(!script.contains("ünï"), "a source path reached the editor");
+    }
+
+    /// every file below a folder: name, time and content
+    fn listing(folder: &Path) -> Vec<(PathBuf, SystemTime, Vec<u8>)> {
+        let mut all = Vec::new();
+        for entry in fs::read_dir(folder).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                all.append(&mut listing(&path));
+            } else {
+                let time = entry.metadata().unwrap().modified().unwrap();
+                all.push((path.clone(), time, fs::read(path).unwrap()));
+            }
+        }
+        all.sort();
+        all
+    }
+
+    /// a library with the kinds of models that bring other files along
+    fn models() -> (PathBuf, Vec<PathBuf>) {
+        let library = folder("library").join("pack");
+        let at = |name: &str| library.join(name);
+        let absolute = at(r"shared\abs.png");
+        let fbx = format!(
+            "; FBX 7.4.0\nObjects: {{\n  Texture: 1 {{\n    RelativeFilename: \"tex\\a.png\"\n    \
+             FileName: \"{}\"\n    RelativeFilename: \"..\\other\\up.png\"\n  }}\n}}\n",
+            absolute.display()
+        );
+        let gltf = r#"{"buffers":[{"uri":"g.bin"}],"images":[{"uri":"tex/a.png"}]}"#;
+        for (name, text) in [
+            (r"m\thing.fbx", fbx.as_str()),
+            (r"m\thing.fbm\embedded.png", "e"),
+            (r"m\tex\a.png", "a"),
+            (r"other\up.png", "u"),
+            (r"shared\abs.png", "s"),
+            (r"m\thing.obj", "mtllib thing.mtl\nv 0 0 0\n"),
+            (r"m\thing.mtl", "newmtl a\nmap_Kd maps/wood.png\n"),
+            (r"m\maps\wood.png", "w"),
+            (r"m\g.gltf", gltf),
+            (r"m\g.bin", "b"),
+        ] {
+            file(at(name), text);
+        }
+        let mut locked = fs::metadata(at(r"m\tex\a.png")).unwrap().permissions();
+        locked.set_readonly(true);
+        fs::set_permissions(at(r"m\tex\a.png"), locked).unwrap();
+        let files = [r"m\thing.fbx", r"m\thing.obj", r"m\g.gltf"].map(at);
+        (library, files.to_vec())
+    }
+
+    fn assert_copied(copies: &[PathBuf]) {
+        let beside = |i: usize, name: &str| {
+            let path = copies[i].parent().unwrap().join(name);
+            assert!(path.is_file(), "{}", path.display());
+            assert!(!fs::metadata(path).unwrap().permissions().readonly());
+        };
+        for name in [
+            r"tex\a.png",
+            r"thing.fbm\embedded.png",
+            "abs.png",
+            r"..\other\up.png",
+        ] {
+            beside(0, name);
+        }
+        beside(1, "thing.mtl");
+        beside(1, r"maps\wood.png");
+        beside(2, "g.bin");
+        beside(2, r"tex\a.png");
+    }
+
+    #[test]
+    fn blender_only_gets_copies() {
+        let (library, files) = models();
+        let before = listing(&library);
+        let command = blender_command(Path::new("blender"), &[], &[], &files).unwrap();
+        let args: Vec<String> = command
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let job = fs::read_to_string(args.last().unwrap()).unwrap();
+        let text = format!("{} {job}", args.join(" ")).to_lowercase();
+        let root = library.to_string_lossy().to_lowercase();
+        assert!(!text.contains(&root), "{text}");
+        assert!(!text.replace("\\\\", "\\").contains(&root), "{text}");
+        let job: Vec<(PathBuf, Option<String>)> = serde_json::from_str(&job).unwrap();
+        let copies: Vec<PathBuf> = job.into_iter().map(|(copy, _)| copy).collect();
+        assert_copied(&copies);
+        assert_eq!(listing(&library), before);
+        let root = std::env::temp_dir().join("yoink-export");
+        let ours = copies[0]
+            .strip_prefix(&root)
+            .unwrap()
+            .iter()
+            .next()
+            .unwrap();
+        fs::remove_dir_all(root.join(ours)).unwrap();
+    }
+
+    #[test]
+    fn unreal_only_gets_copies() {
+        let (library, files) = models();
+        let before = listing(&library);
+        let group = SocketAddrV4::new(Ipv4Addr::new(239, 0, 0, 1), 47_613);
+        let server = fake_editor(group, "Game", true);
+        let editors = editors_on(group, Duration::from_secs(2)).unwrap();
+        send_on(group, &editors[0], &files).unwrap();
+        let text = server.join().unwrap().replace("\\\\", "\\").to_lowercase();
+        assert!(
+            !text.contains(&library.to_string_lossy().to_lowercase()),
+            "{text}"
+        );
+        assert!(text.contains("yoink-export"), "{text}");
+        assert_eq!(listing(&library), before);
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_copied_stops_the_export() {
+        let gone = folder("gone").join("no.fbx");
+        let error = send_to_blender(&[gone]);
+        assert!(error.is_err_and(|e| e.contains("no.fbx") || e.contains("Blender was not found")));
+    }
+
+    #[test]
+    fn nothing_listens_beyond_this_machine() {
+        let group = SocketAddrV4::new(Ipv4Addr::new(239, 0, 0, 1), 47_614);
+        let link = Link::open(group).unwrap();
+        assert!(link.socket.local_addr().unwrap().ip().is_loopback());
+    }
+
+    #[test]
+    fn lists_several_editors_and_explains_none() {
+        let group = SocketAddrV4::new(Ipv4Addr::new(239, 0, 0, 1), 47_612);
+        let nobody = editors_on(group, Duration::from_millis(500)).unwrap_err();
+        assert!(nobody.contains("Enable Remote Execution"));
+        let _one = fake_editor(group, "One", false);
+        let _two = fake_editor(group, "Two", false);
+        let mut names: Vec<String> = editors_on(group, Duration::from_secs(2))
+            .unwrap()
+            .into_iter()
+            .map(|e| e.project)
+            .collect();
+        names.sort();
+        assert_eq!(names, ["One", "Two"]);
+    }
+
+    /// cargo test real_blender -- --ignored --nocapture, with files of a copied or made up
+    /// folder in YOINK_FILES, separated by |, and maybe a script to look at the scene in
+    /// YOINK_CHECK
+    #[test]
+    #[ignore]
+    fn real_blender() {
+        let files = wanted_files();
+        let before = listing_of(&files);
+        let check = std::env::var("YOINK_CHECK").ok();
+        let after: Vec<&str> = check
+            .iter()
+            .flat_map(|c| ["--python", c.as_str()])
+            .collect();
+        for exe in blenders() {
+            println!("{}", exe.display());
+            let quiet = [
+                "--background",
+                "--factory-startup",
+                "--python-exit-code",
+                "1",
+            ];
+            let status = blender_command(&exe, &quiet, &after, &files)
+                .unwrap()
+                .status()
+                .unwrap();
+            assert!(status.success());
+            assert_eq!(listing_of(&files), before);
+        }
+    }
+
+    /// cargo test real_unreal -- --ignored --nocapture, with an editor open, its project in
+    /// YOINK_PROJECT and files of a copied or made up folder in YOINK_FILES, separated by |
+    #[test]
+    #[ignore]
+    fn real_unreal() {
+        let files = wanted_files();
+        let before = listing_of(&files);
+        let project = std::env::var("YOINK_PROJECT").unwrap();
+        let editors = unreal_editors().unwrap();
+        let editor = editors.iter().find(|e| e.project == project).unwrap();
+        println!("{}", send_to_unreal(editor, &files).unwrap());
+        assert_eq!(listing_of(&files), before);
+    }
+
+    fn wanted_files() -> Vec<PathBuf> {
+        std::env::var("YOINK_FILES")
+            .unwrap()
+            .split('|')
+            .map(PathBuf::from)
+            .collect()
+    }
+
+    fn listing_of(files: &[PathBuf]) -> Vec<(PathBuf, SystemTime, Vec<u8>)> {
+        files
+            .iter()
+            .flat_map(|f| listing(f.parent().unwrap()))
+            .collect()
+    }
+}

@@ -1,0 +1,316 @@
+//! list view, scroll bar, extension filter and right click menu
+
+use std::sync::Arc;
+
+use rune::{Env, Key, KeyEvent, Mods, Runtime};
+use yoink::indexer::Update;
+use yoink::library::{File, Library, Sort, SortBy};
+
+use crate::state::{Place, State};
+use crate::tests::{app, click, names, pick, press, runtime, selected, settle, type_text};
+use crate::{demo, grid, ui};
+
+// enough files to need scrolling, named in path order
+fn many(rt: &mut Runtime<State>, count: usize) {
+    let mut lib = Library::clone(&rt.state.lib);
+    lib.files = (0..count)
+        .map(|i| Arc::new(File::new(format!(r"D:\Library\f{i:05}.png"), 1, 0)))
+        .collect();
+    rt.update(|s, _| s.apply(Update::Library(Arc::new(lib))));
+    settle(rt);
+}
+
+fn to_list(rt: &mut Runtime<State>) {
+    rt.click_by_role("radio", "List view");
+    settle(rt);
+    settle(rt);
+}
+
+fn built(rt: &Runtime<State>, name: &str) -> bool {
+    !rt.find_all_by_role("button", name).is_empty()
+}
+
+fn right_click(rt: &mut Runtime<State>, name: &str) {
+    let path = rt.state.hits.iter().find(|f| f.name() == name);
+    let (x, y) = rt.find(&path.expect("shown").path).expect("built");
+    rt.secondary_down(x, y);
+    rt.secondary_up(x, y);
+    settle(rt);
+}
+
+#[test]
+fn the_switch_makes_a_list_and_keeps_the_selection() {
+    let mut rt = app();
+    click(&mut rt, "theme.mp3");
+    to_list(&mut rt);
+    assert!(rt.state.settings.list);
+    assert_eq!(grid::columns(&rt.state), 1);
+    assert_eq!(selected(&rt), ["theme.mp3"]);
+    assert!(rt.find("list-header").is_some());
+    assert!(rt.find("tile-size").is_none());
+    assert!(built(&rt, "theme.mp3"));
+    rt.click_by_role("radio", "Grid view");
+    settle(&mut rt);
+    assert!(rt.find("list-header").is_none());
+    assert_eq!(selected(&rt), ["theme.mp3"]);
+}
+
+#[test]
+fn the_view_is_saved() {
+    let dir = std::env::temp_dir().join(format!("yoink-view-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let settings = crate::settings::Settings {
+        list: true,
+        ..Default::default()
+    };
+    settings.save(&dir).unwrap();
+    assert!(crate::settings::Settings::load(&dir).list);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn keys_work_in_the_list() {
+    let mut rt = app();
+    to_list(&mut rt);
+    let all: Vec<String> = names(&rt).iter().map(|n| n.to_string()).collect();
+    press(&mut rt, Key::Command('f'));
+    press(&mut rt, Key::Down);
+    press(&mut rt, Key::Down);
+    press(&mut rt, Key::Down);
+    press(&mut rt, Key::Up);
+    assert_eq!(selected(&rt), [all[1].clone()]);
+    let shift = Mods {
+        shift: true,
+        ..Mods::NONE
+    };
+    rt.key(KeyEvent {
+        key: Key::Down,
+        mods: shift,
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.selection.len(), 2);
+    press(&mut rt, Key::Escape);
+    assert!(rt.state.selection.is_empty());
+}
+
+#[test]
+fn arrows_keep_the_row_in_view() {
+    let mut rt = app();
+    many(&mut rt, 500);
+    to_list(&mut rt);
+    press(&mut rt, Key::Command('f'));
+    press(&mut rt, Key::Down);
+    for _ in 0..40 {
+        press(&mut rt, Key::Down);
+        settle(&mut rt);
+    }
+    let name = selected(&rt).remove(0);
+    assert_eq!(name, "f00040.png");
+    let (_, y) = rt.find(&format!(r"D:\Library\{name}")).expect("built");
+    assert!(y > 0.0 && y < 800.0, "{name} at {y}");
+}
+
+#[test]
+fn switching_keeps_the_place_in_view() {
+    let mut rt = app();
+    many(&mut rt, 500);
+    rt.update(|_, tx| tx.scroll_to_instant("grid-scroll", 0.0, 3000.0));
+    settle(&mut rt);
+    let (columns, pitch) = grid::rows(&rt.state);
+    let first = (rt.state.views.bar.offset() / pitch) as usize * columns;
+    assert!(first > 20);
+    let name = rt.state.hits[first].name().to_owned();
+    to_list(&mut rt);
+    assert!(built(&rt, &name), "{name} after going to the list");
+    let (_, y) = rt.find(&format!(r"D:\Library\{name}")).expect("built");
+    assert!(y > 0.0 && y < 800.0, "{name} at {y}");
+    // and a selected file that shows is what stays
+    let chosen = rt.state.hits[first + 5].name().to_owned();
+    click(&mut rt, &chosen);
+    rt.click_by_role("radio", "Grid view");
+    settle(&mut rt);
+    settle(&mut rt);
+    let (_, y) = rt.find(&format!(r"D:\Library\{chosen}")).expect("built");
+    assert!(y > 0.0 && y < 800.0, "{chosen} at {y}");
+    assert_eq!(selected(&rt), [chosen]);
+}
+
+#[test]
+fn a_header_sorts_and_turns_round() {
+    let mut rt = app();
+    to_list(&mut rt);
+    let sizes = |rt: &Runtime<State>| rt.state.hits.iter().map(|f| f.size).collect::<Vec<_>>();
+    click(&mut rt, "Sort by size");
+    assert!(sizes(&rt).is_sorted_by(|a, b| a >= b));
+    click(&mut rt, "Sort by size, descending");
+    assert!(sizes(&rt).is_sorted());
+    click(&mut rt, "Sort by extension");
+    let sort = Sort {
+        by: SortBy::Extension,
+        descending: false,
+    };
+    assert_eq!(rt.state.browse.sort, sort);
+    assert_eq!(rt.state.settings.sort, "Extension");
+    assert!(
+        rt.state
+            .hits
+            .iter()
+            .map(|f| f.extension())
+            .is_sorted_by(|a, b| a <= b)
+    );
+    assert!(rt.find("column-Folder").is_none());
+}
+
+#[test]
+fn the_sort_menu_has_extension() {
+    let mut rt = app();
+    rt.click("sort");
+    rt.frame(1.0 / 60.0);
+    rt.click_by_role("menuitemradio", "Extension");
+    settle(&mut rt);
+    assert_eq!(rt.state.browse.sort.by, SortBy::Extension);
+}
+
+#[test]
+fn a_narrow_list_drops_columns() {
+    let mut state = State::default();
+    demo::demo(&mut state);
+    state.settings.list = true;
+    let mut rt = Runtime::new(state, ui::view, (860.0, 560.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    settle(&mut rt);
+    assert!(rt.find("column-Name").is_some());
+    assert!(rt.find("column-Type").is_some());
+    assert!(rt.find("column-Size").is_some());
+    assert!(rt.find("column-Modified").is_none());
+}
+
+fn extension_menu(rt: &mut Runtime<State>) {
+    rt.click("extensions");
+    settle(rt);
+}
+
+#[test]
+fn extensions_filter_and_combine() {
+    let mut rt = app();
+    let all = rt.state.hits.len();
+    extension_menu(&mut rt);
+    rt.click_by_role("checkbox", ".fbx");
+    settle(&mut rt);
+    rt.click_by_role("checkbox", ".obj");
+    settle(&mut rt);
+    assert_eq!(names(&rt).len(), 4);
+    assert!(built(&rt, "Extension filter: .fbx, .obj"));
+    // within the chosen types
+    press(&mut rt, Key::Escape);
+    assert!(!rt.state.views.extensions.open);
+    rt.click("chip-1");
+    settle(&mut rt);
+    assert!(rt.state.hits.is_empty());
+    // checked ones stay listed with nothing to show
+    let listed = rt.state.views.extensions.listed();
+    assert!(listed.contains(&("fbx".into(), 0)), "{listed:?}");
+    assert!(listed.contains(&("png".into(), 2)), "{listed:?}");
+    click(&mut rt, "All");
+    assert!(rt.state.views.extensions.on.is_empty());
+    assert_eq!(rt.state.hits.len(), all);
+}
+
+#[test]
+fn the_extension_search_box_narrows_and_enter_checks() {
+    let mut rt = app();
+    extension_menu(&mut rt);
+    type_text(&mut rt, ".fb");
+    assert!(rt.find("extension-obj").is_none());
+    press(&mut rt, Key::Enter);
+    settle(&mut rt);
+    assert_eq!(rt.state.views.extensions.on, ["fbx"]);
+    // the arrows do not reach the files behind the menu
+    press(&mut rt, Key::Down);
+    assert!(rt.state.selection.is_empty());
+    press(&mut rt, Key::Escape);
+    assert!(!rt.state.views.extensions.open);
+    click(&mut rt, "Clear filters");
+    assert!(rt.state.views.extensions.on.is_empty());
+}
+
+#[test]
+fn extensions_combine_with_folder_and_search() {
+    let mut rt = app();
+    rt.update(|s, _| s.toggle_extension("fbx"));
+    settle(&mut rt);
+    rt.update(|s, _| s.set_place(Place::Folder(r"D:\Library\Environment".into())));
+    settle(&mut rt);
+    assert_eq!(
+        names(&rt),
+        ["rock_cliff_large_01.fbx", "rock_cliff_large_02.fbx"]
+    );
+    type_text(&mut rt, "02");
+    assert_eq!(names(&rt), ["rock_cliff_large_02.fbx"]);
+}
+
+#[test]
+fn typed_extensions_filter_too() {
+    for typed in [".fbx", "ext:fbx"] {
+        let mut rt = app();
+        type_text(&mut rt, typed);
+        assert_eq!(names(&rt).len(), 3, "{typed}");
+        assert!(rt.state.hits.iter().all(|f| f.extension() == "fbx"));
+    }
+}
+
+#[test]
+fn right_click_selects_and_offers_actions() {
+    for list in [false, true] {
+        let mut rt = app();
+        if list {
+            to_list(&mut rt);
+        }
+        click(&mut rt, "knight_armor.obj");
+        pick(&mut rt, "moss.mat", true, false);
+        // a selected file keeps the others
+        right_click(&mut rt, "moss.mat");
+        assert_eq!(rt.state.selection.len(), 2);
+        assert!(rt.find_by_role("menuitem", "Copy paths").is_ok());
+        press(&mut rt, Key::Escape);
+        assert!(rt.state.views.menu.is_none());
+        right_click(&mut rt, "theme.mp3");
+        assert_eq!(selected(&rt), ["theme.mp3"]);
+        for item in ["Open preview", "Show in Explorer", "Copy path", "Export"] {
+            assert!(rt.find_by_role("menuitem", item).is_ok(), "{item}");
+        }
+        rt.click_by_role("menuitem", "Copy path");
+        settle(&mut rt);
+        assert!(rt.state.views.menu.is_none());
+    }
+}
+
+#[test]
+fn a_click_on_the_track_jumps_and_the_thumb_drags() {
+    for list in [false, true] {
+        let mut state = State::default();
+        demo::demo(&mut state);
+        state.settings.list = list;
+        let mut rt = runtime(state);
+        many(&mut rt, 43_000);
+        click(&mut rt, "f00000.png");
+        let (x, y) = rt.find("main-bar").expect("bar");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        settle(&mut rt);
+        // the middle of the track is about the middle of the files
+        let halfway = |rt: &Runtime<State>| {
+            let (columns, pitch) = grid::rows(&rt.state);
+            let first = (rt.state.views.bar.offset() / pitch) as usize * columns;
+            first as f32 / 43_000.0
+        };
+        assert!((halfway(&rt) - 0.5).abs() < 0.02, "{}", halfway(&rt));
+        rt.pointer_down(x, y);
+        rt.pointer_move(x, y + 4000.0);
+        rt.pointer_up(x, y + 4000.0);
+        settle(&mut rt);
+        assert!(built(&rt, "f42999.png"));
+        assert_eq!(selected(&rt), ["f00000.png"]);
+    }
+}

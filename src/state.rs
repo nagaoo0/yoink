@@ -1,0 +1,686 @@
+use std::collections::{BTreeSet, HashMap};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver};
+
+use rune::{DragItem, Key, Latest, Mods, TextEdit, Tx, Waker};
+use rune_kit::{TreeModel, natural_cmp};
+use yoink::indexer::{self, Collection, Indexer, Lists, Update};
+use yoink::library::{File, Hits, Kind, Library, Query};
+use yoink::thumbs::Thumbs;
+
+use crate::browse::{Browse, saved_sort};
+use crate::exporting::Exporting;
+use crate::intro::Intro;
+use crate::list::Views;
+use crate::preview::{self, Previews};
+use crate::related::Related;
+use crate::selection::{Selection, index_of};
+use crate::settings::Settings;
+use crate::sources::{Sources, root_name};
+use crate::theme::{self, Highlight};
+use crate::tray::Background;
+
+/// the filter chips and the kinds each one stands for, the first of which gives its colour
+pub const CHIPS: [(&str, &[Kind]); 7] = [
+    ("Models", &[Kind::Model]),
+    ("Textures", &[Kind::Texture]),
+    ("Scenes", &[Kind::Work]),
+    ("Audio", &[Kind::Audio]),
+    ("Video", &[Kind::Video]),
+    ("Engine files", &[Kind::Engine]),
+    (
+        "Other",
+        &[
+            Kind::Other,
+            Kind::Material,
+            Kind::Document,
+            Kind::Archive,
+            Kind::Code,
+        ],
+    ),
+];
+
+/// sidebar sections, in order
+pub const SECTIONS: [&str; 4] = ["Favourites", "Folders", "Collections", "Tags"];
+
+/// what the grid is showing
+#[derive(Clone, Default, PartialEq)]
+pub enum Place {
+    #[default]
+    All,
+    Folder(String),
+    Collection(i64),
+}
+
+pub struct Rename {
+    pub id: i64,
+    pub name: TextEdit,
+}
+
+pub struct State {
+    pub lib: Arc<Library>,
+    pub lists: Arc<Lists>,
+    pub query: TextEdit,
+    pub show_code: bool,
+    pub place: Place,
+    pub chips: [bool; CHIPS.len()],
+    pub tree: TreeModel<String>,
+    pub hits: Vec<Arc<File>>,
+    pub counts: HashMap<Kind, usize>,
+    // bumped whenever hits are replaced, so the grid knows to re-read its keys
+    pub hits_version: u64,
+    pub selection: Selection,
+    pub related: Related,
+    pub loaded: bool,
+    pub scanning: Option<String>,
+    pub error: Option<String>,
+    pub settings: Settings,
+    pub intro: Intro,
+    // none in a demo scene, which saves nothing
+    data_dir: Option<PathBuf>,
+    pub search: Latest<Hits>,
+    pub sidebar_w: f32,
+    pub details_w: f32,
+    // none until the window has been measured
+    pub details_open: Option<bool>,
+    // the list of collections to add to is showing
+    pub adding: bool,
+    pub exporting: Exporting,
+    pub collapsed: [bool; SECTIONS.len()],
+    // of the grid column
+    pub grid_w: f32,
+    // index into the tile sizes
+    pub tile: usize,
+    // the tile the arrow keys move from
+    pub cursor: Option<String>,
+    // names of the tags chosen as a filter
+    pub tagged: Vec<String>,
+    // sorting, dragging and the rest of the grid's own state
+    pub browse: Browse,
+    // the list view, the extension filter, the right click menu and the scroll bar
+    pub views: Views,
+    pub sources: Sources,
+    // places visited, and where in them we are
+    pub history: Vec<Place>,
+    pub at: usize,
+    pub rename: Option<Rename>,
+    pub confirm_delete: Option<i64>,
+    pub about: Option<crate::about::Page>,
+    // name of a new collection, to start renaming it once it shows up
+    created: Option<String>,
+    // set by a new query or place, not by a live update
+    scroll_top: bool,
+    pub indexer: Option<Indexer>,
+    pub thumbs: Option<Thumbs>,
+    pub previews: Option<Previews>,
+    pub background: Background,
+    updates: Option<Receiver<Update>>,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        State {
+            lib: Arc::default(),
+            lists: Arc::default(),
+            query: TextEdit::default(),
+            show_code: false,
+            place: Place::All,
+            chips: [false; CHIPS.len()],
+            tree: TreeModel::new(),
+            hits: Vec::new(),
+            counts: HashMap::new(),
+            hits_version: 0,
+            selection: Selection::default(),
+            related: Related::default(),
+            loaded: false,
+            scanning: None,
+            error: None,
+            settings: Settings::default(),
+            intro: Intro::default(),
+            data_dir: None,
+            search: Latest::default(),
+            sidebar_w: theme::SIDEBAR_W,
+            details_w: theme::DETAILS_W,
+            details_open: None,
+            adding: false,
+            exporting: Exporting::default(),
+            collapsed: [false; SECTIONS.len()],
+            grid_w: 0.0,
+            tile: 1,
+            cursor: None,
+            tagged: Vec::new(),
+            browse: Browse::default(),
+            views: Views::default(),
+            sources: Sources::default(),
+            history: vec![Place::All],
+            at: 0,
+            rename: None,
+            confirm_delete: None,
+            about: None,
+            created: None,
+            scroll_top: false,
+            indexer: None,
+            thumbs: None,
+            previews: None,
+            background: Background::default(),
+            updates: None,
+        }
+    }
+}
+
+impl State {
+    pub fn start(&mut self, waker: Waker) {
+        self.search.set_waker(waker.clone());
+        self.related.search.set_waker(waker.clone());
+        // a demo scene already holds its library
+        if !self.loaded {
+            self.open(indexer::data_dir(), waker.clone());
+            self.start_intro(waker);
+        }
+    }
+
+    pub fn open(&mut self, data_dir: PathBuf, waker: Waker) {
+        self.settings = Settings::load(&data_dir);
+        theme::set_highlight(self.settings.highlight);
+        self.browse.sort = saved_sort(&self.settings);
+        self.data_dir = Some(data_dir.clone());
+        let (tx, rx) = mpsc::channel();
+        self.updates = Some(rx);
+        self.exporting.start(waker.clone());
+        let wake = waker.clone();
+        // without its own path there is nothing to make thumbnails with
+        if let Ok(exe) = std::env::current_exe() {
+            self.thumbs = Some(Thumbs::start(&data_dir, exe.clone(), move || wake()));
+            self.previews = Some(Previews::new(exe, waker.clone()));
+        }
+        self.indexer = Some(Indexer::start(data_dir, move |update| {
+            if tx.send(update).is_ok() {
+                waker();
+            }
+        }));
+    }
+
+    pub fn poll(&mut self, tx: &mut Tx) -> bool {
+        let updates: Vec<Update> = self.updates.iter().flat_map(|rx| rx.try_iter()).collect();
+        let mut changed = !updates.is_empty() | self.poll_export();
+        // only the newest library counts, taking each one in would be wasted work
+        let newest = updates
+            .iter()
+            .rposition(|u| matches!(u, Update::Library(_)));
+        for (i, update) in updates.into_iter().enumerate() {
+            if !matches!(update, Update::Library(_)) || Some(i) == newest {
+                self.apply(update);
+            }
+        }
+        if let Some(hits) = self.search.take() {
+            self.show(hits);
+            if std::mem::take(&mut self.scroll_top) && !self.background.hidden() {
+                // instant only here: rune debug builds assert when a live update is painted this way
+                tx.instant();
+                tx.scroll_to("grid-scroll", 0.0, 0.0);
+            }
+            changed = true;
+        }
+        changed |= self.related_poll(tx);
+        if let Some(thumbs) = &self.thumbs {
+            changed |= thumbs.take_changed();
+            if let Some(e) = thumbs.take_error() {
+                self.error = Some(e);
+            }
+        }
+        // it would load again what closing let go
+        if !self.background.hidden() {
+            changed |= preview::poll(self, tx);
+            changed |= self.poll_intro(tx);
+        }
+        self.update_tooltip();
+        changed
+    }
+
+    pub fn set_highlight(&mut self, highlight: Highlight) {
+        self.settings.highlight = highlight;
+        theme::set_highlight(highlight);
+        self.save_settings();
+    }
+
+    pub fn save_settings(&mut self) {
+        if let Some(dir) = &self.data_dir
+            && let Err(e) = self.settings.save(dir)
+        {
+            self.error = Some(format!("Could not save the settings: {e}"));
+        }
+    }
+
+    pub fn details_shown(&self) -> bool {
+        self.details_open == Some(true)
+    }
+
+    pub fn toggle_details(&mut self) {
+        self.details_open = Some(!self.details_shown());
+    }
+
+    pub fn show(&mut self, hits: Hits) {
+        self.hits = hits.files;
+        self.counts = hits.counts;
+        self.views.extensions.counts = hits.extensions;
+        self.hits_version += 1;
+    }
+
+    pub fn apply(&mut self, update: Update) {
+        match update {
+            Update::Library(lib) => self.set_library(lib),
+            Update::Lists(lists) => self.set_lists(lists),
+            Update::Scanning(folder) => self.scanning = folder,
+            Update::Error(e) => {
+                self.error = Some(e);
+                self.created = None;
+                self.loaded = true;
+            }
+        }
+    }
+
+    fn set_library(&mut self, lib: Arc<Library>) {
+        let folders_changed = lib.dirs != self.lib.dirs || lib.roots != self.lib.roots;
+        self.lib = lib;
+        self.loaded = true;
+        if let Some(thumbs) = &self.thumbs {
+            thumbs.set_library(self.lib.clone());
+        }
+        if folders_changed {
+            self.tree = folder_tree(&self.tree, &self.lib);
+            match &self.place {
+                Place::Folder(f) if self.tree.contains(f) => self.tree.select(f),
+                Place::Folder(_) => self.set_place(Place::All),
+                _ => {}
+            }
+        }
+        let members = match self.place {
+            Place::Collection(id) => self.collection(id).map(|c| c.files.clone()),
+            _ => None,
+        };
+        self.selection.refresh(&self.lib.files, members.as_deref());
+        self.search();
+    }
+
+    fn set_lists(&mut self, lists: Arc<Lists>) {
+        let tags = |l: &Lists| {
+            let pairs = l.tags.iter().map(|t| (t.name.clone(), t.files.clone()));
+            pairs.collect::<Vec<(String, Arc<BTreeSet<String>>)>>()
+        };
+        let tags_changed = tags(&self.lists) != tags(&lists);
+        self.lists = lists;
+        // a tag that is gone cannot be unchosen in the sidebar
+        let names = &self.lists.tags;
+        self.tagged.retain(|t| names.iter().any(|n| &n.name == t));
+        let searched = tags_changed && !(self.query.text.is_empty() && self.tagged.is_empty());
+        if let Some(name) = &self.created
+            && let Some(new) = self.lists.collections.iter().find(|c| &c.name == name)
+        {
+            let id = new.id;
+            self.created = None;
+            self.start_rename(id);
+        }
+        if self
+            .rename
+            .as_ref()
+            .is_some_and(|r| self.collection(r.id).is_none())
+        {
+            self.rename = None;
+        }
+        match self.place {
+            Place::Collection(id) if self.collection(id).is_none() => self.set_place(Place::All),
+            Place::Collection(_) => self.search(),
+            _ if searched || tags_changed && !self.tagged.is_empty() => self.search(),
+            _ => {}
+        }
+    }
+
+    pub fn toggle_code(&mut self) {
+        self.show_code = !self.show_code;
+        self.query_changed();
+    }
+
+    pub fn collection(&self, id: i64) -> Option<&Collection> {
+        self.lists.collections.iter().find(|c| c.id == id)
+    }
+
+    pub fn wanted(&self) -> Query {
+        let (folder, only) = match &self.place {
+            Place::All => (None, None),
+            Place::Folder(f) => (Some(f.clone()), None),
+            Place::Collection(id) => (None, self.collection(*id).map(|c| c.files.clone())),
+        };
+        let on = CHIPS.iter().zip(self.chips).filter(|(_, on)| *on);
+        Query {
+            text: self.query.text.clone(),
+            folder,
+            only,
+            kinds: on
+                .flat_map(|((_, kinds), _)| kinds.iter().copied())
+                .collect(),
+            show_code: self.show_code,
+            tags: self.lists.tags.clone(),
+            tagged: self.tagged.clone(),
+            sort: self.browse.sort,
+            extensions: self.views.extensions.on.clone(),
+        }
+    }
+
+    fn search(&self) {
+        let input = (self.lib.clone(), self.wanted());
+        self.search
+            .request(input, |(lib, query)| lib.search(&query));
+    }
+
+    /// keeps the thumbnail makers out of the way of scrolling and typing
+    pub fn hold_thumbs(&self) {
+        if let Some(thumbs) = &self.thumbs {
+            thumbs.hold();
+        }
+    }
+
+    pub fn query_changed(&mut self) {
+        self.hold_thumbs();
+        self.scroll_top = true;
+        self.search();
+    }
+
+    pub fn clear_query(&mut self) {
+        if !self.query.text.is_empty() {
+            self.query.clear();
+            self.query_changed();
+        }
+    }
+
+    pub fn toggle_chip(&mut self, i: usize) {
+        self.chips[i] = !self.chips[i];
+        self.query_changed();
+    }
+
+    /// all filters, the chosen tags too
+    pub fn clear_chips(&mut self) {
+        self.chips = [false; CHIPS.len()];
+        self.tagged.clear();
+        self.views.extensions.on.clear();
+        self.query_changed();
+    }
+
+    pub fn toggle_tag(&mut self, name: &str) {
+        match self.tagged.iter().position(|t| t == name) {
+            Some(i) => {
+                self.tagged.remove(i);
+            }
+            None => self.tagged.push(name.to_owned()),
+        }
+        self.query_changed();
+    }
+
+    pub fn set_place(&mut self, place: Place) {
+        if self.history[self.at] != place {
+            self.history.truncate(self.at + 1);
+            self.history.push(place.clone());
+            self.at += 1;
+        }
+        self.show_place(place);
+    }
+
+    /// back (-1) or forward (1) through the places visited
+    pub fn travel(&mut self, step: isize) {
+        let Some(place) = self
+            .at
+            .checked_add_signed(step)
+            .and_then(|at| self.history.get(at).map(|p| (at, p.clone())))
+        else {
+            return;
+        };
+        self.at = place.0;
+        let gone = match &place.1 {
+            Place::All => false,
+            Place::Folder(f) => !self.tree.contains(f),
+            Place::Collection(id) => self.collection(*id).is_none(),
+        };
+        self.show_place(if gone { Place::All } else { place.1 });
+    }
+
+    pub fn up(&mut self) {
+        let place = match &self.place {
+            // above a root there is nothing in the tree
+            Place::Folder(f) => parent_folder(f)
+                .filter(|p| self.tree.contains(p))
+                .map_or(Place::All, Place::Folder),
+            _ => Place::All,
+        };
+        self.set_place(place);
+    }
+
+    fn show_place(&mut self, place: Place) {
+        match &place {
+            Place::Folder(f) => {
+                self.tree.expand_to(f);
+                self.tree.select(f);
+            }
+            _ => self.tree.clear_selection(),
+        }
+        if self.place != place {
+            self.place = place;
+            self.selection.clear();
+            self.cursor = None;
+            self.adding = false;
+            self.query_changed();
+        }
+    }
+
+    pub fn click(&mut self, path: &str, mods: Mods) {
+        self.selection.click(&self.hits, path, mods.cmd, mods.shift);
+        self.cursor = Some(path.to_owned());
+    }
+
+    /// an arrow key in the grid; shift stretches the selection instead of moving it
+    pub fn arrow(&mut self, key: &Key, shift: bool, columns: usize, tx: &mut Tx) {
+        if self.hits.is_empty() {
+            return;
+        }
+        let at = self
+            .cursor
+            .as_ref()
+            .and_then(|path| index_of(&self.hits, self.browse.cursor_at, path));
+        let last = self.hits.len() - 1;
+        let next = match (at, key) {
+            (None, _) => 0,
+            (Some(i), Key::Left) => i.saturating_sub(1),
+            (Some(i), Key::Right) => (i + 1).min(last),
+            (Some(i), Key::Up) => i.checked_sub(columns).unwrap_or(i),
+            // the last row may be short
+            (Some(i), Key::Down) if i / columns < last / columns => (i + columns).min(last),
+            (Some(i), _) => i,
+        };
+        let path = self.hits[next].path.clone();
+        self.browse.cursor_at = next;
+        self.selection.click_at(&self.hits, next, false, shift);
+        // the grid keys its tiles by path
+        tx.scroll_into_view(path.as_str());
+        tx.focus(path.as_str(), true);
+        self.cursor = Some(path);
+    }
+
+    pub fn select_all(&mut self) {
+        self.selection.all(&self.hits);
+    }
+
+    /// the selection goes first, then the search
+    pub fn escape(&mut self) {
+        if self.confirm_delete.take().is_some() {
+        } else if self.selection.is_empty() {
+            self.clear_query();
+        } else {
+            self.selection.clear();
+            self.adding = false;
+        }
+    }
+
+    pub fn reveal_selected(&mut self, tx: &mut Tx) {
+        let Some(file) = self.selection.single() else {
+            return;
+        };
+        if file.missing {
+            self.error = Some("This file is missing, there is nothing to show.".into());
+        } else if let Err(e) = tx.reveal_path(&file.path) {
+            self.error = Some(format!("Could not open Explorer: {e}"));
+        }
+    }
+
+    /// dragging a selected tile takes the whole selection, any other tile only itself
+    pub fn drag_item(&self, path: &str) -> DragItem {
+        // the default item offers copy only; never add move, these are the user's originals.
+        // our own collections take the drop too
+        let item = DragItem::new().within_app();
+        if self.selection.contains(path) {
+            self.selection
+                .present_paths()
+                .into_iter()
+                .fold(item, DragItem::file)
+        } else if self.hits.iter().any(|f| f.missing && f.path == path) {
+            item
+        } else {
+            item.file(path)
+        }
+    }
+
+    pub fn add_folders(&mut self, paths: Vec<PathBuf>) {
+        if let Some(indexer) = &self.indexer {
+            for path in paths {
+                indexer.add_folder(path);
+            }
+        }
+    }
+
+    pub fn remove_folder(&mut self, path: &str) {
+        if let Some(indexer) = &self.indexer {
+            indexer.remove_folder(path);
+        }
+    }
+
+    pub fn is_favourite(&self, folder: &str) -> bool {
+        self.lists.favourites.iter().any(|f| f == folder)
+    }
+
+    pub fn toggle_favourite(&mut self, folder: &str) {
+        if let Some(indexer) = &self.indexer {
+            indexer.set_favourite(folder, !self.is_favourite(folder));
+        }
+    }
+
+    /// makes a collection under an unused name and starts renaming it
+    pub fn new_collection(&mut self, files: Vec<String>) {
+        let taken = |name: &str| {
+            let lower = name.to_lowercase();
+            self.lists
+                .collections
+                .iter()
+                .any(|c| c.name.to_lowercase() == lower)
+        };
+        let mut name = "New collection".to_owned();
+        for n in 2.. {
+            if !taken(&name) {
+                break;
+            }
+            name = format!("New collection {n}");
+        }
+        if let Some(indexer) = &self.indexer {
+            indexer.create_collection(&name, files);
+            self.created = Some(name);
+        }
+    }
+
+    pub fn start_rename(&mut self, id: i64) {
+        if let Some(c) = self.collection(id) {
+            let mut name = TextEdit::new(c.name.clone());
+            name.set_selection(0, c.name.len());
+            self.rename = Some(Rename { id, name });
+        }
+    }
+
+    pub fn finish_rename(&mut self) {
+        let Some(rename) = self.rename.take() else {
+            return;
+        };
+        let name = rename.name.text.trim();
+        if let Some(indexer) = &self.indexer
+            && self.collection(rename.id).is_some_and(|c| c.name != name)
+        {
+            indexer.rename_collection(rename.id, name);
+        }
+    }
+
+    pub fn delete_confirmed(&mut self) {
+        if let (Some(id), Some(indexer)) = (self.confirm_delete.take(), &self.indexer) {
+            indexer.delete_collection(id);
+        }
+    }
+
+    pub fn add_selection_to(&mut self, id: i64) {
+        self.add_to(id, self.selection.paths());
+    }
+
+    pub fn add_to(&mut self, id: i64, files: Vec<String>) {
+        if let Some(indexer) = &self.indexer {
+            indexer.add_to_collection(id, files);
+        }
+    }
+
+    pub fn remove_selection_from(&mut self, id: i64) {
+        if let Some(indexer) = &self.indexer {
+            indexer.remove_from_collection(id, self.selection.paths());
+            self.selection.clear();
+        }
+    }
+}
+
+fn folder_tree(old: &TreeModel<String>, lib: &Library) -> TreeModel<String> {
+    let order = |a: &&String, b: &&String| natural_cmp(folder_name(a), folder_name(b));
+    let depth = |p: &str| p.matches('\\').count();
+    let mut roots: Vec<&String> = lib.roots.iter().collect();
+    roots.sort_by(order);
+    // parents before children, siblings in natural order
+    let mut below: Vec<&String> = lib.dirs.iter().collect();
+    below.sort_by(|a, b| depth(a).cmp(&depth(b)).then_with(|| order(a, b)));
+
+    let mut tree = TreeModel::new().key("folders");
+    for root in &roots {
+        tree.insert(None, root.as_str(), root_name(root, &lib.roots));
+    }
+    for dir in below {
+        if let Some(parent) = parent_folder(dir) {
+            tree.insert(Some(&parent), dir.as_str(), folder_name(dir).to_owned());
+        }
+    }
+    // several sources start closed, so that a new one is not lost below the others
+    let added = lib.roots.len() > 1 && lib.roots.iter().any(|r| !old.contains(r));
+    for id in roots.iter().copied().chain(&lib.dirs) {
+        let root = lib.roots.contains(id);
+        let open = if old.contains(id) && !(added && root) {
+            old.is_expanded(id)
+        } else {
+            root && lib.roots.len() == 1
+        };
+        tree.set_expanded(id, open);
+    }
+    tree
+}
+
+pub fn folder_name(path: &str) -> &str {
+    let path = path.trim_end_matches('\\');
+    path.rsplit('\\').next().unwrap_or(path)
+}
+
+// a drive root keeps its backslash
+fn parent_slice(path: &str) -> Option<&str> {
+    let i = path.trim_end_matches('\\').rfind('\\')?;
+    let end = if path[..i].ends_with(':') { i + 1 } else { i };
+    Some(&path[..end])
+}
+
+pub fn parent_folder(path: &str) -> Option<String> {
+    parent_slice(path).map(str::to_owned)
+}

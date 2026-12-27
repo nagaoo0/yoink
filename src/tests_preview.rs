@@ -1,0 +1,302 @@
+//! the preview in the details and the large one, with real workers and no sound
+
+use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+
+use rune::{Env, Key, KeyEvent, Mods, Runtime, WheelEvent};
+use yoink::indexer::Update;
+use yoink::library::{File, Library};
+use yoink::player;
+
+use crate::preview::Previews;
+use crate::state::State;
+use crate::ui;
+
+struct App {
+    rt: Runtime<State>,
+    now: f64,
+}
+
+impl App {
+    fn frame(&mut self) {
+        self.now += 1.0 / 60.0;
+        self.rt.frame(self.now);
+    }
+
+    // stands in for the waker and the clock until `done`, or for `seconds`
+    fn run(&mut self, seconds: f64) {
+        for _ in 0..(seconds * 60.0) as usize {
+            self.frame();
+            self.rt.update(|s, tx| {
+                s.poll(tx);
+            });
+        }
+        while self.rt.state.search.is_pending() {
+            sleep(Duration::from_millis(1));
+        }
+        self.frame();
+    }
+
+    fn until(&mut self, what: &str, done: impl Fn(&mut App) -> bool) {
+        let start = Instant::now();
+        while !done(self) {
+            assert!(
+                start.elapsed() < Duration::from_secs(30),
+                "waiting for {what}"
+            );
+            sleep(Duration::from_millis(5));
+            self.run(0.02);
+        }
+    }
+
+    fn press(&mut self, key: Key) {
+        self.rt.key(KeyEvent {
+            key,
+            mods: Mods::NONE,
+        });
+        self.run(0.05);
+    }
+
+    fn space(&mut self) {
+        self.press(Key::Text(" ".into()));
+    }
+
+    fn click(&mut self, name: &str) {
+        self.rt.click_by_role("button", name);
+        self.run(0.05);
+    }
+
+    fn focused(&self) -> Option<String> {
+        self.rt.presented_focus_key().map(str::to_owned)
+    }
+
+    fn large(&self) -> bool {
+        crate::preview::is_open(&self.rt.state)
+    }
+
+    fn selected(&self) -> String {
+        let file = self.rt.state.selection.single().expect("one file");
+        file.name().to_owned()
+    }
+}
+
+fn wav(seconds: u32) -> Vec<u8> {
+    let data = seconds * 16000;
+    let mut b = b"RIFF".to_vec();
+    b.extend((36 + data).to_le_bytes());
+    b.extend(b"WAVEfmt ");
+    for v in [16u32, 0x0001_0001, 8000, 16000, 0x0010_0002] {
+        b.extend(v.to_le_bytes());
+    }
+    b.extend(b"data");
+    b.extend(data.to_le_bytes());
+    b.resize(b.len() + data as usize, 0);
+    b
+}
+
+// a folder of small made up files, gone with the process's temp files
+fn files() -> &'static PathBuf {
+    // written once: the tests run side by side
+    static FILES: OnceLock<PathBuf> = OnceLock::new();
+    FILES.get_or_init(write_files)
+}
+
+fn write_files() -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("yoink-preview-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.wav"), wav(4)).unwrap();
+    image::RgbaImage::from_pixel(2000, 1000, image::Rgba([200, 40, 40, 128]))
+        .save(dir.join("b.png"))
+        .unwrap();
+    let obj = "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n";
+    std::fs::write(dir.join("c.obj"), obj).unwrap();
+    std::fs::write(dir.join("d.txt"), "words").unwrap();
+    dir
+}
+
+fn app() -> App {
+    let dir = files();
+    let root = dir.to_string_lossy().into_owned();
+    let files = ["a.wav", "b.png", "c.obj", "d.txt"].map(|name| {
+        let path = dir.join(name).to_string_lossy().into_owned();
+        Arc::new(File::new(path, 1000, 1_790_000_000))
+    });
+    let mut state = State::default();
+    state.apply(Update::Library(Arc::new(Library::new(
+        vec![root],
+        files.to_vec(),
+    ))));
+    state.show(state.lib.search(&state.wanted()));
+    // the workers are the app itself, built next to the test
+    let exe = std::env::current_exe().unwrap();
+    let exe = exe.parent().unwrap().with_file_name("yoink.exe");
+    assert!(exe.exists(), "cargo build first: {}", exe.display());
+    state.previews = Some(Previews::silent(exe, Arc::new(|| {})));
+    let env = Env::new(true, 1.0);
+    let mut rt = Runtime::new(state, ui::view, (1280.0, 800.0), env);
+    rt.on_key = Some(ui::on_key);
+    rt.double_click_interval = 0.5;
+    let mut app = App { rt, now: 0.0 };
+    app.run(0.1);
+    app
+}
+
+#[test]
+fn space_opens_and_closes_and_the_arrows_move_on() {
+    let mut app = app();
+    app.click("b.png");
+    let tile = app.focused();
+    app.space();
+    assert!(app.large());
+    app.press(Key::Right);
+    assert_eq!(app.selected(), "c.obj");
+    app.press(Key::Left);
+    app.press(Key::Left);
+    assert_eq!(app.selected(), "a.wav");
+    app.space();
+    assert!(!app.large());
+    // focus is on the tile it ended on
+    assert!(app.focused().is_some_and(|k| k.ends_with("a.wav")));
+
+    app.click("b.png");
+    app.space();
+    app.press(Key::Escape);
+    assert!(!app.large());
+    assert_eq!(app.focused(), tile);
+}
+
+#[test]
+fn space_in_the_search_field_types_a_space() {
+    let mut app = app();
+    app.click("b.png");
+    app.rt.update(|_, tx| tx.focus("search", true));
+    app.run(0.05);
+    app.space();
+    assert!(!app.large());
+    assert_eq!(app.rt.state.query.text, " ");
+}
+
+#[test]
+fn space_presses_a_button_instead() {
+    let mut app = app();
+    app.click("b.png");
+    // back out of the grid to a control that comes before it
+    let shift = Mods {
+        shift: true,
+        ..Mods::NONE
+    };
+    while app.focused().is_some_and(|key| key.contains('\\')) {
+        app.rt.key(KeyEvent {
+            key: Key::Tab,
+            mods: shift,
+        });
+        app.run(0.05);
+    }
+    app.space();
+    assert!(!app.large());
+}
+
+#[test]
+fn keys_do_not_reach_the_grid_behind_the_large_preview() {
+    let mut app = app();
+    app.click("b.png");
+    app.space();
+    app.press(Key::Down);
+    app.press(Key::Command('a'));
+    assert!(app.large());
+    assert_eq!(app.selected(), "b.png");
+}
+
+#[test]
+fn sound_loads_when_the_selection_rests_and_stops_when_it_moves() {
+    let mut app = app();
+    app.click("a.wav");
+    let previews = |app: &App| app.rt.state.previews.as_ref().unwrap().sound();
+    app.until("the length", |app| !previews(app).duration.is_zero());
+    assert_eq!(previews(&app).state, player::State::Stopped);
+    app.click("Play");
+    // paused before it has moved, it would count as stopped
+    app.until("play", |app| !previews(app).position.is_zero());
+    app.click("Pause");
+    app.until("pause", |app| previews(app).state == player::State::Paused);
+    // a click in the middle of the waveform seeks there
+    let [x, y, w, h] = app.rt.presented("wave").unwrap().0;
+    app.rt.pointer_down(x + w / 2.0, y + h / 2.0);
+    app.rt.pointer_up(x + w / 2.0, y + h / 2.0);
+    app.until("the seek", |app| {
+        (previews(app).fraction() - 0.5).abs() < 0.02
+    });
+    app.click("d.txt");
+    app.run(0.1);
+    assert!(previews(&app).path.as_os_str().is_empty());
+}
+
+#[test]
+fn sound_in_the_large_preview_plays_on_enter_and_pauses_on_closing() {
+    let mut app = app();
+    app.click("a.wav");
+    app.space();
+    let previews = |app: &App| app.rt.state.previews.as_ref().unwrap().sound();
+    app.until("the length", |app| !previews(app).duration.is_zero());
+    app.press(Key::Enter);
+    app.until("play", |app| previews(app).state == player::State::Playing);
+    app.space();
+    assert!(!app.large());
+    // paused, or stopped when it had not moved yet
+    app.until("quiet", |app| previews(app).state != player::State::Playing);
+}
+
+#[test]
+fn a_picture_is_decoded_zoomed_and_let_go() {
+    let mut app = app();
+    app.click("b.png");
+    app.click("Open large preview");
+    assert!(app.large());
+    let zoom = |app: &App| app.rt.state.previews.as_ref().unwrap().shown_zoom();
+    app.until("the picture", |app| zoom(app).is_some());
+    let fit = zoom(&app).unwrap();
+    assert!(fit < 1.0, "{fit}");
+    let [x, y, w, h] = app.rt.presented("stage-picture").unwrap().0;
+    let (x, y) = (x + w / 2.0, y + h / 2.0);
+    let double = |app: &mut App| {
+        for _ in 0..2 {
+            app.rt.pointer_move(x, y);
+            app.rt.pointer_down(x, y);
+            app.rt.pointer_up(x, y);
+        }
+        app.run(1.0);
+    };
+    double(&mut app);
+    assert_eq!(zoom(&app), Some(1.0));
+    double(&mut app);
+    assert_eq!(zoom(&app), Some(fit));
+    app.rt.wheel_event(WheelEvent::new(0.0, 200.0).at(x, y));
+    app.run(0.5);
+    // wheel away from you comes closer
+    assert!(zoom(&app).unwrap() > fit);
+    app.press(Key::Text("0".into()));
+    assert_eq!(zoom(&app), Some(fit));
+    app.press(Key::Escape);
+    assert_eq!(zoom(&app), None);
+}
+
+#[test]
+fn a_drag_turns_the_thumbnail_into_the_live_view() {
+    let mut app = app();
+    app.click("c.obj");
+    let live = |app: &App| app.rt.state.previews.as_ref().unwrap().live_view();
+    app.until("the model", |app| live(app).1);
+    assert!(!live(&app).0);
+    let [x, y, w, h] = app.rt.presented("view3d").unwrap().0;
+    let (x, y) = (x + w / 2.0, y + h / 2.0);
+    app.rt.pointer_down(x, y);
+    app.rt.pointer_move(x + 40.0, y);
+    app.rt.pointer_up(x + 40.0, y);
+    app.run(0.1);
+    assert!(live(&app).0);
+    app.click("d.txt");
+    app.run(0.1);
+    assert_eq!(live(&app), (false, false));
+}

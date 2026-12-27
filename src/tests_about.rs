@@ -1,0 +1,23 @@
+use rune::{Key, Runtime};
+
+use crate::state::State;
+use crate::tests::{app, click, press};
+
+fn shown(rt: &Runtime<State>, role: &str, name: &str) -> bool {
+    !rt.find_all_by_role(role, name).is_empty()
+}
+
+#[test]
+fn the_credit_and_the_licences_can_be_read_in_the_app() {
+    let mut rt = app();
+    click(&mut rt, "About Yoink");
+    assert!(shown(&rt, "dialog", "Yoink"));
+    assert!(shown(&rt, "link", "https://mihajlociric.com"));
+    click(&mut rt, "Licence");
+    assert!(shown(&rt, "dialog", "Licence"));
+    click(&mut rt, "Back");
+    click(&mut rt, "Third-party notices");
+    assert!(shown(&rt, "dialog", "Third-party notices"));
+    press(&mut rt, Key::Escape);
+    assert!(rt.state.about.is_none());
+}
