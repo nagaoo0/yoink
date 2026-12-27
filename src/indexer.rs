@@ -109,7 +109,11 @@ enum Msg {
     Stop,
 }
 
-type Reply = Sender<Result<(), String>>;
+type Reply = Sender<Result<serde_json::Value, String>>;
+
+fn agent_ok() -> serde_json::Value {
+    serde_json::json!({"ok": true})
+}
 
 enum AgentCmd {
     Tag(String, Vec<String>),
@@ -120,6 +124,17 @@ enum AgentCmd {
         remove: Vec<String>,
     },
     Link(String, String, bool),
+    Move {
+        moves: Vec<(String, String)>,
+        confirm: Option<String>,
+    },
+    Undo {
+        id: Option<i64>,
+    },
+    Copy {
+        files: Vec<String>,
+        to: String,
+    },
 }
 
 /// changes from outside the window, each answered once the change is saved
@@ -129,22 +144,23 @@ pub struct AgentHandle {
 }
 
 impl AgentHandle {
-    fn ask(&self, cmd: AgentCmd) -> Result<(), String> {
+    fn ask(&self, cmd: AgentCmd) -> Result<serde_json::Value, String> {
         let (reply, answer) = mpsc::channel();
         self.tx
             .send(Msg::Agent(cmd, reply))
             .map_err(|_| "Yoink is not running".to_owned())?;
         answer
-            .recv_timeout(Duration::from_secs(15))
+            .recv_timeout(Duration::from_secs(120))
             .map_err(|_| "Yoink did not answer in time".to_owned())?
     }
 
     pub fn tag(&self, name: &str, files: Vec<String>) -> Result<(), String> {
-        self.ask(AgentCmd::Tag(name.to_owned(), files))
+        self.ask(AgentCmd::Tag(name.to_owned(), files)).map(|_| ())
     }
 
     pub fn untag(&self, name: &str, files: Vec<String>) -> Result<(), String> {
         self.ask(AgentCmd::Untag(name.to_owned(), files))
+            .map(|_| ())
     }
 
     pub fn collect(&self, name: &str, add: Vec<String>, remove: Vec<String>) -> Result<(), String> {
@@ -153,10 +169,28 @@ impl AgentHandle {
             add,
             remove,
         })
+        .map(|_| ())
     }
 
     pub fn link(&self, a: &str, b: &str, on: bool) -> Result<(), String> {
         self.ask(AgentCmd::Link(a.to_owned(), b.to_owned(), on))
+            .map(|_| ())
+    }
+
+    pub fn move_files(
+        &self,
+        moves: Vec<(String, String)>,
+        confirm: Option<String>,
+    ) -> Result<serde_json::Value, String> {
+        self.ask(AgentCmd::Move { moves, confirm })
+    }
+
+    pub fn undo(&self, id: Option<i64>) -> Result<serde_json::Value, String> {
+        self.ask(AgentCmd::Undo { id })
+    }
+
+    pub fn copy_into(&self, files: Vec<String>, to: String) -> Result<serde_json::Value, String> {
+        self.ask(AgentCmd::Copy { files, to })
     }
 }
 
@@ -208,6 +242,7 @@ impl Indexer {
         let (done_tx, done) = mpsc::channel();
         let worker = thread::spawn(move || {
             Worker {
+                data_dir: data_dir.clone(),
                 own: own_folder(&data_dir),
                 roots: Vec::new(),
                 offline: BTreeSet::new(),
@@ -345,6 +380,7 @@ struct Pending {
 }
 
 struct Worker {
+    data_dir: PathBuf,
     own: String,
     roots: Vec<String>,
     /// roots that cannot be read now
@@ -563,13 +599,186 @@ impl Worker {
         Ok(name.to_owned())
     }
 
-    fn agent(&mut self, cmd: AgentCmd) -> Result<(), String> {
+    fn agent(&mut self, cmd: AgentCmd) -> Result<serde_json::Value, String> {
         match cmd {
-            AgentCmd::Tag(name, files) => self.tag(&name, files),
-            AgentCmd::Untag(name, files) => self.untag(&name, &files),
-            AgentCmd::Collect { name, add, remove } => self.collect_files(&name, add, remove),
-            AgentCmd::Link(a, b, on) => self.set_link(&a, &b, on),
+            AgentCmd::Tag(name, files) => self.tag(&name, files).map(|()| agent_ok()),
+            AgentCmd::Untag(name, files) => self.untag(&name, &files).map(|()| agent_ok()),
+            AgentCmd::Collect { name, add, remove } => {
+                self.collect_files(&name, add, remove).map(|()| agent_ok())
+            }
+            AgentCmd::Link(a, b, on) => self.set_link(&a, &b, on).map(|()| agent_ok()),
+            AgentCmd::Move { moves, confirm } => self.agent_move(moves, confirm),
+            AgentCmd::Undo { id } => self.agent_undo(id),
+            AgentCmd::Copy { files, to } => self.agent_copy(files, to),
         }
+    }
+
+    fn agent_copy(&mut self, files: Vec<String>, to: String) -> Result<serde_json::Value, String> {
+        let sources: Vec<PathBuf> = files.into_iter().map(PathBuf::from).collect();
+        let folder = PathBuf::from(&to);
+        let folder_text = to.replace('/', "\\").trim_end_matches('\\').to_owned();
+        let inside = self.roots.iter().any(|root| {
+            let root_text = root.replace('/', "\\");
+            folder_text.eq_ignore_ascii_case(&root_text)
+                || folder_text
+                    .to_lowercase()
+                    .starts_with(&prefix(&root_text).to_lowercase())
+        });
+        if !inside {
+            return Err(format!("{folder_text} is not inside a library folder"));
+        }
+        let message = crate::export::copy_into_library(&folder, &sources)?;
+        self.scan(PathBuf::from(folder_text));
+        Ok(serde_json::json!({"ok": true, "message": message}))
+    }
+
+    fn library_now(&self) -> Library {
+        Library::new(self.roots.clone(), self.files.values().cloned().collect())
+    }
+
+    fn agent_move(
+        &mut self,
+        raw: Vec<(String, String)>,
+        confirm: Option<String>,
+    ) -> Result<serde_json::Value, String> {
+        let library = self.library_now();
+        let plan = crate::moves::plan(&library, &raw);
+        let Some(code) = confirm else {
+            return serde_json::to_value(&plan).map_err(|e| e.to_string());
+        };
+        if !plan.ready {
+            let reasons: Vec<String> = plan.problems.iter().chain(&plan.clashes).cloned().collect();
+            return Err(format!("the moves cannot be made: {}", reasons.join("; ")));
+        }
+        if code != plan.code {
+            return Err(
+                "the code does not match this list of moves. Run the trial again and use its code"
+                    .into(),
+            );
+        }
+        let log = crate::moves::load_log(&self.data_dir());
+        let batch = crate::moves::next_batch(&log, plan.entries.clone());
+        let mut log = log;
+        log.push(batch.clone());
+        crate::moves::save_log(&self.data_dir(), &log)?;
+        let mut done: Vec<crate::moves::Entry> = Vec::new();
+        for entry in &plan.entries {
+            if let Err(e) = crate::moves::rename(&entry.from, &entry.to) {
+                for back in done.iter().rev() {
+                    let _ = crate::moves::rename(&back.to, &back.from);
+                }
+                // take back the log entry that did not happen
+                log.pop();
+                let _ = crate::moves::save_log(&self.data_dir(), &log);
+                return Err(e);
+            }
+            done.push(entry.clone());
+        }
+        self.apply_agent_moves(&plan.entries);
+        Ok(serde_json::json!({
+            "ok": true,
+            "dry_run": false,
+            "moved": plan.moving,
+            "undo_id": batch.id,
+            "entries": plan.entries,
+            "warnings": plan.lost_textures,
+        }))
+    }
+
+    fn agent_undo(&mut self, id: Option<i64>) -> Result<serde_json::Value, String> {
+        let mut log = crate::moves::load_log(&self.data_dir());
+        let at = match id {
+            Some(id) => log.iter().rposition(|b| b.id == id),
+            None => log.iter().rposition(|b| !b.undone),
+        };
+        let Some(at) = at else {
+            return Err(match id {
+                Some(id) => format!("no move number {id} in the log"),
+                None => "there is nothing to undo".into(),
+            });
+        };
+        if log[at].undone {
+            return Err(format!("move {} was already undone", log[at].id));
+        }
+        let back = crate::moves::reverse(&log[at].moves);
+        let problems = crate::moves::undo_problems(&back);
+        if !problems.is_empty() {
+            return Err(format!(
+                "cannot undo move {}: {}",
+                log[at].id,
+                problems.join("; ")
+            ));
+        }
+        let mut done: Vec<crate::moves::Entry> = Vec::new();
+        for entry in &back {
+            if let Err(e) = crate::moves::rename(&entry.from, &entry.to) {
+                for ahead in done.iter().rev() {
+                    let _ = crate::moves::rename(&ahead.to, &ahead.from);
+                }
+                return Err(e);
+            }
+            done.push(entry.clone());
+        }
+        self.apply_agent_moves(&back);
+        log[at].undone = true;
+        crate::moves::save_log(&self.data_dir(), &log)?;
+        Ok(serde_json::json!({
+            "ok": true,
+            "undo_id": log[at].id,
+            "restored": done.len(),
+            "entries": back,
+        }))
+    }
+
+    /// moves the index and the lists along with files this app just moved on disk
+    fn apply_agent_moves(&mut self, entries: &[crate::moves::Entry]) {
+        let entries: Vec<(String, String)> = entries
+            .iter()
+            .map(|e| (e.from.to_lowercase(), e.to.clone()))
+            .collect();
+        let moved = |path: &str| -> Option<String> {
+            let lower = path.to_lowercase();
+            for (from, to) in &entries {
+                if lower == *from {
+                    return Some(to.clone());
+                }
+                let below = format!("{from}\\");
+                if let Some(rest) = lower.strip_prefix(&below) {
+                    let keep = &path[path.len() - rest.len() - 1..];
+                    return Some(format!("{to}{keep}"));
+                }
+            }
+            None
+        };
+        let mut changes = Changes::default();
+        let paths: Vec<String> = self.files.keys().cloned().collect();
+        for path in paths {
+            if let Some(new) = moved(&path)
+                && let Some(file) = self.files.get(&path).cloned()
+            {
+                let mut next = File::new(new.clone(), file.size, file.modified);
+                if let Some(class) = &file.class {
+                    next.set_class(class.clone());
+                }
+                let next = Arc::new(next);
+                self.drop_file(&path, &mut changes);
+                self.files.insert(new.clone(), next.clone());
+                changes.put.push(next);
+            }
+        }
+        if !changes.is_empty() {
+            if let Some(Err(e)) = self.store.as_mut().map(|s| s.apply(&changes)) {
+                self.error(format!("Can't save the index: {e}"));
+            }
+            self.publish_library();
+        }
+        if self.move_lists(|path| moved(path)) {
+            self.save_moved();
+        }
+    }
+
+    fn data_dir(&self) -> PathBuf {
+        self.data_dir.clone()
     }
 
     fn collect_files(

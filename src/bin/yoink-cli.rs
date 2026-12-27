@@ -44,6 +44,8 @@ fn run(args: &[String]) -> Result<(), String> {
         "collect" => collect(rest, json),
         "link" => link(rest, true, json),
         "unlink" => link(rest, false, json),
+        "move" => move_files(rest, json),
+        "undo" => undo(rest, json),
         "mcp" => mcp::serve(yoink::indexer::data_dir()),
         other => Err(format!("unknown command '{other}'. {}", usage())),
     }
@@ -65,10 +67,13 @@ fn usage() -> String {
        collect NAME PATH... [--remove]\n\
        link PATH_A PATH_B\n\
        unlink PATH_A PATH_B\n\
+       move FROM TO [FROM TO...] [--code CODE]\n\
+       undo [--id N]\n\
        mcp\n\
      \n\
-     tag, untag, collect, link and unlink change Yoink's lists and need the app running\n\
-     with 'Let coding agents make changes' turned on in its About panel.\n\
+     tag, untag, collect, link, unlink, move and undo need the app running with\n\
+     'Let coding agents make changes' turned on in its About panel.\n\
+     move without --code is always a trial run: it changes nothing and prints a code.\n\
      \n\
      add --json to any command for output a script can read"
         .into()
@@ -447,6 +452,87 @@ fn link(args: &[String], on: bool, json_out: bool) -> Result<(), String> {
     );
     let verb = if on { "Linked" } else { "Unlinked" };
     done(json_out, result, &format!("{verb} the two files"))
+}
+
+fn move_files(args: &[String], json_out: bool) -> Result<(), String> {
+    let flags = Flags::parse(args, &["code"], &[], "move")?;
+    if flags.words.is_empty() || flags.words.len() % 2 != 0 {
+        return Err(usage_error(
+            "move",
+            "move needs pairs of paths: FROM TO [FROM TO...]",
+        ));
+    }
+    let moves: Vec<(String, String)> = flags
+        .words
+        .chunks(2)
+        .map(|pair| (pair[0].clone(), pair[1].clone()))
+        .collect();
+    let code = flags.one("code").map(str::to_owned);
+    let answer = tools::move_files(&yoink::indexer::data_dir(), moves, code)?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&answer).unwrap());
+        return Ok(());
+    }
+    if answer["dry_run"].as_bool() == Some(true) {
+        println!(
+            "Trial run: {} file(s) would move. Nothing has changed. Code: {}",
+            answer["moving"], answer["code"]
+        );
+        if let Some(entries) = answer["entries"].as_array() {
+            for entry in entries {
+                println!(
+                    "  {} -> {}",
+                    entry["from"].as_str().unwrap_or(""),
+                    entry["to"].as_str().unwrap_or("")
+                );
+            }
+        }
+        for key in ["problems", "clashes", "lost_textures"] {
+            if let Some(items) = answer[key].as_array()
+                && !items.is_empty()
+            {
+                println!("{key}:");
+                for item in items {
+                    println!("  {}", item.as_str().unwrap_or(""));
+                }
+            }
+        }
+        if answer["ready"].as_bool() == Some(true) {
+            println!(
+                "If this layout is right, run the same command with --code {}.",
+                answer["code"]
+            );
+        } else {
+            println!("Fix the problems above, then run the trial again.");
+        }
+    } else {
+        println!(
+            "Moved {} file(s). Undo number {}.",
+            answer["moved"], answer["undo_id"]
+        );
+    }
+    Ok(())
+}
+
+fn undo(args: &[String], json_out: bool) -> Result<(), String> {
+    let flags = Flags::parse(args, &["id"], &[], "undo")?;
+    let id =
+        match flags.one("id") {
+            None => None,
+            Some(text) => Some(text.parse::<i64>().map_err(|_| {
+                usage_error("undo", &format!("--id must be a number, got '{text}'"))
+            })?),
+        };
+    let answer = tools::undo(&yoink::indexer::data_dir(), id)?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&answer).unwrap());
+        return Ok(());
+    }
+    println!(
+        "Undid move {}: {} item(s) put back.",
+        answer["undo_id"], answer["restored"]
+    );
+    Ok(())
 }
 
 fn lists(args: &[String], json_out: bool) -> Result<(), String> {

@@ -458,13 +458,42 @@ pub fn copy_assets(snapshot: &Snapshot, files: &[String], to: &str) -> Result<St
         .map(std::path::PathBuf::from)
         .collect();
     let sources: Vec<std::path::PathBuf> = files.iter().map(std::path::PathBuf::from).collect();
-    crate::export::copy_with_textures(Path::new(to), &sources, &roots)
+    match crate::export::copy_with_textures(Path::new(to), &sources, &roots) {
+        Ok(message) => Ok(message),
+        // a folder inside the library is copied by the running app, so the index follows
+        Err(e) if e.contains("in your library") => {
+            let answer = app_call(
+                &crate::indexer::data_dir(),
+                serde_json::json!({"action": "copy", "files": files, "to": to}),
+            )
+            .map_err(|e| {
+                if e == APP_NEEDED {
+                    format!(
+                        "Copying into a folder inside the library needs Yoink running. {APP_NEEDED}"
+                    )
+                } else {
+                    e
+                }
+            })?;
+            Ok(answer
+                .get("message")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("copied")
+                .to_owned())
+        }
+        Err(e) => Err(e),
+    }
 }
 
 const APP_NEEDED: &str = "Yoink isn't running, or changes by coding agents are turned off. Start Yoink, turn on 'Let coding agents make changes' in the About panel and try again.";
 
 /// sends one change to the running app and waits for it to be saved
 pub fn app_request(data_dir: &Path, request: serde_json::Value) -> Result<(), String> {
+    app_call(data_dir, request).map(|_| ())
+}
+
+/// sends one request to the running app and returns its full answer
+pub fn app_call(data_dir: &Path, request: serde_json::Value) -> Result<serde_json::Value, String> {
     let text =
         std::fs::read_to_string(data_dir.join("agent.json")).map_err(|_| APP_NEEDED.to_owned())?;
     let info: serde_json::Value = serde_json::from_str(&text)
@@ -503,7 +532,7 @@ pub fn app_request(data_dir: &Path, request: serde_json::Value) -> Result<(), St
     let answer: serde_json::Value = serde_json::from_str(&reply)
         .map_err(|_| "Yoink sent an answer that cannot be read".to_owned())?;
     if answer.get("ok").and_then(serde_json::Value::as_bool) == Some(true) {
-        Ok(())
+        Ok(answer)
     } else {
         Err(answer
             .get("error")
@@ -511,6 +540,30 @@ pub fn app_request(data_dir: &Path, request: serde_json::Value) -> Result<(), St
             .unwrap_or("Yoink refused the change")
             .to_owned())
     }
+}
+
+pub fn move_files(
+    data_dir: &Path,
+    moves: Vec<(String, String)>,
+    code: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let moves: Vec<serde_json::Value> = moves
+        .into_iter()
+        .map(|(from, to)| serde_json::json!({"from": from, "to": to}))
+        .collect();
+    let mut request = serde_json::json!({"action": "move", "moves": moves});
+    if let Some(code) = code {
+        request["code"] = serde_json::Value::String(code);
+    }
+    app_call(data_dir, request)
+}
+
+pub fn undo(data_dir: &Path, id: Option<i64>) -> Result<serde_json::Value, String> {
+    let mut request = serde_json::json!({"action": "undo"});
+    if let Some(id) = id {
+        request["id"] = serde_json::json!(id);
+    }
+    app_call(data_dir, request)
 }
 
 /// checks that each path is in the index and returns its stored spelling

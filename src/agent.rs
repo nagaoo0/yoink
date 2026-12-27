@@ -100,14 +100,18 @@ fn answer(request: &Value, key: &str, handle: &AgentHandle) -> Value {
         return json!({"ok": false, "error": "wrong key"});
     }
     let action = request.get("action").and_then(Value::as_str).unwrap_or("");
-    let result = match action {
-        "ping" => Ok(()),
+    let result: Result<Value, String> = match action {
+        "ping" => Ok(json!({"ok": true, "action": "ping"})),
         "tag" | "untag" => {
             let name = string(request, "name");
             let files = strings(request, "files");
             match (name, files) {
-                (Ok(name), Ok(files)) if action == "tag" => handle.tag(&name, files),
-                (Ok(name), Ok(files)) => handle.untag(&name, files),
+                (Ok(name), Ok(files)) if action == "tag" => handle
+                    .tag(&name, files)
+                    .map(|()| json!({"ok": true, "action": action})),
+                (Ok(name), Ok(files)) => handle
+                    .untag(&name, files)
+                    .map(|()| json!({"ok": true, "action": action})),
                 (Err(e), _) | (_, Err(e)) => Err(e),
             }
         }
@@ -116,25 +120,86 @@ fn answer(request: &Value, key: &str, handle: &AgentHandle) -> Value {
             let add = strings_or_empty(request, "add");
             let remove = strings_or_empty(request, "remove");
             match (name, add, remove) {
-                (Ok(name), Ok(add), Ok(remove)) => handle.collect(&name, add, remove),
+                (Ok(name), Ok(add), Ok(remove)) => handle
+                    .collect(&name, add, remove)
+                    .map(|()| json!({"ok": true, "action": action})),
                 (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => Err(e),
             }
         }
         "link" | "unlink" => {
             let (a, b) = (string(request, "a"), string(request, "b"));
             match (a, b) {
-                (Ok(a), Ok(b)) => handle.link(&a, &b, action == "link"),
+                (Ok(a), Ok(b)) => handle
+                    .link(&a, &b, action == "link")
+                    .map(|()| json!({"ok": true, "action": action})),
+                (Err(e), _) | (_, Err(e)) => Err(e),
+            }
+        }
+        "move" => {
+            let moves = parse_moves(request);
+            let code = request
+                .get("code")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            match moves {
+                Ok(moves) => handle.move_files(moves, code).map(|mut value| {
+                    value["ok"] = json!(true);
+                    value
+                }),
+                Err(e) => Err(e),
+            }
+        }
+        "undo" => {
+            let id = match request.get("id") {
+                None | Some(Value::Null) => Ok(None),
+                Some(value) => value
+                    .as_i64()
+                    .map(Some)
+                    .ok_or_else(|| "'id' must be a number".to_owned()),
+            };
+            match id {
+                Ok(id) => handle.undo(id),
+                Err(e) => Err(e),
+            }
+        }
+        "copy" => {
+            let files = strings(request, "files");
+            let to = string(request, "to");
+            match (files, to) {
+                (Ok(files), Ok(to)) => handle.copy_into(files, to),
                 (Err(e), _) | (_, Err(e)) => Err(e),
             }
         }
         other => Err(format!(
-            "unknown action '{other}'; this version of Yoink answers ping, tag, untag, collect, link and unlink"
+            "unknown action '{other}'; this version of Yoink answers ping, tag, untag, collect, link, unlink, move, undo and copy"
         )),
     };
     match result {
-        Ok(()) => json!({"ok": true, "action": action}),
+        Ok(mut value) => {
+            if value.get("ok").is_none() {
+                value["ok"] = json!(true);
+            }
+            value
+        }
         Err(e) => json!({"ok": false, "error": e}),
     }
+}
+
+fn parse_moves(request: &Value) -> Result<Vec<(String, String)>, String> {
+    let Some(items) = request.get("moves").and_then(Value::as_array) else {
+        return Err("'moves' must be a list of {\"from\": ..., \"to\": ...} objects".into());
+    };
+    if items.is_empty() {
+        return Err("'moves' is empty".into());
+    }
+    let mut moves = Vec::new();
+    for item in items {
+        let from =
+            string(item, "from").map_err(|e| format!("each move needs a from and a to: {e}"))?;
+        let to = string(item, "to").map_err(|e| format!("each move needs a from and a to: {e}"))?;
+        moves.push((from, to));
+    }
+    Ok(moves)
 }
 
 fn string(request: &Value, name: &str) -> Result<String, String> {

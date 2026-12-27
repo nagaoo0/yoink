@@ -4,6 +4,7 @@ pub mod format;
 pub mod indexer;
 pub mod library;
 pub mod links;
+pub mod moves;
 pub mod player;
 pub mod scan;
 pub mod store;

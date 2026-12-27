@@ -142,6 +142,30 @@ pub struct LinkParams {
     pub b: String,
 }
 
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct MovePair {
+    /// full path of the file or folder now
+    pub from: String,
+    /// full path where it should go, inside the library and on the same drive
+    pub to: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct MoveParams {
+    /// every move in one list
+    pub moves: Vec<MovePair>,
+    /// left out for a trial run; then send the list again with the code the trial gave
+    #[serde(default)]
+    pub code: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct UndoParams {
+    /// number of the move to undo; without it the last one is undone
+    #[serde(default)]
+    pub id: Option<i64>,
+}
+
 impl From<SearchParams> for SearchRequest {
     fn from(p: SearchParams) -> SearchRequest {
         SearchRequest {
@@ -298,6 +322,27 @@ impl YoinkServer {
         let snapshot = self.snapshot()?;
         tools::link(&self.data_dir, &snapshot, &params.a, &params.b, false)?;
         Ok("unlinked the two files".into())
+    }
+
+    /// Renames or moves files and whole folders inside the library, on one drive, and makes new
+    /// folders as needed. Tags, collections and links follow. Without a code this is a trial run:
+    /// nothing changes and it returns a plan with a code, name clashes and models that would lose
+    /// a texture. Send the same list again with that code to make the moves. Never replaces a
+    /// file. Needs Yoink running with 'Let coding agents make changes' on.
+    #[tool(name = "move")]
+    fn move_files(&self, Parameters(params): Parameters<MoveParams>) -> Result<String, String> {
+        let moves = params.moves.into_iter().map(|m| (m.from, m.to)).collect();
+        let answer = tools::move_files(&self.data_dir, moves, params.code)?;
+        Ok(serde_json::to_string_pretty(&answer).unwrap_or_default())
+    }
+
+    /// Puts back everything a move changed, the last move or the one with this number. Fails
+    /// without changing anything when a file has been moved again since. Needs Yoink running with
+    /// 'Let coding agents make changes' on.
+    #[tool]
+    fn undo(&self, Parameters(params): Parameters<UndoParams>) -> Result<String, String> {
+        let answer = tools::undo(&self.data_dir, params.id)?;
+        Ok(serde_json::to_string_pretty(&answer).unwrap_or_default())
     }
 }
 

@@ -777,6 +777,18 @@ pub fn copy_with_textures(
         }
         Err(e) => return Err(format!("Cannot use {}: {e}", folder.display())),
     }
+    copy_tree(folder, files)
+}
+
+/// the same copy without the library check, for the running app copying into a library folder
+pub fn copy_into_library(folder: &Path, files: &[PathBuf]) -> Result<String, String> {
+    if files.is_empty() {
+        return Err("Select a file first".into());
+    }
+    copy_tree(folder, files)
+}
+
+fn copy_tree(folder: &Path, files: &[PathBuf]) -> Result<String, String> {
     for file in files {
         if !file.is_file() {
             return Err(format!("{} is missing on disk", name_of(file)));
