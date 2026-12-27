@@ -186,6 +186,10 @@ pub const QUEUE_THUMB: f32 = 56.0;
 pub const ABOUT_W: f32 = 420.0;
 pub const ABOUT_TEXT_W: f32 = 640.0;
 pub const ABOUT_TEXT_H: f32 = 360.0;
+/// the Settings window: its width, the height of its scrolling body and its sliders
+pub const SETTINGS_W: f32 = 560.0;
+pub const SETTINGS_BODY_H: f32 = 380.0;
+pub const SETTINGS_SLIDER_W: f32 = 200.0;
 /// a middle column narrower than this shows only the current folder
 pub const CRUMBS_NARROW_W: f32 = 640.0;
 pub const CRUMB_MIN_W: f32 = 56.0;

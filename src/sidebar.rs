@@ -156,6 +156,9 @@ pub fn sidebar(s: &State, kit: &Kit) -> El {
             side = side.child(scrolling(kit, "tags", tags(s)));
         }
     }
+    if let Some(section) = crate::git::sidebar(s) {
+        side = side.child(section);
+    }
     if let Some(section) = crate::queued::sidebar(s) {
         side = side.child(section);
     }

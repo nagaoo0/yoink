@@ -9,6 +9,7 @@ pub mod player;
 pub mod recycle;
 pub mod scan;
 pub mod store;
+pub mod tagging;
 #[cfg(test)]
 mod tests_unreal;
 pub mod thumbs;

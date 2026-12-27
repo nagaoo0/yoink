@@ -241,10 +241,7 @@ fn export_streams_every_asset_as_json_lines() {
     assert_eq!(rock["kind"], "Texture");
     assert_eq!(rock["extension"], "png");
     assert_eq!(rock["tags"], json!(["stone"]));
-    assert_eq!(
-        rock["root"],
-        fixture.library.to_string_lossy().as_ref()
-    );
+    assert_eq!(rock["root"], fixture.library.to_string_lossy().as_ref());
     assert_eq!(rock["relative"], "Props\\rock.png");
     assert_eq!(
         rock["folder"],
@@ -260,7 +257,10 @@ fn export_streams_every_asset_as_json_lines() {
     assert_eq!(barrel["tags"], json!([]));
     // the summary goes to stderr, never into the stream
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("exported 5 file(s), 2 with tags"), "{stderr}");
+    assert!(
+        stderr.contains("exported 5 file(s), 2 with tags"),
+        "{stderr}"
+    );
 
     // --links adds stored, name and hand links, and missing references
     let output = fixture.run(&["export", "--links", "--json"]);
@@ -286,8 +286,14 @@ fn export_streams_every_asset_as_json_lines() {
             )
         })
         .collect();
-    assert!(found.contains(&(fixture.rock.as_str(), "hand")), "{found:?}");
-    assert!(found.contains(&(fixture.wood.as_str(), "stored")), "{found:?}");
+    assert!(
+        found.contains(&(fixture.rock.as_str(), "hand")),
+        "{found:?}"
+    );
+    assert!(
+        found.contains(&(fixture.wood.as_str(), "stored")),
+        "{found:?}"
+    );
     assert_eq!(barrel["missing"], json!([]));
     let rock = linked
         .iter()
@@ -304,7 +310,10 @@ fn export_streams_every_asset_as_json_lines() {
             )
         })
         .collect();
-    assert!(found.contains(&(fixture.barrel.as_str(), "hand")), "{found:?}");
+    assert!(
+        found.contains(&(fixture.barrel.as_str(), "hand")),
+        "{found:?}"
+    );
 
     // a deleted file is no longer exported
     fs::remove_file(&fixture.rock).unwrap();

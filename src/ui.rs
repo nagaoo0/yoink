@@ -8,8 +8,8 @@ use crate::format::grouped;
 use crate::state::{Place, State};
 use crate::widgets::{button, filled_button, handle, hline, icon_button};
 use crate::{
-    about, context, details, exporting, grid, intro, list, preview, sidebar, sources, theme,
-    toolbar, tray,
+    about, context, details, exporting, grid, intro, list, preview, sidebar, sources, tag_settings,
+    theme, toolbar, tray,
 };
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
@@ -73,6 +73,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .children(preview::large(s))
         .children(crate::queued::overlay(s))
         .children(exporting::overlay(s))
+        .children(tag_settings::overlay(s))
         .children(about::overlay(s))
         .children(intro::overlay(s, cx))
 }

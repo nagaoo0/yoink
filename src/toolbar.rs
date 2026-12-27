@@ -88,6 +88,12 @@ pub fn top_bar(s: &State, kit: &Kit) -> El {
         )
         .child(spacer())
         .child(highlights(s))
+        .child(
+            filled_button("open-settings", "Settings")
+                .h(theme::SEARCH_H)
+                .px(theme::GAP_WIDE)
+                .on_press(|s: &mut State| s.open_tag_settings()),
+        )
         .child(grid::add_folder_button("add-folder"))
 }
 

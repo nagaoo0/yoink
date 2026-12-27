@@ -12,6 +12,7 @@ mod drag_picture;
 mod exporting;
 mod extensions;
 mod format;
+mod git;
 mod grid;
 mod intro;
 mod list;
@@ -24,6 +25,7 @@ mod settings;
 mod sidebar;
 mod sources;
 mod state;
+mod tag_settings;
 mod tags;
 #[cfg(test)]
 mod tests;
@@ -41,6 +43,8 @@ mod tests_intro;
 mod tests_preview;
 #[cfg(test)]
 mod tests_related;
+#[cfg(test)]
+mod tests_settings;
 #[cfg(test)]
 mod tests_unreal_ui;
 #[cfg(test)]

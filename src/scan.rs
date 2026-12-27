@@ -14,6 +14,7 @@ pub struct Scan {
 
 pub fn skipped(name: &str) -> bool {
     name == "__MACOSX"
+        || name.eq_ignore_ascii_case(".git")
         || name.starts_with("._")
         || name.eq_ignore_ascii_case("$RECYCLE.BIN")
         || name.eq_ignore_ascii_case("System Volume Information")

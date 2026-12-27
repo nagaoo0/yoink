@@ -78,7 +78,7 @@ pub struct State {
     pub settings: Settings,
     pub intro: Intro,
     // none in a demo scene, which saves nothing
-    data_dir: Option<PathBuf>,
+    pub(crate) data_dir: Option<PathBuf>,
     pub search: Latest<Hits>,
     pub sidebar_w: f32,
     pub details_w: f32,
@@ -107,6 +107,8 @@ pub struct State {
     pub rename: Option<Rename>,
     pub confirm_delete: Option<i64>,
     pub about: Option<crate::about::Page>,
+    /// the Settings window, holding the settings as they are being edited
+    pub tag_settings: Option<Box<crate::tag_settings::TagSettings>>,
     // name of a new collection, to start renaming it once it shows up
     created: Option<String>,
     // set by a new query or place, not by a live update
@@ -116,8 +118,11 @@ pub struct State {
     pub previews: Option<Previews>,
     pub background: Background,
     pub queued_open: bool,
+    pub git: crate::git::Git,
     agent: Option<crate::agent::AgentLink>,
     updates: Option<Receiver<Update>>,
+    // wakes the window when a background check, like the AI connection test, has news
+    pub(crate) waker: Option<Waker>,
 }
 
 impl Default for State {
@@ -160,6 +165,7 @@ impl Default for State {
             rename: None,
             confirm_delete: None,
             about: None,
+            tag_settings: None,
             created: None,
             scroll_top: false,
             indexer: None,
@@ -167,8 +173,10 @@ impl Default for State {
             previews: None,
             background: Background::default(),
             queued_open: false,
+            git: crate::git::Git::default(),
             agent: None,
             updates: None,
+            waker: None,
         }
     }
 }
@@ -185,10 +193,12 @@ impl State {
     }
 
     pub fn open(&mut self, data_dir: PathBuf, waker: Waker) {
+        self.waker = Some(waker.clone());
         self.settings = Settings::load(&data_dir);
         theme::set_highlight(self.settings.highlight);
         self.browse.sort = saved_sort(&self.settings);
         self.data_dir = Some(data_dir.clone());
+        self.git.set_waker(waker.clone());
         let (tx, rx) = mpsc::channel();
         self.updates = Some(rx);
         self.exporting.start(waker.clone());
@@ -239,11 +249,18 @@ impl State {
         let newest = updates
             .iter()
             .rposition(|u| matches!(u, Update::Library(_)));
+        let library_changed = newest.is_some();
         for (i, update) in updates.into_iter().enumerate() {
             if !matches!(update, Update::Library(_)) || Some(i) == newest {
                 self.apply(update);
             }
         }
+        changed |= self.git.poll();
+        if library_changed && !self.git.repos.is_empty() {
+            self.git.refresh();
+        }
+        self.git
+            .sync(&self.lib.roots, &std::collections::HashMap::new());
         if let Some(hits) = self.search.take() {
             self.show(hits);
             if std::mem::take(&mut self.scroll_top) && !self.background.hidden() {
@@ -254,6 +271,7 @@ impl State {
             changed = true;
         }
         changed |= self.related_poll(tx);
+        changed |= self.poll_ai_probe();
         if let Some(thumbs) = &self.thumbs {
             changed |= thumbs.take_changed();
             if let Some(e) = thumbs.take_error() {

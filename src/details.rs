@@ -126,6 +126,18 @@ fn one(s: &State, body: El, file: &Arc<File>) -> El {
     for (label, words) in s.related.file_facts(file, &s.lib) {
         facts = facts.child(fact(label, value(words.clone())));
     }
+    if let Some((repo, change)) = s.git.info(&file.path) {
+        facts = facts.child(fact("Repository", value(repo.name.clone())));
+        facts = facts.child(fact("Branch", value(repo.branch.clone())));
+        let state = match change {
+            Some(change) => Some(change.words().to_owned()),
+            None if !repo.checked => repo.message.clone().or(Some("Not checked".into())),
+            None => None,
+        };
+        if let Some(state) = state {
+            facts = facts.child(fact("Git", value(state)));
+        }
+    }
     body.child(
         row()
             .w_full()

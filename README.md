@@ -11,6 +11,7 @@ It is written in Rust, with the user interface built on [Rune](https://github.co
 - Show thumbnails for images, 3D models, audio, Blender files, Unreal packages, Substance and Houdini files.
 - Preview 3D models, images and audio. Press Space on a file.
 - Keep favourite folders, collections and tags.
+- Settings window for AI tagging: the local Ollama connection (address, model, test connection), the tagging rules and the tag vocabulary, saved for `scripts/tag_library.py`.
 - Show files linked to the selected one: paths written inside it (FBX, OBJ and MTL, glTF, blend, Unreal packages) and files with a matching name. You can also link two files yourself.
 - Drag files out to other programs.
 - Copy files to a folder, open them in a program you add, or send them to Blender or to a running Unreal Editor. These use temporary copies and stay on your PC. For Unreal, Python remote execution has to be enabled in the editor.
@@ -78,6 +79,30 @@ Add `--json` to any command for output a script can read. `yoink-cli mcp` runs t
 
 Changing tags, collections and links, moving files, and copying into the library needs Yoink running with "Let coding agents make changes" turned on in the About panel, which opens a listener on this PC only. `move` first gives a trial run with how many files would move, name clashes and models that would lose a texture, and only moves after the same list is sent again with its code; `undo` puts a move back. Agents cannot delete files, and nothing ever replaces an existing file. `queue-delete` only adds suggestions to the "Queued for deletion" list in Yoink, where the person at the window chooses Delete (to the Windows Recycle Bin) or Keep.
 
+`yoink-cli export` writes the whole library as JSON Lines, one object per file on disk with its path, folder, type, size and existing tags; add `--links` to include the files each one is linked to (this reads model, work and engine files, so it takes longer). It works with Yoink closed.
+
+### Tagging a large library with a local model
+
+`scripts/tag_library.py` (Python 3.10 or newer, standard library only) asks a local model served by [Ollama](https://ollama.com) for tags and then applies them in batches through `yoink-cli`. There is no API key and no per-file cost; pictures are not sent, only each file's path, folder, type and the names of its linked files.
+
+The model, the rules and the vocabulary are set in Yoink's **Settings** window (top bar):
+
+- **Local AI**: the Ollama address, the model, and *Test connection*, which asks Ollama which models it has and lets you pick one of them.
+- **Tagging rules**: the instructions sent to the model with every file (`{max_tags}` becomes the number of tags picked below), how many tags a file may get, and whether files that already have tags are looked at too (only new tags are added).
+- **Vocabulary**: one tag per line, optionally `wood = wooden, timber` to list other words that mean the same. The model may only answer with tags from this list, so it cannot invent tags or spellings.
+
+*Save* writes `tagging.json` in `%LOCALAPPDATA%\Yoink` beside the index. The script reads it automatically (including `YOINK_DATA` when set), so flags are only needed to override a setting for one run. A fresh install starts from `scripts/tag_rules.txt` and `scripts/tag_vocab.txt`.
+
+```
+ollama pull qwen3:8b
+yoink-cli export --links > library.jsonl
+python scripts\tag_library.py --in library.jsonl --sample 300
+python scripts\tag_library.py --in library.jsonl
+python scripts\tag_library.py --in library.jsonl --apply
+```
+
+The first runs only write `tag_plan.jsonl` so you can read what would be tagged; answers are cached in `tag_cache.jsonl`, so running again only asks about new or changed files, or files whose rules or vocabulary you changed. `--apply` needs Yoink running with "Let coding agents make changes" turned on. Run `python scripts\tag_library.py --help` for the other options.
+
 ## Your files
 
 Yoink reads your files to index them and to make thumbnails. It does not move, rename, edit or delete the files in your folders.
@@ -88,7 +113,7 @@ Yoink reads your files to index them and to make thumbnails. It does not move, r
 
 ## Where data is stored
 
-The index, settings and thumbnail cache are in `%LOCALAPPDATA%\Yoink` (`index.db`, `settings.json`, `thumbs.db`). Set the `YOINK_DATA` environment variable to use another folder. Deleting the folder resets Yoink, including your tags and collections, and does not touch your files.
+The index, settings, AI tagging settings and thumbnail cache are in `%LOCALAPPDATA%\Yoink` (`index.db`, `settings.json`, `tagging.json`, `thumbs.db`). Set the `YOINK_DATA` environment variable to use another folder. Deleting the folder resets Yoink, including your tags and collections, and does not touch your files.
 
 ## Known limits
 

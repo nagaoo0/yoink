@@ -1,0 +1,172 @@
+# Default tag vocabulary for scripts/tag_library.py
+#
+# This is what a fresh library starts with. The Settings window in Yoink edits
+# the vocabulary that is actually used and saves it in tagging.json in Yoink's
+# data folder; this file is only the default, and what the script falls back to
+# when nothing has been saved yet.
+#
+# One tag per line. After the tag you can list other words the model should
+# treat as meaning the same thing, separated by commas:
+#
+#   wood = wooden, timber, planks
+#
+# The model may only answer with the tag on the left. Edit this list freely,
+# but keep it to tags you are happy to see on your files: every file in the
+# library is tagged from this list only.
+#
+# Lines starting with # are ignored.
+
+# ---- materials
+wood = wooden, timber, planks, lumber
+metal = metallic, steel, iron, aluminium, aluminum
+rust = rusty, corroded, corrosion
+gold = golden, gilded
+silver = silvery
+copper = coppery
+bronze
+brass
+chrome = polished chrome
+stone = rock, rocky, boulder, cobble
+concrete = cement
+brick = bricks, brickwork
+marble
+glass = glassy, transparent
+plastic
+rubber = tire, tyre
+leather = hide
+fabric = cloth, textile
+silk
+velvet
+wool = knitted
+denim
+paper
+cardboard
+ceramic = pottery
+clay
+terracotta
+bone
+skin
+fur
+hair
+feathers = feather
+crystal = gem, gemstone, jewel
+ice = icy, frozen
+snow = snowy
+water = liquid
+sand = sandy
+dirt = soil, earth
+mud = muddy
+grass = grassy
+moss = mossy
+bark
+foliage = leaves, leaf
+asphalt = tarmac, road
+gravel
+tile = tiles, tiled
+wax
+foam
+sponge
+bamboo
+wicker = rattan
+rope = cord, string
+chainmail
+enamel
+
+# ---- what the asset is
+prop
+character
+creature = monster, beast
+animal
+robot = mech, mechanical
+vehicle = car, truck, bike, motorcycle
+weapon = gun, sword, rifle, pistol, blade
+tool
+furniture = chair, table, desk, sofa, cabinet, shelf
+building = house, architecture
+environment = level, set
+terrain = landscape
+vegetation = tree, plant, bush, shrub
+food
+container = box, chest
+barrel
+crate
+door
+window
+stairs = staircase
+fence
+wall
+floor
+roof
+bridge
+lamp = light, lantern, chandelier
+decoration = decor, ornament
+book
+bottle
+armor = armour
+clothing = clothes, garment, outfit
+helmet = headgear
+machine = machinery, engine, gadget
+electronics = electronic, circuit, computer
+pipe = pipes, plumbing
+cable = wire, wires
+sign = signage, label
+
+# ---- style and theme
+realistic = photoreal, photorealistic
+stylized = stylised, stylization
+lowpoly = low-poly, low poly
+highpoly = high-poly, high poly
+scifi = sci-fi, science fiction, futuristic
+cyberpunk
+steampunk
+medieval
+fantasy
+modern
+industrial
+ancient = antique
+ruined = ruin, ruins, abandoned, derelict
+damaged = broken, cracked, destroyed
+dirty = grimy, grunge, stained
+clean
+worn = weathered, aged
+ornate = intricate, baroque, carved
+cartoon = toon, comic
+anime = manga
+pixel = pixelart, 8-bit
+nature = natural
+urban = city, street, town
+military = army, soldier, war, tactical
+horror = scary, creepy, spooky
+festive = christmas, holiday
+winter = cold, frost, frosty
+desert
+forest = woods, woodland
+ocean = sea, beach, coast
+cave = cavern
+dungeon
+castle = fortress
+village
+space = cosmic, galaxy
+alien
+western
+gothic
+victorian
+japanese = japan
+tropical = jungle, palm
+arctic = polar
+post-apocalyptic = wasteland, fallout
+
+# ---- texture and 2D roles
+texture
+material
+pbr
+tileable = seamless, repeating
+sprite
+icon
+ui = interface, hud
+hdri = skybox, panorama
+backdrop = background
+decal
+pattern
+logo
+font
