@@ -21,6 +21,8 @@ use crate::unreal;
 const BATCH: Duration = Duration::from_millis(200);
 /// how often the roots are looked at, to notice one going away or coming back
 const RECHECK: Duration = Duration::from_secs(2);
+/// how long quitting waits for the worker before leaving it to the OS
+const STOP_WAIT: Duration = Duration::from_secs(3);
 
 pub enum Update {
     Library(Arc<Library>),
@@ -111,6 +113,8 @@ pub struct Indexer {
     tx: Sender<Msg>,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
+    /// a message when the worker has finished
+    done: Receiver<()>,
 }
 
 impl Indexer {
@@ -149,6 +153,7 @@ impl Indexer {
         });
 
         let events = tx.clone();
+        let (done_tx, done) = mpsc::channel();
         let worker = thread::spawn(move || {
             Worker {
                 own: own_folder(&data_dir),
@@ -168,12 +173,14 @@ impl Indexer {
                 events,
                 publish: Box::new(publish),
             }
-            .run(&data_dir, &rx)
+            .run(&data_dir, &rx);
+            let _ = done_tx.send(());
         });
         Indexer {
             tx,
             stop,
             worker: Some(worker),
+            done,
         }
     }
 
@@ -249,7 +256,9 @@ impl Drop for Indexer {
         // abandons a running scan; everything sent before is still handled
         self.stop.store(true, Ordering::Relaxed);
         self.send(Msg::Stop);
-        if let Some(worker) = self.worker.take() {
+        if self.done.recv_timeout(STOP_WAIT).is_ok()
+            && let Some(worker) = self.worker.take()
+        {
             let _ = worker.join();
         }
     }
