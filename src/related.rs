@@ -1,12 +1,12 @@
 //! the lower part of the details: tags and the other files of the same asset
 
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Weak, mpsc};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rune::{El, FileDialogOptions, Latest, Mods, SurfaceFit, TextEdit, Tx, col, el, row, text};
 use rune_kit::glyphs::WARNING;
@@ -43,6 +43,17 @@ pub struct Related {
     reveal: Option<String>,
     pub search: Latest<Option<Found>>,
     cache: VecDeque<Found>,
+    // one lookup at a time per file, shared by requests that arrive while it runs
+    looking: Looking,
+}
+
+type LookingKey = (String, u64, i64);
+type Looking = Arc<Mutex<HashMap<LookingKey, Arc<Pending>>>>;
+
+#[derive(Default)]
+struct Pending {
+    result: Mutex<Option<Option<Found>>>,
+    ready: Condvar,
 }
 
 impl Default for Related {
@@ -55,11 +66,13 @@ impl Default for Related {
             reveal: None,
             search: Latest::default().debounce(REST),
             cache: VecDeque::new(),
+            looking: Arc::default(),
         }
     }
 }
 
 /// what was worked out for one file
+#[derive(Clone)]
 pub struct Found {
     path: String,
     size: u64,
@@ -87,14 +100,54 @@ impl PartialEq for Wanted {
     }
 }
 
-// on a thread of its own: a read that hangs must not hold up the threads search uses
-fn look(wanted: Wanted, known: Option<Known>) -> Option<Found> {
-    let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        let found = catch_unwind(AssertUnwindSafe(|| read(&wanted, known)));
-        let _ = tx.send(found.ok());
-    });
-    rx.recv_timeout(GIVE_UP).ok().flatten()
+// on a thread of its own: a read that hangs must not hold up the threads search uses.
+// a newer request for the same file waits on the one already running
+fn look(wanted: Wanted, known: Option<Known>, looking: &Looking) -> Option<Found> {
+    let key = (
+        wanted.file.path.clone(),
+        wanted.file.size,
+        wanted.file.modified,
+    );
+    let (pending, start) = {
+        let mut map = looking.lock().unwrap_or_else(|e| e.into_inner());
+        match map.get(&key) {
+            Some(pending) => (pending.clone(), false),
+            None => {
+                let pending = Arc::new(Pending::default());
+                map.insert(key.clone(), pending.clone());
+                (pending, true)
+            }
+        }
+    };
+    if start {
+        let (looking, running) = (looking.clone(), pending.clone());
+        thread::spawn(move || {
+            let result = catch_unwind(AssertUnwindSafe(|| read(&wanted, known))).ok();
+            let mut slot = running.result.lock().unwrap_or_else(|e| e.into_inner());
+            *slot = Some(result);
+            running.ready.notify_all();
+            looking
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&key);
+        });
+    }
+    let deadline = Instant::now() + GIVE_UP;
+    let mut slot = pending.result.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        if let Some(result) = slot.as_ref() {
+            return result.clone();
+        }
+        let left = deadline.checked_duration_since(Instant::now())?;
+        let (next, waited) = pending
+            .ready
+            .wait_timeout(slot, left)
+            .unwrap_or_else(|e| e.into_inner());
+        slot = next;
+        if waited.timed_out() && slot.is_none() {
+            return None;
+        }
+    }
 }
 
 fn read(Wanted { file, lib }: &Wanted, known: Option<Known>) -> Found {
@@ -263,8 +316,9 @@ impl Related {
                 file: file.clone(),
                 lib: lib.clone(),
             };
+            let looking = self.looking.clone();
             self.search
-                .request_if_changed(&wanted, move |w| look(w, known));
+                .request_if_changed(&wanted, move |w| look(w, known, &looking));
         }
         had
     }
