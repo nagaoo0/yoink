@@ -48,6 +48,7 @@ fn run(args: &[String]) -> Result<(), String> {
         "move" => move_files(rest, json),
         "undo" => undo(rest, json),
         "queue-delete" => queue_delete(rest, json),
+        "download" => download(rest, json),
         "mcp" => mcp::serve(yoink::indexer::data_dir()),
         other => Err(format!("unknown command '{other}'. {}", usage())),
     }
@@ -73,6 +74,7 @@ fn usage() -> String {
        move FROM TO [FROM TO...] [--code CODE]\n\
        undo [--id N]\n\
        queue-delete PATH... --reason TEXT [--remove]\n\
+       download PATH...\n\
        mcp\n\
      \n\
      tag, untag, collect, link, unlink, move and undo need the app running with\n\
@@ -517,6 +519,28 @@ fn move_files(args: &[String], json_out: bool) -> Result<(), String> {
             "Moved {} file(s). Undo number {}.",
             answer["moved"], answer["undo_id"]
         );
+    }
+    Ok(())
+}
+
+fn download(args: &[String], json_out: bool) -> Result<(), String> {
+    let flags = Flags::parse(args, &[], &[], "download")?;
+    if flags.words.is_empty() {
+        return Err(usage_error(
+            "download",
+            "download needs at least one Git LFS file path",
+        ));
+    }
+    let done = tools::download_lfs(&flags.words)?;
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({"downloaded": done})).unwrap()
+        );
+    } else {
+        for path in done {
+            println!("downloaded {path}");
+        }
     }
     Ok(())
 }

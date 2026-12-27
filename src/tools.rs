@@ -715,6 +715,61 @@ pub fn queue_delete(
     )
 }
 
+/// fetches Git LFS files from their server, one include pattern per file
+pub fn download_lfs(files: &[String]) -> Result<Vec<String>, String> {
+    use std::os::windows::process::CommandExt;
+    if files.is_empty() {
+        return Err("download needs at least one file path".into());
+    }
+    let mut done = Vec::new();
+    for raw in files {
+        let path = std::path::PathBuf::from(raw);
+        if crate::lfs::stand_in(&path).is_none() {
+            return Err(format!("{raw} is not a Git LFS pointer"));
+        }
+        let Some(repo) = path
+            .ancestors()
+            .skip(1)
+            .find(|dir| dir.join(".git").exists())
+        else {
+            return Err(format!("{raw} is not inside a git repository"));
+        };
+        let relative = path
+            .strip_prefix(repo)
+            .map_err(|_| format!("{raw} is not inside its repository"))?
+            .to_string_lossy()
+            .replace('\\', "/");
+        let mut pattern = String::new();
+        for ch in relative.chars() {
+            if matches!(ch, '*' | '?' | '[') {
+                pattern.push('\\');
+            }
+            pattern.push(ch);
+        }
+        let output = std::process::Command::new("git")
+            .current_dir(repo)
+            .args([
+                "--no-optional-locks",
+                "lfs",
+                "pull",
+                &format!("--include={pattern}"),
+                "--exclude=*",
+            ])
+            .creation_flags(0x0800_0000)
+            .output()
+            .map_err(|e| format!("could not run git lfs: {e}"))?;
+        if !output.status.success() {
+            let err = String::from_utf8_lossy(&output.stderr);
+            return Err(format!("git lfs pull failed for {raw}: {}", err.trim()));
+        }
+        if crate::lfs::stand_in(&path).is_some() {
+            return Err(format!("git finished but {raw} is still a pointer"));
+        }
+        done.push(path.to_string_lossy().into_owned());
+    }
+    Ok(done)
+}
+
 pub fn undo(data_dir: &Path, id: Option<i64>) -> Result<serde_json::Value, String> {
     let mut request = serde_json::json!({"action": "undo"});
     if let Some(id) = id {

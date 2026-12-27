@@ -33,3 +33,28 @@ pub fn stand_in(path: &Path) -> Option<u64> {
             .unwrap_or(meta.len()),
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pointer_reports_its_real_size_and_a_plain_file_is_none() {
+        let dir = std::env::temp_dir().join(format!("yoink-lfs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pointer = dir.join("big.fbx");
+        std::fs::write(
+            &pointer,
+            "version https://git-lfs.github.com/spec/v1
+oid sha256:abc
+size 600000000
+",
+        )
+        .unwrap();
+        assert_eq!(stand_in(&pointer), Some(600_000_000));
+        let plain = dir.join("plain.fbx");
+        std::fs::write(&plain, "hello").unwrap();
+        assert_eq!(stand_in(&plain), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

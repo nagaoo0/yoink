@@ -167,6 +167,12 @@ pub struct UndoParams {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct DownloadParams {
+    /// full paths of Git LFS stand-in files to download
+    pub files: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct QueueDeleteParams {
     /// full paths of files or folders to suggest for deletion
     pub files: Vec<String>,
@@ -355,6 +361,16 @@ impl YoinkServer {
     fn undo(&self, Parameters(params): Parameters<UndoParams>) -> Result<String, String> {
         let answer = tools::undo(&self.data_dir, params.id)?;
         Ok(serde_json::to_string_pretty(&answer).unwrap_or_default())
+    }
+
+    /// Downloads Git LFS stand-in files from their server so they become the real files.
+    #[tool]
+    fn download(&self, Parameters(params): Parameters<DownloadParams>) -> Result<String, String> {
+        let done = tools::download_lfs(&params.files)?;
+        Ok(
+            serde_json::to_string_pretty(&serde_json::json!({"downloaded": done}))
+                .unwrap_or_default(),
+        )
     }
 
     /// Suggests files or folders for deletion, with a reason, or takes a suggestion back. Nothing
