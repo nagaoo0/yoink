@@ -29,6 +29,16 @@ pub struct Settings {
     pub agents_on: bool,
     /// lowercase extensions without the dot that Yoink leaves out of listings and search
     pub hidden_extensions: Vec<String>,
+    /// folder names always skipped by scanning, besides .git and system folders
+    pub ignored_folders: Vec<String>,
+    /// thumbnail maker processes; 0 picks half the cores
+    pub max_thumb_makers: u8,
+    /// largest file the deletion queue will send to the Recycle Bin, in MB; 0 is no limit
+    pub max_delete_mb: u64,
+    /// check repos whose git config names custom filters or drivers
+    pub git_allow_custom: bool,
+    /// skip the intro and fades
+    pub no_animations: bool,
 }
 
 fn file(data_dir: &Path) -> PathBuf {

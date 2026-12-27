@@ -126,7 +126,7 @@ impl Intro {
 
 impl State {
     pub fn start_intro(&mut self, waker: Waker) {
-        if !self.settings.intro_off {
+        if !self.settings.intro_off && !self.settings.no_animations {
             self.intro.start(waker);
         }
     }

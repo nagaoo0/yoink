@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::fs;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -54,6 +55,8 @@ pub struct Git {
     tx: Option<Sender<Message>>,
     waker: Option<Waker>,
     started: bool,
+    refreshing: bool,
+    allow_custom: bool,
 }
 
 impl Git {
@@ -61,21 +64,22 @@ impl Git {
         self.waker = Some(waker);
     }
 
-    pub fn sync(&mut self, roots: &[String], allow: &HashMap<String, bool>) {
-        if roots == self.roots.as_slice() && self.started {
+    pub fn sync(&mut self, roots: &[String], allow_custom: bool) {
+        if roots == self.roots.as_slice() && self.started && allow_custom == self.allow_custom {
             return;
         }
+        self.allow_custom = allow_custom;
         self.roots = roots.to_vec();
         self.started = true;
+        self.refreshing = false;
         let (tx, rx) = mpsc::channel();
         self.tx = Some(tx.clone());
         self.rx = Some(rx);
         let roots = roots.to_vec();
         let waker = self.waker.clone();
-        let allow = allow.clone();
         thread::spawn(move || {
             let repos = discover(&roots);
-            let repos = add_status(repos, &allow);
+            let repos = add_status_with(repos, allow_custom);
             let _ = tx.send(Message { repos });
             if let Some(waker) = waker {
                 waker();
@@ -84,12 +88,18 @@ impl Git {
     }
 
     pub fn refresh(&mut self) {
+        // updates can arrive far faster than git status runs; one check at a time is enough
+        if self.refreshing {
+            return;
+        }
         if let Some(tx) = &self.tx {
+            self.refreshing = true;
             let roots = self.roots.clone();
             let tx = tx.clone();
             let waker = self.waker.clone();
+            let allow_custom = self.allow_custom;
             thread::spawn(move || {
-                let repos = add_status(discover(&roots), &HashMap::new());
+                let repos = add_status_with(discover(&roots), allow_custom);
                 let _ = tx.send(Message { repos });
                 if let Some(waker) = waker {
                     waker();
@@ -103,6 +113,7 @@ impl Git {
         if let Some(rx) = &self.rx {
             while let Ok(msg) = rx.try_recv() {
                 self.repos = msg.repos;
+                self.refreshing = false;
                 changed = true;
             }
         }
@@ -227,9 +238,9 @@ fn skip_walk(name: &str) -> bool {
 }
 
 /// runs git status in each repo; a configuration that would run another program is refused
-fn add_status(mut repos: Vec<Repo>, _allow: &HashMap<String, bool>) -> Vec<Repo> {
+fn add_status_with(mut repos: Vec<Repo>, allow_custom: bool) -> Vec<Repo> {
     for repo in &mut repos {
-        match status(repo) {
+        match status(repo, allow_custom) {
             Ok((files, changed)) => {
                 repo.files = files;
                 repo.changed = changed;
@@ -248,12 +259,16 @@ fn git_exe() -> String {
     "git".into()
 }
 
-fn status(repo: &mut Repo) -> Result<(HashMap<String, Change>, usize), String> {
+/// git is a console program: without this every call opens a terminal window
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn status(repo: &mut Repo, allow_custom: bool) -> Result<(HashMap<String, Change>, usize), String> {
     let dir = Path::new(&repo.path);
     // config that could run a program during status
     let out = Command::new(git_exe())
         .current_dir(dir)
         .args(["config", "--local", "--name-only", "--list", "--includes"])
+        .creation_flags(CREATE_NO_WINDOW)
         .output()
         .map_err(|e| format!("Could not run git: {e}"))?;
     if !out.status.success() {
@@ -267,7 +282,8 @@ fn status(repo: &mut Repo) -> Result<(HashMap<String, Change>, usize), String> {
             || low.contains("fsmonitor")
             || low.starts_with("credential.")
             || low.starts_with("core.hookspath");
-        if risky
+        if !allow_custom
+            && risky
             && low != "filter.lfs.clean"
             && low != "filter.lfs.smudge"
             && low != "filter.lfs.process"
@@ -290,6 +306,7 @@ fn status(repo: &mut Repo) -> Result<(HashMap<String, Change>, usize), String> {
             "--ignore-submodules=all",
             "-z",
         ])
+        .creation_flags(CREATE_NO_WINDOW)
         .output()
         .map_err(|e| format!("Could not run git: {e}"))?;
     if !out.status.success() {
@@ -436,7 +453,7 @@ mod tests {
         let repos = discover(&[root]);
         assert_eq!(repos.len(), 1);
         assert_eq!(repos[0].branch, "main");
-        let repos = add_status(repos, &HashMap::new());
+        let repos = add_status_with(repos, false);
         assert!(repos[0].checked, "{:?}", repos[0].message);
         assert_eq!(repos[0].changed, 2);
         let a = repo

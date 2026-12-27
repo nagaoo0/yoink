@@ -27,6 +27,12 @@ pub struct TagSettings {
     pub vocab: TextEdit,
     /// comma or space separated extensions to leave out of the library view
     pub hidden: TextEdit,
+    pub ignored: TextEdit,
+    pub makers: TextEdit,
+    pub delete_mb: TextEdit,
+    pub default_list: bool,
+    pub allow_git: bool,
+    pub no_anim: bool,
     pub max_tags: u32,
     pub concurrency: u32,
     pub include_tagged: bool,
@@ -54,6 +60,12 @@ impl TagSettings {
             rules: TextEdit::new(config.tags.rules.clone()),
             vocab: TextEdit::new(config.tags.vocab.clone()),
             hidden: TextEdit::default(),
+            ignored: TextEdit::default(),
+            makers: TextEdit::default(),
+            delete_mb: TextEdit::default(),
+            default_list: false,
+            allow_git: false,
+            no_anim: false,
             max_tags: config.tags.max_tags,
             concurrency: config.ai.concurrency,
             include_tagged: config.tags.include_tagged,
@@ -86,6 +98,20 @@ impl State {
             .map_or_else(Tagging::default, |dir| Tagging::load(dir));
         let mut draft = TagSettings::from_config(&config);
         draft.hidden = TextEdit::new(self.settings.hidden_extensions.join(", "));
+        draft.ignored = TextEdit::new(self.settings.ignored_folders.join(", "));
+        draft.makers = TextEdit::new(if self.settings.max_thumb_makers == 0 {
+            String::new()
+        } else {
+            self.settings.max_thumb_makers.to_string()
+        });
+        draft.delete_mb = TextEdit::new(if self.settings.max_delete_mb == 0 {
+            String::new()
+        } else {
+            self.settings.max_delete_mb.to_string()
+        });
+        draft.default_list = self.settings.list;
+        draft.allow_git = self.settings.git_allow_custom;
+        draft.no_anim = self.settings.no_animations;
         self.tag_settings = Some(Box::new(draft));
     }
 
@@ -118,10 +144,54 @@ impl State {
             .collect();
         hidden.sort();
         hidden.dedup();
+        let parse_list = |text: &str| -> Vec<String> {
+            let mut list: Vec<String> = text
+                .split(|c: char| c == ',' || c.is_whitespace())
+                .map(|e| e.trim().to_ascii_lowercase())
+                .filter(|e| !e.is_empty())
+                .collect();
+            list.sort();
+            list.dedup();
+            list
+        };
+        let makers_text = draft.makers.text.trim().to_owned();
+        let makers = if makers_text.is_empty() {
+            Ok(0u8)
+        } else {
+            makers_text.parse::<u8>().map(|n| n.min(16))
+        };
+        let delete_text = draft.delete_mb.text.trim().to_owned();
+        let delete_mb = if delete_text.is_empty() {
+            Ok(0u64)
+        } else {
+            delete_text.parse::<u64>()
+        };
+        let (Ok(makers), Ok(delete_mb)) = (makers, delete_mb) else {
+            draft.error = Some("Thumbnail makers and delete limit must be whole numbers".into());
+            return;
+        };
         let changed = hidden != self.settings.hidden_extensions;
+        let ignored = parse_list(&draft.ignored.text);
+        let ignored_changed = ignored != self.settings.ignored_folders;
+        let default_list = draft.default_list;
+        let allow_git = draft.allow_git;
+        let no_anim = draft.no_anim;
         self.settings.hidden_extensions = hidden;
+        self.settings.ignored_folders = ignored;
+        self.settings.max_thumb_makers = makers;
+        self.settings.max_delete_mb = delete_mb;
+        self.settings.list = default_list;
+        self.settings.git_allow_custom = allow_git;
+        self.settings.no_animations = no_anim;
+        yoink::scan::set_ignored(self.settings.ignored_folders.clone());
+        yoink::thumbs::set_max_makers(makers as usize);
         self.save_settings();
         self.tag_settings = None;
+        if ignored_changed && let Some(indexer) = &self.indexer {
+            for root in &self.lib.roots {
+                indexer.rescan(root);
+            }
+        }
         if changed {
             self.query_changed();
         }
@@ -371,6 +441,38 @@ fn vocab_note(words: &str) -> (String, bool) {
     }
 }
 
+fn toggle_draft_list(s: &mut State) {
+    if let Some(d) = s.tag_settings.as_mut() {
+        d.default_list = !d.default_list;
+    }
+}
+
+fn toggle_draft_git(s: &mut State) {
+    if let Some(d) = s.tag_settings.as_mut() {
+        d.allow_git = !d.allow_git;
+    }
+}
+
+fn toggle_draft_anim(s: &mut State) {
+    if let Some(d) = s.tag_settings.as_mut() {
+        d.no_anim = !d.no_anim;
+    }
+}
+
+fn check_row(key: &str, label: &str, on: bool, press: fn(&mut State)) -> El {
+    let mut mark = col().size(theme::ICON, theme::ICON).center();
+    if on {
+        mark = mark.child(icon(&CHECK, theme::ICON_SMALL).color(theme::text()));
+    }
+    button(key, label)
+        .role("checkbox")
+        .checked(on)
+        .fill(theme::control())
+        .child(mark)
+        .child(text(label).font(theme::LABEL).color(theme::text()))
+        .on_press(press)
+}
+
 pub fn overlay(s: &State) -> Option<El> {
     let draft = s.tag_settings.as_deref()?;
     let kit = theme::kit();
@@ -432,6 +534,52 @@ pub fn overlay(s: &State) -> Option<El> {
         .on_change(|s: &mut State, _| s.clear_settings_error())
         .build(&kit)
         .key("set-hidden");
+
+    let ignored = TextInput::new(&draft.ignored)
+        .placeholder("for example: node_modules, __pycache__")
+        .label("Ignored folders")
+        .width(None)
+        .reveal_caret_on_focus(true)
+        .on_edit(|s: &mut State| &mut s.tag_settings.as_mut().unwrap().ignored)
+        .on_change(|s: &mut State, _| s.clear_settings_error())
+        .build(&kit)
+        .key("set-ignored");
+    let makers = TextInput::new(&draft.makers)
+        .placeholder("auto (half the cores)")
+        .label("Thumbnail makers at once")
+        .width(None)
+        .reveal_caret_on_focus(true)
+        .on_edit(|s: &mut State| &mut s.tag_settings.as_mut().unwrap().makers)
+        .on_change(|s: &mut State, _| s.clear_settings_error())
+        .build(&kit)
+        .key("set-makers");
+    let delete_mb = TextInput::new(&draft.delete_mb)
+        .placeholder("no limit")
+        .label("Largest delete to Recycle Bin (MB)")
+        .width(None)
+        .reveal_caret_on_focus(true)
+        .on_edit(|s: &mut State| &mut s.tag_settings.as_mut().unwrap().delete_mb)
+        .on_change(|s: &mut State, _| s.clear_settings_error())
+        .build(&kit)
+        .key("set-delete-mb");
+    let default_list = check_row(
+        "set-default-list",
+        "Start in list view",
+        draft.default_list,
+        toggle_draft_list,
+    );
+    let allow_git = check_row(
+        "set-allow-git",
+        "Check repos with custom git filters",
+        draft.allow_git,
+        toggle_draft_git,
+    );
+    let no_anim = check_row(
+        "set-no-anim",
+        "No intro or fades",
+        draft.no_anim,
+        toggle_draft_anim,
+    );
 
     let max_tags = Slider::new("set-max-tags", draft.max_tags as f32)
         .range(1.0..=10.0)
@@ -596,7 +744,13 @@ pub fn overlay(s: &State) -> Option<El> {
                             )
                             .key("hidden-help"),
                         )
-                        .child(hidden),
+                        .child(hidden)
+                        .child(ignored)
+                        .child(makers)
+                        .child(delete_mb)
+                        .child(default_list)
+                        .child(allow_git)
+                        .child(no_anim),
                 )
                 .child(rules_part)
                 .child(vocab_part),

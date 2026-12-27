@@ -35,6 +35,23 @@ impl State {
     }
 
     pub fn delete_queued(&mut self, path: &str) {
+        if self.settings.max_delete_mb > 0 {
+            let limit = self.settings.max_delete_mb.saturating_mul(1024 * 1024);
+            let size = self
+                .lists
+                .queued
+                .iter()
+                .find(|q| q.path == path)
+                .map_or(0, |q| q.size);
+            if size > limit {
+                self.error = Some(format!(
+                    "{} is larger than the {} MB delete limit in Settings. The file was left alone.",
+                    file_name(path),
+                    self.settings.max_delete_mb
+                ));
+                return;
+            }
+        }
         match yoink::recycle::delete_to_recycle_bin(path) {
             Ok(()) => self.keep_queued(path),
             Err(e) => {

@@ -195,6 +195,8 @@ impl State {
     pub fn open(&mut self, data_dir: PathBuf, waker: Waker) {
         self.waker = Some(waker.clone());
         self.settings = Settings::load(&data_dir);
+        yoink::scan::set_ignored(self.settings.ignored_folders.clone());
+        yoink::thumbs::set_max_makers(self.settings.max_thumb_makers as usize);
         theme::set_highlight(self.settings.highlight);
         self.browse.sort = saved_sort(&self.settings);
         self.data_dir = Some(data_dir.clone());
@@ -260,7 +262,7 @@ impl State {
             self.git.refresh();
         }
         self.git
-            .sync(&self.lib.roots, &std::collections::HashMap::new());
+            .sync(&self.lib.roots, self.settings.git_allow_custom);
         if let Some(hits) = self.search.take() {
             self.show(hits);
             if std::mem::take(&mut self.scroll_top) && !self.background.hidden() {

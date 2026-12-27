@@ -44,6 +44,12 @@ const QUEUE: usize = 500;
 /// decoded pictures kept in memory
 const MEMORY: usize = 256 * 1024 * 1024;
 const LOADERS: usize = 4;
+static MAX_MAKERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// how many thumbnail makers run at once; 0 picks half the cores
+pub fn set_max_makers(n: usize) {
+    MAX_MAKERS.store(n, Ordering::Relaxed);
+}
 const STATUS_EVERY: Duration = Duration::from_millis(300);
 /// how often a maker without work looks whether something can be let go
 const IDLE: Duration = Duration::from_secs(20);
@@ -682,7 +688,13 @@ fn planner(shared: &Arc<Shared>) {
         }
     };
     let cores = thread::available_parallelism().map_or(2, |n| n.get());
-    for _ in 0..(cores / 2).clamp(1, 8) {
+    let chosen = MAX_MAKERS.load(Ordering::Relaxed);
+    let makers = if chosen == 0 {
+        (cores / 2).clamp(1, 8)
+    } else {
+        chosen.clamp(1, 16)
+    };
+    for _ in 0..makers {
         let shared = shared.clone();
         thread::spawn(move || maker(&shared));
     }

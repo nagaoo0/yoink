@@ -12,12 +12,27 @@ pub struct Scan {
     pub failed: Vec<String>,
 }
 
+static IGNORED: std::sync::OnceLock<std::sync::RwLock<Vec<String>>> = std::sync::OnceLock::new();
+
+pub fn set_ignored(names: Vec<String>) {
+    let list = IGNORED.get_or_init(|| std::sync::RwLock::new(Vec::new()));
+    *list.write().unwrap_or_else(|e| e.into_inner()) = names
+        .into_iter()
+        .map(|n| n.trim().to_lowercase())
+        .filter(|n| !n.is_empty())
+        .collect();
+}
+
 pub fn skipped(name: &str) -> bool {
     name == "__MACOSX"
         || name.eq_ignore_ascii_case(".git")
         || name.starts_with("._")
         || name.eq_ignore_ascii_case("$RECYCLE.BIN")
         || name.eq_ignore_ascii_case("System Volume Information")
+        || IGNORED.get().is_some_and(|l| {
+            l.read()
+                .is_ok_and(|l| l.iter().any(|n| n.eq_ignore_ascii_case(name)))
+        })
 }
 
 pub fn file(path: String, meta: &Metadata) -> File {
