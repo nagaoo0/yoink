@@ -545,11 +545,11 @@ fn sdna(dna: &[u8], pointer: usize) -> Option<Vec<Fields<'_>>> {
         for _ in 0..int(&mut at, 2)? {
             let kind = int(&mut at, 2)?;
             let name = *names.get(int(&mut at, 2)?)?;
-            let count: usize = name
+            let count = name
                 .split('[')
                 .skip(1)
                 .filter_map(|n| n.trim_end_matches(']').parse::<usize>().ok())
-                .product();
+                .try_fold(1usize, |a, n| a.checked_mul(n))?;
             let one = if name.starts_with(['*', '(']) {
                 pointer
             } else {
@@ -557,7 +557,7 @@ fn sdna(dna: &[u8], pointer: usize) -> Option<Vec<Fields<'_>>> {
             };
             let size = one.checked_mul(count)?;
             fields.insert(name.split('[').next()?, (offset, size));
-            offset += size;
+            offset = offset.checked_add(size)?;
         }
         structs.push(fields);
     }

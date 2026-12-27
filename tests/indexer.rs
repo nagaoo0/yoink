@@ -241,6 +241,35 @@ fn watching_sees_create_rename_and_delete() {
 }
 
 #[test]
+fn a_file_moved_to_another_source_keeps_its_lists() {
+    let temp = Temp::new("cross-root", &["a/one.png", "b/two.png"]);
+    let mut app = App::start(&temp);
+    app.add(&temp.path("lib/a"));
+    app.add(&temp.path("lib/b"));
+    let one = app.path("one.png");
+    app.indexer.tag("rock", vec![one.clone()]);
+    app.changed();
+    app.indexer.create_collection("Props", vec![one.clone()]);
+    app.changed();
+
+    fs::rename(temp.path("lib/a/one.png"), temp.path("lib/b/one.png")).unwrap();
+    while !app
+        .library
+        .files
+        .iter()
+        .any(|f| f.name() == "one.png" && f.path.contains("\\b\\"))
+    {
+        app.next();
+    }
+    let moved = app.path("one.png");
+    app.until(|app| {
+        app.lists.tags[0].files.contains(&moved) && app.lists.collections[0].files.contains(&moved)
+    });
+    assert!(!app.lists.tags[0].files.contains(&one));
+    app.stop();
+}
+
+#[test]
 fn missing_root_keeps_its_files() {
     let temp = Temp::new("missing", &["a/one.png", "a/two.png"]);
     let mut app = App::start(&temp);

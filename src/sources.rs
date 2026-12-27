@@ -75,11 +75,9 @@ impl State {
         if self.browse.dragging.is_some() {
             return;
         }
-        let (folders, files): (Vec<_>, Vec<_>) = paths.iter().cloned().partition(|p| p.is_dir());
-        if !files.is_empty() {
-            self.error = Some("Only folders can be added, not single files.".into());
+        if let Some(indexer) = &self.indexer {
+            indexer.drop_folders(paths.to_vec());
         }
-        self.add_folders(folders);
     }
 
     /// how many files of this source have a tag or are in a collection

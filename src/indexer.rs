@@ -86,12 +86,13 @@ impl Links {
 
 enum Msg {
     Add(PathBuf),
+    DropFolders(Vec<PathBuf>),
     Remove(String),
     Watch(String, notify::Result<notify::Event>),
     Scanned(PathBuf, Scan),
     Classed(Classes),
-    /// whether each root can be read
-    Probed(Vec<(String, bool)>),
+    /// whether a root can be read
+    Probed(String, bool),
     Favourite(String, bool),
     Create(String, Vec<String>),
     Rename(i64, String),
@@ -142,19 +143,6 @@ impl Indexer {
                 let _ = results.send(Msg::Scanned(dir, found));
             }
         });
-        let (prober, asked) = mpsc::channel::<Vec<String>>();
-        let results = tx.clone();
-        thread::spawn(move || {
-            for roots in asked {
-                let readable = |root: String| {
-                    let ok = fs::read_dir(&root).is_ok();
-                    (root, ok)
-                };
-                let found = roots.into_iter().map(readable).collect();
-                let _ = results.send(Msg::Probed(found));
-            }
-        });
-
         let results = tx.clone();
         let classer = classes::start(stop.clone(), move |found| {
             let _ = results.send(Msg::Classed(found));
@@ -175,7 +163,6 @@ impl Indexer {
                 jobs: VecDeque::new(),
                 scanning: None,
                 scanner,
-                prober,
                 classer,
                 probe_at: None,
                 events,
@@ -196,6 +183,11 @@ impl Indexer {
 
     pub fn add_folder(&self, path: PathBuf) {
         self.send(Msg::Add(path));
+    }
+
+    /// checks on the worker thread, so a slow network path does not hold up the window
+    pub fn drop_folders(&self, paths: Vec<PathBuf>) {
+        self.send(Msg::DropFolders(paths));
     }
 
     /// only forgets it in the index, never touches the disk
@@ -302,7 +294,6 @@ struct Worker {
     /// the root last reported as being scanned
     scanning: Option<String>,
     scanner: Sender<PathBuf>,
-    prober: Sender<Vec<String>>,
     /// reads the class of unreal packages
     classer: Sender<Arc<File>>,
     /// None while the prober is busy
@@ -324,8 +315,7 @@ impl Worker {
         loop {
             let now = Instant::now();
             if self.probe_at.is_some_and(|at| at <= now) {
-                self.probe_at = None;
-                let _ = self.prober.send(self.roots.clone());
+                self.probe();
             }
             // changes on disk wait while a scan runs, its result may be older than they are
             let flush_at = deadline.filter(|_| self.jobs.is_empty());
@@ -341,6 +331,7 @@ impl Worker {
             };
             match msg {
                 Ok(Msg::Add(path)) => self.add(&path),
+                Ok(Msg::DropFolders(paths)) => self.drop_folders(paths),
                 Ok(Msg::Remove(path)) => self.remove(&path),
                 Ok(Msg::Rescan(root)) => self.rescan(root),
                 Ok(Msg::Favourite(folder, on)) => self.set_favourite(folder, on),
@@ -361,7 +352,7 @@ impl Worker {
                     self.scanned(&dir, found);
                     self.publish_scanning();
                 }
-                Ok(Msg::Probed(roots)) => self.probed(roots),
+                Ok(Msg::Probed(root, readable)) => self.probed(root, readable),
                 Ok(Msg::Classed(found)) => self.classed(found),
                 Err(RecvTimeoutError::Timeout) => {}
                 Ok(Msg::Stop) | Err(RecvTimeoutError::Disconnected) => {
@@ -711,20 +702,38 @@ impl Worker {
         }
     }
 
-    fn probed(&mut self, roots: Vec<(String, bool)>) {
+    /// each root on a thread of its own, so one dead share holds up only itself
+    fn probe(&mut self) {
+        if self.roots.is_empty() {
+            self.probe_at = Some(Instant::now() + RECHECK);
+            return;
+        }
+        self.probe_at = None;
+        for root in self.roots.clone() {
+            self.ask_probe(root);
+        }
+    }
+
+    fn ask_probe(&self, root: String) {
+        let events = self.events.clone();
+        thread::spawn(move || {
+            let readable = fs::read_dir(&root).is_ok();
+            let _ = events.send(Msg::Probed(root, readable));
+        });
+    }
+
+    fn probed(&mut self, root: String, readable: bool) {
         self.probe_at = Some(Instant::now() + RECHECK);
-        for (root, readable) in roots {
-            if !self.roots.contains(&root) {
-                continue;
-            }
-            if !readable {
-                self.lost(&root);
-            } else if !self.watchers.contains_key(&root) {
-                let was_offline = self.offline.contains(&root);
-                self.connect(&root);
-                if was_offline {
-                    self.publish_library();
-                }
+        if !self.roots.contains(&root) {
+            return;
+        }
+        if !readable {
+            self.lost(&root);
+        } else if !self.watchers.contains_key(&root) {
+            let was_offline = self.offline.contains(&root);
+            self.connect(&root);
+            if was_offline {
+                self.publish_library();
             }
         }
     }
@@ -769,6 +778,16 @@ impl Worker {
         let mut changes = Changes::default();
         self.sync(text, found, &mut changes);
         self.commit(changes);
+    }
+
+    fn drop_folders(&mut self, paths: Vec<PathBuf>) {
+        let (folders, files): (Vec<_>, Vec<_>) = paths.into_iter().partition(|p| p.is_dir());
+        if !files.is_empty() {
+            self.error("Only folders can be added, not single files.".into());
+        }
+        for folder in folders {
+            self.add(&folder);
+        }
     }
 
     fn add(&mut self, path: &Path) {
@@ -837,11 +856,9 @@ impl Worker {
         if self.watchers.contains_key(&root) {
             self.scan(PathBuf::from(root));
         } else {
-            // the prober looks for it, so that a dead drive holds nothing up
+            // look for it on a thread, so that a dead drive holds nothing up
             self.unwatchable.remove(&root);
-            if self.probe_at.is_some() {
-                self.probe_at = Some(Instant::now());
-            }
+            self.ask_probe(root);
         }
     }
 
@@ -983,6 +1000,9 @@ impl Worker {
         for (root, old, new) in &pending.renames {
             listed |= self.follow(root, old, new, &mut changes);
         }
+        for (root, old, new) in self.moved_across(&pending.paths) {
+            listed |= self.follow(&root, &old, &new, &mut changes);
+        }
         if listed {
             self.save_moved();
         }
@@ -996,6 +1016,50 @@ impl Worker {
             }
         }
         self.commit(changes);
+    }
+
+    /// a move between two source folders comes as a removal on one root and a new file on the
+    /// other; pairs those with the same name, size and time
+    fn moved_across(&self, paths: &BTreeMap<PathBuf, bool>) -> Vec<(String, PathBuf, PathBuf)> {
+        let mut gone: Vec<(&str, &Arc<File>)> = Vec::new();
+        let mut fresh: Vec<&Path> = Vec::new();
+        for path in paths.keys() {
+            let Some(text) = path.to_str() else {
+                continue;
+            };
+            if let Some(file) = self.files.get(text) {
+                let missing =
+                    fs::symlink_metadata(path).is_err_and(|e| e.kind() == ErrorKind::NotFound);
+                if missing {
+                    gone.push((text, file));
+                }
+            } else if fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
+                fresh.push(path);
+            }
+        }
+        let mut pairs = Vec::new();
+        for path in fresh {
+            let Some(text) = path.to_str() else {
+                continue;
+            };
+            let Ok(meta) = fs::symlink_metadata(path) else {
+                continue;
+            };
+            let candidate = scan::file(text.to_owned(), &meta);
+            let same = |(old_text, old): &(&str, &Arc<File>)| {
+                Path::new(old_text).file_name() == path.file_name()
+                    && old.size == candidate.size
+                    && old.modified == candidate.modified
+            };
+            let Some(i) = gone.iter().position(same) else {
+                continue;
+            };
+            let (old, _) = gone.remove(i);
+            if let Some(root) = self.roots.iter().find(|r| text.starts_with(&prefix(r))) {
+                pairs.push((root.clone(), PathBuf::from(old), path.to_path_buf()));
+            }
+        }
+        pairs
     }
 
     /// takes the lists, and the index, along with a renamed file or folder;
