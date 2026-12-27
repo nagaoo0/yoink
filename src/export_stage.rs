@@ -30,6 +30,13 @@ impl Stage {
         let mut files = Vec::new();
         let mut copies = Vec::new();
         for (i, source) in sources.iter().enumerate() {
+            if let Some(real) = crate::lfs::stand_in(source) {
+                return Err(format!(
+                    "{} is a Git LFS pointer, not the real file ({}). Download it with git lfs pull first.",
+                    super::name_of(source),
+                    crate::format::size_label(real)
+                ));
+            }
             let (main, mut more) = plan(source, &folder.join(i.to_string()));
             files.push(main);
             copies.append(&mut more);

@@ -2,6 +2,7 @@ mod classes;
 pub mod export;
 pub mod format;
 pub mod indexer;
+pub mod lfs;
 pub mod library;
 pub mod links;
 pub mod moves;

@@ -138,6 +138,16 @@ fn one(s: &State, body: El, file: &Arc<File>) -> El {
             facts = facts.child(fact("Git", value(state)));
         }
     }
+    let mut facts = facts;
+    if let Some(real) = yoink::lfs::stand_in(std::path::Path::new(&file.path)) {
+        facts = facts.child(fact(
+            "Git LFS",
+            value(format!(
+                "Not downloaded ({})",
+                crate::format::size_label(real)
+            )),
+        ));
+    }
     body.child(
         row()
             .w_full()

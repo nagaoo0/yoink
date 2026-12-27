@@ -129,6 +129,9 @@ pub fn has_maker(path: &str) -> bool {
 
 /// makes a thumbnail in this process; the app does it through `worker`
 pub fn make(path: &Path) -> Result<RgbaImage, String> {
+    if crate::lfs::stand_in(path).is_some() {
+        return Err("not downloaded from Git LFS yet".into());
+    }
     let maker = maker_of(&path.to_string_lossy());
     maker.ok_or("no thumbnail for this kind of file")?(path)
 }

@@ -72,6 +72,9 @@ enum Media {
 }
 
 fn media(file: &File) -> Media {
+    if yoink::lfs::stand_in(Path::new(&file.path)).is_some() {
+        return Media::Other;
+    }
     match extension(file.name()).as_str() {
         "FBX" | "OBJ" | "GLTF" | "GLB" | "STL" | "PLY" | "DAE" => Media::Model,
         "WAV" | "MP3" | "OGG" | "AIF" | "AIFF" | "FLAC" | "M4A" | "AAC" => Media::Sound,
