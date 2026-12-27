@@ -1,5 +1,7 @@
 # Yoink
 
+![Yoink — Every asset. One search.](assets/social-preview.png)
+
 Yoink is a desktop asset browser for Windows, for people who make games, 3D, CGI and visual effects. You point it at the folders where your files are, and it lets you find them by name, look at them and send them where you need them.
 
 It is written in Rust, with the user interface built on [Rune](https://github.com/anomalyco/rune).
@@ -18,6 +20,10 @@ It is written in Rust, with the user interface built on [Rune](https://github.co
 - Read Unreal packages (.uasset, .umap): the thumbnail saved in the package, its class and engine version, and the packages it needs.
 - Closing the window keeps Yoink in the tray. It goes on making thumbnails at low priority; pause or resume from the tray menu.
 - A short logo intro plays at start. It can be turned off in the About panel.
+
+![Yoink library view with search, filters, asset grid, preview and linked files](assets/readme-library.png)
+
+*The library view: search, filters, previews and linked files in one window.*
 
 ## Supported file types
 
@@ -65,6 +71,8 @@ cargo test
 
 ## Coding agents and the command line
 
+![Yoink CLI and MCP server for coding agents](assets/readme-agents.png)
+
 The build also makes `yoink-cli.exe`, a command line tool for the same library. It works whether Yoink is open or closed:
 
 ```
@@ -83,15 +91,19 @@ Changing tags, collections and links, moving files, and copying into the library
 
 ### Tagging a large library with a local model
 
+![Yoink local AI tagging settings and tag plan preview](assets/readme-ai-tagging.png)
+
 `scripts/tag_library.py` (Python 3.10 or newer, standard library only) asks a local model served by [Ollama](https://ollama.com) for tags and then applies them in batches through `yoink-cli`. There is no API key and no per-file cost; pictures are not sent, only each file's path, folder, type and the names of its linked files.
 
 The model, the rules and the vocabulary are set in Yoink's **Settings** window (top bar):
 
-- **Local AI**: the Ollama address, the model, and *Test connection*, which asks Ollama which models it has and lets you pick one of them.
+- **Local AI**: the Ollama address, the model, an optional *Vision model*, and *Test connection*, which asks Ollama which models it has and lets you pick one of them for either model field.
 - **Tagging rules**: the instructions sent to the model with every file (`{max_tags}` becomes the number of tags picked below), how many tags a file may get, and whether files that already have tags are looked at too (only new tags are added).
 - **Vocabulary**: one tag per line, optionally `wood = wooden, timber` to list other words that mean the same. The model may only answer with tags from this list, so it cannot invent tags or spellings.
 
 *Save* writes `tagging.json` in `%LOCALAPPDATA%\Yoink` beside the index. The script reads it automatically (including `YOINK_DATA` when set), so flags are only needed to override a setting for one run. A fresh install starts from `scripts/tag_rules.txt` and `scripts/tag_vocab.txt`.
+
+Pictures are only sent when a **Vision model** is set (for example `ollama pull gemma3:4b`, then pick it under *Installed models, click one for the vision model*). The script first tags by names; then, only for files that are still untagged or have generic names like `IMG_0042.png`, `mesh_01.fbx` or `untitled`, it has `yoink-cli preview` make the thumbnail and sends that picture to the vision model with the same vocabulary. Vision tags come first, then any extra tags from the names pass, up to the limit. Files Yoink has no thumbnail for are skipped and counted. `--vision-all` looks at every file that has a preview, `--no-vision` skips pictures for one run, and `--vision-model NAME` overrides the setting. Answers from the two models are cached separately, so adding or changing the vision model does not repeat the names pass.
 
 ```
 ollama pull qwen3:8b
