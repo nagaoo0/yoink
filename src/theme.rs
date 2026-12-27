@@ -180,6 +180,9 @@ pub const FACT_LABEL_W: f32 = 88.0;
 pub const INTRO_EDGE: f32 = 0.07;
 
 pub const DIALOG_W: f32 = 320.0;
+pub const QUEUE_W: f32 = 560.0;
+pub const QUEUE_MAX_H: f32 = 380.0;
+pub const QUEUE_THUMB: f32 = 56.0;
 pub const ABOUT_W: f32 = 420.0;
 pub const ABOUT_TEXT_W: f32 = 640.0;
 pub const ABOUT_TEXT_H: f32 = 360.0;

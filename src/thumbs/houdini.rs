@@ -53,7 +53,6 @@ pub fn thumbnail(path: &Path) -> Result<Option<RgbaImage>, String> {
     }
 }
 
-#[allow(dead_code)] // for the details panel
 pub fn facts(path: &Path) -> Result<Facts, String> {
     let kind = type_name(path).ok_or("not a Houdini file")?;
     let mut facts = vec![("Type", kind.to_string())];

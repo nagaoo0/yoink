@@ -123,6 +123,9 @@ fn one(s: &State, body: El, file: &Arc<File>) -> El {
     for (label, words) in unreal_info::facts(s, file) {
         facts = facts.child(fact(label, value(words)));
     }
+    for (label, words) in s.related.file_facts(file, &s.lib) {
+        facts = facts.child(fact(label, value(words.clone())));
+    }
     body.child(
         row()
             .w_full()

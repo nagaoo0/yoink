@@ -46,7 +46,7 @@ fn now() -> i64 {
 }
 
 /// absolute, backslashes, no . or .. inside, no trailing slash except drive root
-fn clean(path: &str) -> Option<String> {
+pub fn clean_path(path: &str) -> Option<String> {
     let raw = path.trim().trim_matches('"').replace('/', "\\");
     if raw.is_empty() {
         return None;
@@ -161,7 +161,7 @@ fn code_of(entries: &[Entry]) -> String {
     format!("{hash:016x}")
 }
 
-fn model_ext(path: &str) -> bool {
+pub(crate) fn model_ext(path: &str) -> bool {
     let ext = Path::new(path)
         .extension()
         .and_then(|e| e.to_str())
@@ -196,11 +196,11 @@ pub fn plan(library: &Library, raw: &[(String, String)]) -> Plan {
         problems.push("no moves given".into());
     }
     for (from_raw, to_raw) in raw {
-        let Some(from) = clean(from_raw) else {
+        let Some(from) = clean_path(from_raw) else {
             problems.push(format!("not a usable path: '{from_raw}'"));
             continue;
         };
-        let Some(to) = clean(to_raw) else {
+        let Some(to) = clean_path(to_raw) else {
             problems.push(format!("not a usable path: '{to_raw}'"));
             continue;
         };

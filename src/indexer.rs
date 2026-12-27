@@ -43,6 +43,18 @@ pub struct Lists {
     /// sorted by name, ignoring case
     pub tags: Vec<Tag>,
     pub links: Arc<Links>,
+    /// files coding agents suggested for deletion; only the window can delete them
+    pub queued: Vec<Queued>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Queued {
+    pub path: String,
+    pub reason: String,
+    pub size: u64,
+    pub modified: i64,
+    /// indexed models that refer to this file when it was queued
+    pub used_by: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -135,6 +147,11 @@ enum AgentCmd {
         files: Vec<String>,
         to: String,
     },
+    QueueDelete {
+        files: Vec<String>,
+        reason: String,
+        remove: bool,
+    },
 }
 
 /// changes from outside the window, each answered once the change is saved
@@ -191,6 +208,19 @@ impl AgentHandle {
 
     pub fn copy_into(&self, files: Vec<String>, to: String) -> Result<serde_json::Value, String> {
         self.ask(AgentCmd::Copy { files, to })
+    }
+
+    pub fn queue_delete(
+        &self,
+        files: Vec<String>,
+        reason: String,
+        remove: bool,
+    ) -> Result<serde_json::Value, String> {
+        self.ask(AgentCmd::QueueDelete {
+            files,
+            reason,
+            remove,
+        })
     }
 }
 
@@ -610,7 +640,128 @@ impl Worker {
             AgentCmd::Move { moves, confirm } => self.agent_move(moves, confirm),
             AgentCmd::Undo { id } => self.agent_undo(id),
             AgentCmd::Copy { files, to } => self.agent_copy(files, to),
+            AgentCmd::QueueDelete {
+                files,
+                reason,
+                remove,
+            } => self.agent_queue_delete(files, reason, remove),
         }
+    }
+
+    fn agent_queue_delete(
+        &mut self,
+        files: Vec<String>,
+        reason: String,
+        remove: bool,
+    ) -> Result<serde_json::Value, String> {
+        if remove {
+            let lower: Vec<String> = files
+                .iter()
+                .map(|f| f.replace('/', "\\").trim_end_matches('\\').to_lowercase())
+                .collect();
+            let before = self.lists.queued.len();
+            self.lists.queued.retain(|q| {
+                let path = q.path.to_lowercase();
+                !lower
+                    .iter()
+                    .any(|f| path == *f || path.starts_with(&format!("{f}\\")))
+            });
+            let removed = before - self.lists.queued.len();
+            if removed == 0 {
+                return Err("none of those paths were queued for deletion".into());
+            }
+            self.save_moved()?;
+            return Ok(serde_json::json!({"ok": true, "removed": removed}));
+        }
+        let reason = reason.trim();
+        if reason.is_empty() {
+            return Err("queue-delete needs a reason".into());
+        }
+        let library = self.library_now();
+        let mut added = 0usize;
+        let mut already = 0usize;
+        let mut unknown = Vec::new();
+        for raw in files {
+            let Some(path) = crate::moves::clean_path(&raw) else {
+                unknown.push(raw);
+                continue;
+            };
+            let lower = path.to_lowercase();
+            let below = format!("{lower}\\");
+            let targets: Vec<(String, u64, i64)> = library
+                .files
+                .iter()
+                .filter(|f| {
+                    let p = f.path.to_lowercase();
+                    p == lower || p.starts_with(&below)
+                })
+                .map(|f| (f.path.clone(), f.size, f.modified))
+                .collect();
+            if targets.is_empty() {
+                unknown.push(raw);
+                continue;
+            }
+            for (target, size, modified) in targets {
+                if self
+                    .lists
+                    .queued
+                    .iter()
+                    .any(|q| q.path.eq_ignore_ascii_case(&target))
+                {
+                    already += 1;
+                    continue;
+                }
+                let used_by = self.used_by(&library, &target);
+                self.lists.queued.push(Queued {
+                    path: target,
+                    reason: reason.to_owned(),
+                    size,
+                    modified,
+                    used_by,
+                });
+                added += 1;
+            }
+        }
+        if added == 0 {
+            if !unknown.is_empty() {
+                return Err(format!("not in the Yoink index: {}", unknown.join(", ")));
+            }
+            return Err("all of those are already queued for deletion".into());
+        }
+        self.lists.queued.sort_by(|a, b| a.path.cmp(&b.path));
+        self.save_moved()?;
+        let mut answer = serde_json::json!({
+            "ok": true,
+            "queued": added,
+            "already_queued": already,
+        });
+        if !unknown.is_empty() {
+            answer["not_found"] = serde_json::json!(unknown);
+        }
+        Ok(answer)
+    }
+
+    fn used_by(&self, library: &Library, target: &str) -> Vec<String> {
+        let mut users = Vec::new();
+        for file in &library.files {
+            if !crate::moves::model_ext(&file.path) {
+                continue;
+            }
+            if file.path.eq_ignore_ascii_case(target) {
+                continue;
+            }
+            let stored = crate::links::stored(Path::new(&file.path));
+            if stored.is_empty() {
+                continue;
+            }
+            if crate::links::find(library, file, &stored)
+                .iter()
+                .any(|link| link.file.path.eq_ignore_ascii_case(target))
+            {
+                users.push(file.path.clone());
+            }
+        }
+        users
     }
 
     fn agent_copy(&mut self, files: Vec<String>, to: String) -> Result<serde_json::Value, String> {
@@ -773,7 +924,7 @@ impl Worker {
             self.publish_library();
         }
         if self.move_lists(|path| moved(path)) {
-            self.save_moved();
+            let _ = self.save_moved();
         }
     }
 
@@ -993,12 +1144,18 @@ impl Worker {
             }
             changed = true;
         }
+        for queued in &mut self.lists.queued {
+            if let Some(new) = moved(&queued.path) {
+                queued.path = new;
+                changed = true;
+            }
+        }
         changed
     }
 
-    fn save_moved(&mut self) {
+    fn save_moved(&mut self) -> Result<(), String> {
         let lists = self.lists.clone();
-        let _ = self.save_lists(|store| store.rewrite_lists(&lists));
+        self.save_lists(|store| store.rewrite_lists(&lists))
     }
 
     fn watch(&self, root: &str) -> notify::Result<RecommendedWatcher> {
@@ -1181,7 +1338,7 @@ impl Worker {
             }
         }
         if listed {
-            self.save_moved();
+            let _ = self.save_moved();
         }
         roots.push(root.clone());
         roots.sort_unstable();
@@ -1347,7 +1504,7 @@ impl Worker {
             listed |= self.follow(&root, &old, &new, &mut changes);
         }
         if listed {
-            self.save_moved();
+            let _ = self.save_moved();
         }
         let mut scanned: Option<PathBuf> = None;
         for (path, deep) in pending.paths {

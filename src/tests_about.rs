@@ -181,3 +181,74 @@ fn a_move_is_tried_first_then_tags_follow_and_undo_puts_it_back() {
     drop(rt);
     let _ = fs::remove_dir_all(base);
 }
+
+#[test]
+fn queued_files_wait_for_the_user_and_keep_leaves_the_file_alone() {
+    let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target/ui-test-queue")
+        .join(std::process::id().to_string());
+    let _ = fs::remove_dir_all(&base);
+    let assets = base.join("assets");
+    fs::create_dir_all(&assets).unwrap();
+    fs::write(assets.join("wood.png"), "x").unwrap();
+    fs::write(
+        assets.join("chair.gltf"),
+        r#"{"asset":{"version":"2.0"},"images":[{"uri":"wood.png"}]}"#,
+    )
+    .unwrap();
+    let data = base.join("data");
+    fs::create_dir_all(&data).unwrap();
+    let root = assets.to_string_lossy().replace('/', "\\");
+
+    let mut state = State::default();
+    state.open(data.clone(), Arc::new(|| {}));
+    let mut rt = runtime(state);
+    wait(&mut rt, "load", |s| s.loaded);
+    rt.update(|s, _| s.add_folders(vec![PathBuf::from(&root)]));
+    wait(&mut rt, "scan", |s| s.hits.len() == 2);
+    rt.update(|s, _| s.toggle_agents_setting());
+    settle(&mut rt);
+    let wood = rt
+        .state
+        .lib
+        .files
+        .iter()
+        .find(|f| f.name() == "wood.png")
+        .unwrap()
+        .path
+        .clone();
+    assert!(rt.find("queued-heading").is_none());
+
+    let answer =
+        yoink::tools::queue_delete(&data, vec![wood.clone()], Some("unused copy".into()), false)
+            .unwrap();
+    assert_eq!(answer["queued"], 1);
+    assert!(PathBuf::from(&wood).is_file());
+    wait(&mut rt, "queued in the sidebar", |s| {
+        s.lists.queued.len() == 1
+            && s.lists.queued[0].reason == "unused copy"
+            && s.lists.queued[0]
+                .used_by
+                .iter()
+                .any(|p| p.ends_with("chair.gltf"))
+            && s.lists.queued[0].size == 1
+    });
+    settle(&mut rt);
+    assert!(rt.find("queued-heading").is_some());
+    rt.click("queued-heading");
+    settle(&mut rt);
+    assert!(rt.find("queued-dialog").is_some());
+    rt.click("queued-keep-0");
+    settle(&mut rt);
+    wait(&mut rt, "kept", |s| s.lists.queued.is_empty());
+    assert!(PathBuf::from(&wood).is_file());
+
+    // an agent cannot delete through the listener; unknown actions are refused
+    let refused = yoink::tools::app_call(
+        &data,
+        serde_json::json!({"action": "delete", "files": [wood]}),
+    );
+    assert!(refused.is_err());
+    drop(rt);
+    let _ = fs::remove_dir_all(base);
+}

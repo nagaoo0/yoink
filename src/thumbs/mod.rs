@@ -98,6 +98,17 @@ fn substance_thumbnail(path: &Path) -> Result<RgbaImage, String> {
     Err("no preview stored in the file".into())
 }
 
+/// what Substance and Houdini files say about themselves, for the details panel
+pub fn facts(path: &Path) -> Vec<(&'static str, String)> {
+    if substance::type_name(path).is_some() {
+        substance::facts(path).unwrap_or_default()
+    } else if houdini::type_name(path).is_some() {
+        houdini::facts(path).unwrap_or_default()
+    } else {
+        Vec::new()
+    }
+}
+
 /// the installed blender has to turn these into a model first
 fn needs_blender(path: &str) -> bool {
     matches!(

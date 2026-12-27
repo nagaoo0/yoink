@@ -37,6 +37,7 @@ fn run(args: &[String]) -> Result<(), String> {
         "show" => show(rest, json),
         "preview" => preview(rest, json),
         "lists" => lists(rest, json),
+        "export" => export(rest, json),
         "copy" => copy(rest, json),
         "send" => send(rest, json),
         "tag" => tag(rest, true, json),
@@ -46,6 +47,7 @@ fn run(args: &[String]) -> Result<(), String> {
         "unlink" => link(rest, false, json),
         "move" => move_files(rest, json),
         "undo" => undo(rest, json),
+        "queue-delete" => queue_delete(rest, json),
         "mcp" => mcp::serve(yoink::indexer::data_dir()),
         other => Err(format!("unknown command '{other}'. {}", usage())),
     }
@@ -60,6 +62,7 @@ fn usage() -> String {
        show PATH\n\
        preview PATH --out FILE.png\n\
        lists\n\
+       export [--links]\n\
        copy PATH... --to FOLDER\n\
        send PATH... [--to blender|unreal]\n\
        tag NAME PATH...\n\
@@ -69,11 +72,15 @@ fn usage() -> String {
        unlink PATH_A PATH_B\n\
        move FROM TO [FROM TO...] [--code CODE]\n\
        undo [--id N]\n\
+       queue-delete PATH... --reason TEXT [--remove]\n\
        mcp\n\
      \n\
      tag, untag, collect, link, unlink, move and undo need the app running with\n\
      'Let coding agents make changes' turned on in its About panel.\n\
      move without --code is always a trial run: it changes nothing and prints a code.\n\
+     \n\
+     export writes one JSON object per line for every file on disk, tags included;\n\
+     add --links to also read the files each one is linked to (slower)\n\
      \n\
      add --json to any command for output a script can read"
         .into()
@@ -514,6 +521,38 @@ fn move_files(args: &[String], json_out: bool) -> Result<(), String> {
     Ok(())
 }
 
+fn queue_delete(args: &[String], json_out: bool) -> Result<(), String> {
+    let flags = Flags::parse(args, &["reason"], &["remove"], "queue-delete")?;
+    if flags.words.is_empty() {
+        return Err(usage_error(
+            "queue-delete",
+            "queue-delete needs at least one path",
+        ));
+    }
+    let answer = tools::queue_delete(
+        &yoink::indexer::data_dir(),
+        flags.words.clone(),
+        flags.one("reason").map(str::to_owned),
+        flags.has("remove"),
+    )?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&answer).unwrap());
+        return Ok(());
+    }
+    if flags.has("remove") {
+        println!(
+            "Took {} file(s) out of the deletion queue.",
+            answer["removed"]
+        );
+    } else {
+        println!(
+            "Queued {} file(s) for deletion. Open Yoink to review and delete or keep them.",
+            answer["queued"]
+        );
+    }
+    Ok(())
+}
+
 fn undo(args: &[String], json_out: bool) -> Result<(), String> {
     let flags = Flags::parse(args, &["id"], &[], "undo")?;
     let id =
@@ -532,6 +571,23 @@ fn undo(args: &[String], json_out: bool) -> Result<(), String> {
         "Undid move {}: {} item(s) put back.",
         answer["undo_id"], answer["restored"]
     );
+    Ok(())
+}
+
+fn export(args: &[String], json_out: bool) -> Result<(), String> {
+    let flags = Flags::parse(args, &[], &["links"], "export")?;
+    let snapshot = Snapshot::load()?;
+    let stdout = std::io::stdout();
+    let mut out = std::io::BufWriter::new(stdout.lock());
+    let summary = tools::export(&snapshot, flags.has("links"), &mut out)?;
+    drop(out);
+    if !json_out {
+        eprintln!(
+            "exported {} file(s), {} with tags",
+            grouped(summary.files),
+            grouped(summary.tagged)
+        );
+    }
     Ok(())
 }
 

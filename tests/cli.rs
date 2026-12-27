@@ -207,6 +207,112 @@ fn show_names_lists_and_preview() {
     assert!(String::from_utf8_lossy(&missing.stderr).contains("not in the Yoink index"));
 }
 
+fn json_lines(output: &Output) -> Vec<Value> {
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+#[test]
+fn export_streams_every_asset_as_json_lines() {
+    let fixture = Fixture::new("export");
+    let output = fixture.run(&["export"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let lines = json_lines(&output);
+    assert_eq!(lines.len(), 5);
+    let paths: Vec<&str> = lines
+        .iter()
+        .map(|entry| entry["path"].as_str().unwrap())
+        .collect();
+    let mut sorted = paths.clone();
+    sorted.sort();
+    assert_eq!(paths, sorted);
+
+    let rock = lines
+        .iter()
+        .find(|entry| entry["path"] == fixture.rock.as_str())
+        .unwrap();
+    assert_eq!(rock["name"], "rock.png");
+    assert_eq!(rock["kind"], "Texture");
+    assert_eq!(rock["extension"], "png");
+    assert_eq!(rock["tags"], json!(["stone"]));
+    assert_eq!(
+        rock["root"],
+        fixture.library.to_string_lossy().as_ref()
+    );
+    assert_eq!(rock["relative"], "Props\\rock.png");
+    assert_eq!(
+        rock["folder"],
+        fixture.library.join("Props").to_string_lossy().as_ref()
+    );
+    assert!(rock.get("linked").is_none());
+    assert!(rock.get("missing").is_none());
+
+    let barrel = lines
+        .iter()
+        .find(|entry| entry["path"] == fixture.barrel.as_str())
+        .unwrap();
+    assert_eq!(barrel["tags"], json!([]));
+    // the summary goes to stderr, never into the stream
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("exported 5 file(s), 2 with tags"), "{stderr}");
+
+    // --links adds stored, name and hand links, and missing references
+    let output = fixture.run(&["export", "--links", "--json"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stderr.is_empty());
+    let linked = json_lines(&output);
+    let barrel = linked
+        .iter()
+        .find(|entry| entry["path"] == fixture.barrel.as_str())
+        .unwrap();
+    let found: Vec<(&str, &str)> = barrel["linked"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|link| {
+            (
+                link["path"].as_str().unwrap(),
+                link["how"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert!(found.contains(&(fixture.rock.as_str(), "hand")), "{found:?}");
+    assert!(found.contains(&(fixture.wood.as_str(), "stored")), "{found:?}");
+    assert_eq!(barrel["missing"], json!([]));
+    let rock = linked
+        .iter()
+        .find(|entry| entry["path"] == fixture.rock.as_str())
+        .unwrap();
+    let found: Vec<(&str, &str)> = rock["linked"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|link| {
+            (
+                link["path"].as_str().unwrap(),
+                link["how"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert!(found.contains(&(fixture.barrel.as_str(), "hand")), "{found:?}");
+
+    // a deleted file is no longer exported
+    fs::remove_file(&fixture.rock).unwrap();
+    let after = fixture.run(&["export"]);
+    assert!(after.status.success());
+    assert_eq!(json_lines(&after).len(), 4);
+}
+
 #[test]
 fn copy_brings_textures_and_never_replaces() {
     let fixture = Fixture::new("copy");

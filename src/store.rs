@@ -51,6 +51,10 @@ impl Store {
              ) without rowid;
              create table if not exists links (
                  a text not null, b text not null, linked integer not null, primary key (a, b)
+             ) without rowid;
+             create table if not exists queued (
+                 path text primary key, reason text not null, size integer not null,
+                 modified integer not null, used_by text not null
              ) without rowid;",
         )?;
         Ok(Store(db))
@@ -143,11 +147,31 @@ impl Store {
             links.set(&a, &b, row.get(2)?);
         }
 
+        let mut queued = Vec::new();
+        // older index files have no queue yet
+        if let Ok(mut statement) = self
+            .0
+            .prepare("select path, reason, size, modified, used_by from queued order by path")
+        {
+            let mut rows = statement.query(())?;
+            while let Some(row) = rows.next()? {
+                let used_by: String = row.get(4)?;
+                queued.push(crate::indexer::Queued {
+                    path: row.get(0)?,
+                    reason: row.get(1)?,
+                    size: row.get::<_, i64>(2)? as u64,
+                    modified: row.get(3)?,
+                    used_by: serde_json::from_str(&used_by).unwrap_or_default(),
+                });
+            }
+        }
+
         Ok(Lists {
             favourites,
             collections,
             tags,
             links: Arc::new(links),
+            queued,
         })
     }
 
@@ -236,7 +260,8 @@ impl Store {
     pub fn rewrite_lists(&mut self, lists: &Lists) -> Result<()> {
         let tx = self.0.transaction()?;
         tx.execute_batch(
-            "delete from favourites; delete from members; delete from tags; delete from links;",
+            "delete from favourites; delete from members; delete from tags; delete from links;
+             delete from queued;",
         )?;
         {
             let mut favourite = tx.prepare("insert into favourites values (?1)")?;
@@ -258,6 +283,11 @@ impl Store {
             let mut link = tx.prepare("insert into links values (?1, ?2, ?3)")?;
             for (a, b, linked) in lists.links.pairs() {
                 link.execute((a, b, linked))?;
+            }
+            let mut queue = tx.prepare("insert into queued values (?1, ?2, ?3, ?4, ?5)")?;
+            for q in &lists.queued {
+                let used_by = serde_json::to_string(&q.used_by).unwrap_or_else(|_| "[]".into());
+                queue.execute((&q.path, &q.reason, q.size as i64, q.modified, &used_by))?;
             }
         }
         tx.commit()

@@ -6,6 +6,7 @@ pub mod library;
 pub mod links;
 pub mod moves;
 pub mod player;
+pub mod recycle;
 pub mod scan;
 pub mod store;
 #[cfg(test)]

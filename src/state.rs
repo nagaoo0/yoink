@@ -115,6 +115,7 @@ pub struct State {
     pub thumbs: Option<Thumbs>,
     pub previews: Option<Previews>,
     pub background: Background,
+    pub queued_open: bool,
     agent: Option<crate::agent::AgentLink>,
     updates: Option<Receiver<Update>>,
 }
@@ -165,6 +166,7 @@ impl Default for State {
             thumbs: None,
             previews: None,
             background: Background::default(),
+            queued_open: false,
             agent: None,
             updates: None,
         }

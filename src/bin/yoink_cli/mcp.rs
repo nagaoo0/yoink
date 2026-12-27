@@ -166,6 +166,18 @@ pub struct UndoParams {
     pub id: Option<i64>,
 }
 
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct QueueDeleteParams {
+    /// full paths of files or folders to suggest for deletion
+    pub files: Vec<String>,
+    /// why they should go; shown to the person who decides
+    #[serde(default)]
+    pub reason: Option<String>,
+    /// true takes the suggestion back instead of adding one
+    #[serde(default)]
+    pub remove: bool,
+}
+
 impl From<SearchParams> for SearchRequest {
     fn from(p: SearchParams) -> SearchRequest {
         SearchRequest {
@@ -342,6 +354,20 @@ impl YoinkServer {
     #[tool]
     fn undo(&self, Parameters(params): Parameters<UndoParams>) -> Result<String, String> {
         let answer = tools::undo(&self.data_dir, params.id)?;
+        Ok(serde_json::to_string_pretty(&answer).unwrap_or_default())
+    }
+
+    /// Suggests files or folders for deletion, with a reason, or takes a suggestion back. Nothing
+    /// is deleted: they go into the 'Queued for deletion' list in Yoink, where only the person at
+    /// the window can Delete (to the Recycle Bin) or Keep them. Needs Yoink running with 'Let
+    /// coding agents make changes' on.
+    #[tool(name = "queue-delete")]
+    fn queue_delete(
+        &self,
+        Parameters(params): Parameters<QueueDeleteParams>,
+    ) -> Result<String, String> {
+        let answer =
+            tools::queue_delete(&self.data_dir, params.files, params.reason, params.remove)?;
         Ok(serde_json::to_string_pretty(&answer).unwrap_or_default())
     }
 }

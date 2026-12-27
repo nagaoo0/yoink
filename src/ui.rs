@@ -71,6 +71,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .children(sources::confirm(s));
     root.children(layer)
         .children(preview::large(s))
+        .children(crate::queued::overlay(s))
         .children(exporting::overlay(s))
         .children(about::overlay(s))
         .children(intro::overlay(s, cx))

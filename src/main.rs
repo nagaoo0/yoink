@@ -16,6 +16,7 @@ mod grid;
 mod intro;
 mod list;
 mod preview;
+mod queued;
 mod related;
 mod scrollbar;
 mod selection;

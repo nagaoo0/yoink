@@ -86,6 +86,8 @@ pub struct Found {
     gone: Vec<String>,
     /// what an unreal package says about itself
     package: Option<Arc<Package>>,
+    /// what Substance and Houdini files say about themselves
+    facts: Vec<(&'static str, String)>,
 }
 
 #[derive(Clone)]
@@ -163,6 +165,11 @@ fn read(Wanted { file, lib }: &Wanted, known: Option<Known>) -> Found {
         |(stored, package)| (Some(stored), package),
     );
     let paths = stored.as_deref().map_or(&[][..], Vec::as_slice);
+    let facts = if offline || !path.is_file() {
+        Vec::new()
+    } else {
+        yoink::thumbs::facts(path)
+    };
     Found {
         path: file.path.clone(),
         size: file.size,
@@ -172,6 +179,7 @@ fn read(Wanted { file, lib }: &Wanted, known: Option<Known>) -> Found {
         gone: gone(path, paths, links::missing(lib, file, paths)),
         stored,
         package,
+        facts,
     }
 }
 
@@ -302,6 +310,11 @@ impl Related {
     /// of an unreal package, once it has been read
     pub fn package(&self, file: &Arc<File>, lib: &Arc<Library>) -> Option<&Package> {
         self.of(file, lib)?.package.as_deref()
+    }
+
+    /// facts of a Substance or Houdini file, once it has been read
+    pub fn file_facts(&self, file: &Arc<File>, lib: &Arc<Library>) -> &[(&'static str, String)] {
+        self.of(file, lib).map_or(&[], |f| f.facts.as_slice())
     }
 
     // what is known about the file, asking for it if that is nothing or old.
@@ -554,6 +567,7 @@ pub fn pretend(s: &mut State, file: &Arc<File>, package: Package, stored: &[&str
         ),
         stored: Some(Arc::new(stored)),
         package: Some(Arc::new(package)),
+        facts: Vec::new(),
     };
     s.related.keep(found);
 }
@@ -590,6 +604,7 @@ pub fn scene(s: &mut State) {
         stored: Some(Arc::new(stored.to_vec())),
         links,
         package: None,
+        facts: Vec::new(),
     };
     s.related.keep(found);
     s.selection.clear();

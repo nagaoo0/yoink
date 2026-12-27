@@ -1,6 +1,6 @@
 //! the actions the command line and the MCP server share
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
@@ -347,6 +347,131 @@ pub fn show(snapshot: &Snapshot, wanted: &str) -> Result<ShowResult, String> {
     })
 }
 
+#[derive(Serialize)]
+pub struct ExportEntry {
+    pub path: String,
+    pub name: String,
+    pub folder: String,
+    pub root: String,
+    pub relative: String,
+    pub kind: String,
+    pub extension: String,
+    pub size: u64,
+    pub modified: i64,
+    pub tags: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub linked: Option<Vec<LinkedInfo>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub missing: Option<Vec<String>>,
+}
+
+pub struct ExportSummary {
+    pub files: usize,
+    pub tagged: usize,
+}
+
+/// the library root holding the path, and the path without it
+fn root_of<'a, 'b>(roots: &'a [String], path: &'b str) -> (&'a str, &'b str) {
+    let mut best: Option<&'a str> = None;
+    for root in roots {
+        let head = root.trim_end_matches('\\');
+        let fits = path.len() > head.len()
+            && path.is_char_boundary(head.len())
+            && path.as_bytes()[head.len()] == b'\\'
+            && path[..head.len()].eq_ignore_ascii_case(head);
+        if fits && best.is_none_or(|b| b.trim_end_matches('\\').len() < head.len()) {
+            best = Some(root.as_str());
+        }
+    }
+    match best {
+        Some(root) => (root, &path[root.trim_end_matches('\\').len() + 1..]),
+        None => ("", path),
+    }
+}
+
+/// writes one JSON object per line for every file in the library that is on disk, for scripts
+/// and batch tools. With `with_links`, each line also carries the files it is linked to, which
+/// reads the headers of models, work files and packages
+pub fn export(
+    snapshot: &Snapshot,
+    with_links: bool,
+    out: &mut impl Write,
+) -> Result<ExportSummary, String> {
+    let Snapshot { library, lists } = snapshot;
+    let mut tags_of: HashMap<&str, Vec<&str>> = HashMap::new();
+    for tag in &lists.tags {
+        for path in tag.files.iter() {
+            tags_of.entry(path.as_str()).or_default().push(&tag.name);
+        }
+    }
+    let mut summary = ExportSummary {
+        files: 0,
+        tagged: 0,
+    };
+    for file in &library.files {
+        if !Path::new(&file.path).is_file() {
+            continue;
+        }
+        let (root, relative) = root_of(&library.roots, &file.path);
+        let tags: Vec<String> = tags_of
+            .get(file.path.as_str())
+            .map(|names| names.iter().map(|name| (*name).to_owned()).collect())
+            .unwrap_or_default();
+        if !tags.is_empty() {
+            summary.tagged += 1;
+        }
+        let (linked, missing) = if with_links {
+            let stored = links::stored(Path::new(&file.path));
+            let mut linked: Vec<LinkedInfo> = links::find(library, file, &stored)
+                .into_iter()
+                .map(|link| LinkedInfo {
+                    path: link.file.path.clone(),
+                    how: match link.how {
+                        links::How::Stored => "stored",
+                        links::How::Name => "name",
+                    },
+                })
+                .collect();
+            for (other, on) in lists.links.of(&file.path) {
+                if on && !linked.iter().any(|l| l.path == other) {
+                    linked.push(LinkedInfo {
+                        path: other.to_owned(),
+                        how: "hand",
+                    });
+                }
+            }
+            let missing = links::missing(library, file, &stored);
+            (Some(linked), Some(missing))
+        } else {
+            (None, None)
+        };
+        let entry = ExportEntry {
+            path: file.path.clone(),
+            name: file.name().to_owned(),
+            folder: file
+                .path
+                .rfind('\\')
+                .map_or(String::new(), |i| file.path[..i].to_owned()),
+            root: root.to_owned(),
+            relative: relative.to_owned(),
+            kind: file.kind.label().to_owned(),
+            extension: file.extension().to_owned(),
+            size: file.size,
+            modified: file.modified,
+            tags,
+            linked,
+            missing,
+        };
+        let line = serde_json::to_string(&entry)
+            .map_err(|e| format!("cannot encode {}: {e}", file.path))?;
+        writeln!(out, "{line}").map_err(|e| format!("cannot write the export: {e}"))?;
+        summary.files += 1;
+    }
+    out.flush()
+        .map_err(|e| format!("cannot write the export: {e}"))?;
+    Ok(summary)
+}
+
 pub struct Preview {
     pub path: String,
     pub width: u32,
@@ -556,6 +681,23 @@ pub fn move_files(
         request["code"] = serde_json::Value::String(code);
     }
     app_call(data_dir, request)
+}
+
+pub fn queue_delete(
+    data_dir: &Path,
+    files: Vec<String>,
+    reason: Option<String>,
+    remove: bool,
+) -> Result<serde_json::Value, String> {
+    app_call(
+        data_dir,
+        serde_json::json!({
+            "action": "queue-delete",
+            "files": files,
+            "reason": reason.unwrap_or_default(),
+            "remove": remove,
+        }),
+    )
 }
 
 pub fn undo(data_dir: &Path, id: Option<i64>) -> Result<serde_json::Value, String> {

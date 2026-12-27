@@ -170,8 +170,24 @@ fn answer(request: &Value, key: &str, handle: &AgentHandle) -> Value {
                 (Err(e), _) | (_, Err(e)) => Err(e),
             }
         }
+        "queue-delete" => {
+            let files = strings(request, "files");
+            let reason = request
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let remove = request
+                .get("remove")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            match files {
+                Ok(files) => handle.queue_delete(files, reason, remove),
+                Err(e) => Err(e),
+            }
+        }
         other => Err(format!(
-            "unknown action '{other}'; this version of Yoink answers ping, tag, untag, collect, link, unlink, move, undo and copy"
+            "unknown action '{other}'; this version of Yoink answers ping, tag, untag, collect, link, unlink, move, undo, copy and queue-delete"
         )),
     };
     match result {
