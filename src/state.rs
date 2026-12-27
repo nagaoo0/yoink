@@ -118,6 +118,8 @@ pub struct State {
     pub previews: Option<Previews>,
     pub background: Background,
     pub queued_open: bool,
+    /// height of the preview at the top of the details panel, changed by dragging its edge
+    pub preview_h: f32,
     pub git: crate::git::Git,
     agent: Option<crate::agent::AgentLink>,
     updates: Option<Receiver<Update>>,
@@ -173,6 +175,7 @@ impl Default for State {
             previews: None,
             background: Background::default(),
             queued_open: false,
+            preview_h: theme::PREVIEW_H,
             git: crate::git::Git::default(),
             agent: None,
             updates: None,

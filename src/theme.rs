@@ -168,6 +168,8 @@ pub const DETAILS_MAX: f32 = 480.0;
 /// the details start closed in a window narrower than this
 pub const DETAILS_AUTO_W: f32 = 1100.0;
 pub const PREVIEW_H: f32 = 240.0;
+pub const PREVIEW_MIN: f32 = 120.0;
+pub const PREVIEW_MAX: f32 = 640.0;
 /// the play head on a waveform, and the play button under it
 pub const PLAYHEAD_W: f32 = 2.0;
 pub const PLAY_W: f32 = 64.0;

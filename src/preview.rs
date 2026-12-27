@@ -518,6 +518,22 @@ fn model(s: &State, p: &Previews, file: &Arc<File>, large: bool) -> El {
                 Key::Text(t) if t == "+" || t == "=" => zoom = 1.0,
                 Key::Text(t) if t == "-" => zoom = -1.0,
                 Key::Text(t) if t == "0" => {}
+                Key::Text(t) if matches!(t.as_str(), "1" | "2" | "3" | "4" | "5" | "6" | "7") => {
+                    let (yaw, pitch): (f32, f32) = match t.as_str() {
+                        "1" => (0.0, 0.0),
+                        "2" => (180.0, 0.0),
+                        "3" => (-90.0, 0.0),
+                        "4" => (90.0, 0.0),
+                        "5" => (0.0, 89.0),
+                        "6" => (0.0, -89.0),
+                        _ => (35.0, 24.0),
+                    };
+                    let Some(viewer) = s.previews.as_mut().and_then(Previews::wake_viewer) else {
+                        return false;
+                    };
+                    viewer.preset(yaw, pitch);
+                    return true;
+                }
                 _ => return false,
             }
             let Some(viewer) = s.previews.as_mut().and_then(Previews::wake_viewer) else {
@@ -557,6 +573,18 @@ fn model(s: &State, p: &Previews, file: &Arc<File>, large: bool) -> El {
         view = view.child(along_bottom(
             pill("Drag to turn".into()).group_opacity(0.0, 1.0),
         ));
+    }
+    if !large {
+        let file = file.clone();
+        view = view.child(
+            row()
+                .pin(None, Some(theme::GAP), Some(theme::GAP), None)
+                .child(filled_button("open-large", "Full screen").on_press(
+                    move |s: &mut State| {
+                        open(s, file.clone());
+                    },
+                )),
+        );
     }
     view
 }

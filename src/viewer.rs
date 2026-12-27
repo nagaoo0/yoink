@@ -78,6 +78,7 @@ enum Message {
     Pan(f32, f32),
     Zoom(f32),
     Reset,
+    Preset(f32, f32),
     /// from the child with this number
     Reply(u32, Reply),
     Gone(u32),
@@ -161,6 +162,10 @@ impl Viewer {
 
     pub fn reset(&self) {
         self.send(Message::Reset);
+    }
+
+    pub fn preset(&self, yaw: f32, pitch: f32) {
+        self.send(Message::Preset(yaw, pitch));
     }
 
     pub fn status(&self) -> Status {
@@ -344,6 +349,11 @@ impl Manager {
             }
             Message::Reset => {
                 self.camera = Camera::default();
+                self.touch();
+            }
+            Message::Preset(yaw, pitch) => {
+                self.camera.yaw = yaw;
+                self.camera.pitch = pitch;
                 self.touch();
             }
             Message::Reply(number, reply) => {

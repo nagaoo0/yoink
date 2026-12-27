@@ -141,10 +141,16 @@ fn one(s: &State, body: El, file: &Arc<File>) -> El {
     body.child(
         row()
             .w_full()
-            .h(theme::PREVIEW_H)
+            .h(s.preview_h)
             .shrink_by(0.0)
             .child(crate::preview::inline(s, file)),
     )
+    .child(crate::widgets::vhandle(
+        "preview-handle",
+        |s| &mut s.preview_h,
+        1.0,
+        (theme::PREVIEW_MIN, theme::PREVIEW_MAX),
+    ))
     .child(
         col()
             .w_full()
@@ -178,7 +184,7 @@ fn several(s: &State, body: El) -> El {
     let files = s.selection.sample(4);
     let mut tiles = col()
         .w_full()
-        .h(theme::PREVIEW_H)
+        .h(s.preview_h)
         .shrink_by(0.0)
         .gap(theme::GAP_TIGHT);
     for pair in files.chunks(2) {
@@ -201,6 +207,12 @@ fn several(s: &State, body: El) -> El {
         }
     }
     body.child(tiles)
+        .child(crate::widgets::vhandle(
+            "preview-handle",
+            |s| &mut s.preview_h,
+            1.0,
+            (theme::PREVIEW_MIN, theme::PREVIEW_MAX),
+        ))
         .child(title(format!("{n} files selected")))
         .child(export_button(s))
         .children(unreal_info::export_note(s))

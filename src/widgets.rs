@@ -106,6 +106,30 @@ pub fn handle(
         })
 }
 
+/// the horizontal edge between the preview and the facts below it
+pub fn vhandle(
+    key: &'static str,
+    height: fn(&mut State) -> &mut f32,
+    sign: f32,
+    (min, max): (f32, f32),
+) -> El {
+    el().key(key)
+        .w_full()
+        .h(theme::HANDLE_W)
+        .shrink_by(0.0)
+        .fill(Color::TRANSPARENT)
+        .hover_fill(theme::line())
+        .hit()
+        .cursor(Cursor::ResizeNs)
+        .on_drag(move |s: &mut State, drag: &mut Drag, _| {
+            let height = height(s);
+            if drag.phase == Phase::Down {
+                drag.data = *height;
+            }
+            *height = (drag.data + sign * drag.dy).clamp(min, max);
+        })
+}
+
 // two squares by two, drawn large behind see-through pictures
 pub fn checker() -> &'static Pixels {
     static CHECKER: OnceLock<Pixels> = OnceLock::new();
