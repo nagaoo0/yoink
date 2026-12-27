@@ -1,0 +1,613 @@
+//! the actions the command line and the MCP server share
+
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde::Serialize;
+
+use crate::format::{date_label, size_label};
+use crate::indexer::Lists;
+use crate::library::{File, Kind, Library, Query, Sort, SortBy};
+use crate::store::Store;
+use crate::{links, thumbs};
+
+/// the index and the lists as they were when read
+pub struct Snapshot {
+    pub library: Library,
+    pub lists: Lists,
+}
+
+impl Snapshot {
+    pub fn load() -> Result<Snapshot, String> {
+        Snapshot::load_from(&crate::indexer::data_dir())
+    }
+
+    pub fn load_from(dir: &Path) -> Result<Snapshot, String> {
+        if !dir.join("index.db").is_file() {
+            return Err(format!(
+                "Yoink has no index yet in {}. Open Yoink and add a folder first.",
+                dir.display()
+            ));
+        }
+        let store = Store::open_read_only(dir)
+            .map_err(|e| format!("cannot open {}: {e}", dir.join("index.db").display()))?;
+        let (roots, files) = store
+            .load()
+            .map_err(|e| format!("cannot read the index: {e}"))?;
+        let lists = store
+            .load_lists()
+            .map_err(|e| format!("cannot read tags, collections and links: {e}"))?;
+        let files = files.into_iter().map(Arc::new).collect();
+        Ok(Snapshot {
+            library: Library::new(roots, files),
+            lists,
+        })
+    }
+}
+
+pub fn parse_kind(name: &str) -> Option<Kind> {
+    Some(match name.to_ascii_lowercase().trim_end_matches('s') {
+        "model" => Kind::Model,
+        "texture" => Kind::Texture,
+        "audio" => Kind::Audio,
+        "video" => Kind::Video,
+        "work" | "work file" => Kind::Work,
+        "engine" | "engine file" | "unreal" | "unreal package" => Kind::Engine,
+        "material" => Kind::Material,
+        "document" => Kind::Document,
+        "archive" => Kind::Archive,
+        "code" => Kind::Code,
+        "other" => Kind::Other,
+        _ => return None,
+    })
+}
+
+pub fn parse_sort(name: &str) -> Option<SortBy> {
+    Some(match name.to_ascii_lowercase().as_str() {
+        "relevance" => SortBy::Relevance,
+        "name" => SortBy::Name,
+        "type" | "kind" => SortBy::Type,
+        "extension" | "ext" => SortBy::Extension,
+        "size" => SortBy::Size,
+        "modified" | "date" => SortBy::Modified,
+        _ => return None,
+    })
+}
+
+pub fn resolve<'a>(library: &'a Library, wanted: &str) -> Option<&'a Arc<File>> {
+    let exact = library
+        .files
+        .binary_search_by(|f| f.path.as_str().cmp(wanted));
+    if let Ok(at) = exact {
+        return Some(&library.files[at]);
+    }
+    let swapped = wanted.replace('/', "\\");
+    library
+        .files
+        .iter()
+        .find(|f| f.path.eq_ignore_ascii_case(&swapped))
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SearchRequest {
+    pub text: String,
+    pub kinds: Vec<String>,
+    pub extensions: Vec<String>,
+    pub folder: Option<String>,
+    pub tags: Vec<String>,
+    pub collection: Option<String>,
+    pub limit: usize,
+    pub offset: usize,
+    pub sort: Option<String>,
+    pub descending: bool,
+    pub show_code: bool,
+}
+
+#[derive(Serialize)]
+pub struct FileInfo {
+    pub path: String,
+    pub name: String,
+    pub kind: String,
+    pub extension: String,
+    pub size: u64,
+    pub modified: i64,
+    pub exists: bool,
+}
+
+impl FileInfo {
+    fn from_file(file: &File, exists: bool) -> FileInfo {
+        FileInfo {
+            path: file.path.clone(),
+            name: file.name().to_owned(),
+            kind: file.kind.label().to_owned(),
+            extension: file.extension().to_owned(),
+            size: file.size,
+            modified: file.modified,
+            exists,
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub struct SearchResult {
+    pub query: String,
+    pub total: usize,
+    pub offset: usize,
+    pub limit: usize,
+    pub counts: BTreeMap<String, usize>,
+    pub files: Vec<FileInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub collection: Option<String>,
+}
+
+pub fn search(snapshot: &Snapshot, request: &SearchRequest) -> Result<SearchResult, String> {
+    let Snapshot { library, lists } = snapshot;
+    let mut kinds = Vec::new();
+    for name in &request.kinds {
+        let kind = parse_kind(name).ok_or_else(|| {
+            format!(
+                "unknown type '{name}'; use model, texture, audio, video, work, engine, material, document, archive, code or other"
+            )
+        })?;
+        kinds.push(kind);
+    }
+    let mut extensions: Vec<String> = request
+        .extensions
+        .iter()
+        .map(|e| e.trim_start_matches('.').to_ascii_lowercase())
+        .collect();
+    extensions.retain(|e| !e.is_empty());
+    extensions.dedup();
+
+    let mut tagged = Vec::new();
+    for name in &request.tags {
+        let found = lists
+            .tags
+            .iter()
+            .find(|t| t.name.eq_ignore_ascii_case(name))
+            .ok_or_else(|| {
+                let known: Vec<&str> = lists.tags.iter().map(|t| t.name.as_str()).collect();
+                let hint = if known.is_empty() {
+                    "there are no tags yet".to_owned()
+                } else {
+                    format!("known tags: {}", known.join(", "))
+                };
+                format!("no tag named '{name}'; {hint}")
+            })?;
+        tagged.push(found.name.clone());
+    }
+
+    let mut only = None;
+    let mut collection_name = None;
+    if let Some(wanted) = &request.collection {
+        let found = lists
+            .collections
+            .iter()
+            .find(|c| c.name.eq_ignore_ascii_case(wanted))
+            .or_else(|| {
+                wanted
+                    .parse::<i64>()
+                    .ok()
+                    .and_then(|id| lists.collections.iter().find(|c| c.id == id))
+            })
+            .ok_or_else(|| {
+                let known: Vec<&str> = lists.collections.iter().map(|c| c.name.as_str()).collect();
+                let hint = if known.is_empty() {
+                    "there are no collections yet".to_owned()
+                } else {
+                    format!("known collections: {}", known.join(", "))
+                };
+                format!("no collection named '{wanted}'; {hint}")
+            })?;
+        only = Some(found.files.clone());
+        collection_name = Some(found.name.clone());
+    }
+
+    let sort_by = match &request.sort {
+        None => SortBy::Relevance,
+        Some(name) => parse_sort(name).ok_or_else(|| format!("unknown sort '{name}'"))?,
+    };
+    let limit = request.limit.max(1);
+    let offset = request.offset;
+    let folder = request
+        .folder
+        .as_ref()
+        .map(|f| f.trim_end_matches(['\\', '/']).to_owned());
+    let show_code = request.show_code || kinds.contains(&Kind::Code);
+
+    let query = Query {
+        text: request.text.clone(),
+        folder,
+        only,
+        kinds,
+        extensions,
+        show_code,
+        tags: lists.tags.clone(),
+        tagged,
+        sort: Sort {
+            by: sort_by,
+            descending: request.descending,
+        },
+    };
+    let hits = library.search(&query);
+    let total = hits.files.len();
+    let files: Vec<FileInfo> = hits
+        .files
+        .iter()
+        .skip(offset)
+        .take(limit)
+        .filter_map(|f| {
+            let exists = Path::new(&f.path).is_file();
+            exists.then(|| FileInfo::from_file(f, true))
+        })
+        .collect();
+    let counts: BTreeMap<String, usize> = hits
+        .counts
+        .iter()
+        .map(|(kind, n)| (kind.label().to_owned(), *n))
+        .collect();
+    Ok(SearchResult {
+        query: request.text.clone(),
+        total,
+        offset,
+        limit,
+        counts,
+        files,
+        collection: collection_name,
+    })
+}
+
+#[derive(Serialize)]
+pub struct LinkedInfo {
+    pub path: String,
+    pub how: &'static str,
+}
+
+#[derive(Serialize)]
+pub struct ShowResult {
+    pub path: String,
+    pub name: String,
+    pub kind: String,
+    pub extension: String,
+    pub size: u64,
+    pub size_label: String,
+    pub modified: i64,
+    pub modified_label: String,
+    pub exists: bool,
+    pub tags: Vec<String>,
+    pub collections: Vec<String>,
+    pub linked: Vec<LinkedInfo>,
+    pub missing: Vec<String>,
+    pub favourite: bool,
+}
+
+pub fn show(snapshot: &Snapshot, wanted: &str) -> Result<ShowResult, String> {
+    let Snapshot { library, lists } = snapshot;
+    let file = resolve(library, wanted).ok_or_else(|| {
+        format!(
+            "'{wanted}' is not in the Yoink index. Run a search to find its path, or add its folder in Yoink."
+        )
+    })?;
+    let exists = Path::new(&file.path).is_file();
+    let tags: Vec<String> = lists
+        .tags
+        .iter()
+        .filter(|t| t.files.contains(&file.path))
+        .map(|t| t.name.clone())
+        .collect();
+    let collections: Vec<String> = lists
+        .collections
+        .iter()
+        .filter(|c| c.files.contains(&file.path))
+        .map(|c| c.name.clone())
+        .collect();
+    let mut linked: Vec<LinkedInfo> = Vec::new();
+    let mut missing: Vec<String> = Vec::new();
+    if exists {
+        let stored = links::stored(Path::new(&file.path));
+        for link in links::find(library, file, &stored) {
+            let how = match link.how {
+                links::How::Stored => "stored",
+                links::How::Name => "name",
+            };
+            linked.push(LinkedInfo {
+                path: link.file.path.clone(),
+                how,
+            });
+        }
+        missing = links::missing(library, file, &stored);
+    }
+    for (other, on) in lists.links.of(&file.path) {
+        if on && !linked.iter().any(|l| l.path == other) {
+            linked.push(LinkedInfo {
+                path: other.to_owned(),
+                how: "hand",
+            });
+        }
+    }
+    Ok(ShowResult {
+        path: file.path.clone(),
+        name: file.name().to_owned(),
+        kind: file.kind.label().to_owned(),
+        extension: file.extension().to_owned(),
+        size: file.size,
+        size_label: size_label(file.size),
+        modified: file.modified,
+        modified_label: date_label(file.modified),
+        exists,
+        tags,
+        collections,
+        linked,
+        missing,
+        favourite: lists.favourites.iter().any(|f| f == &file.path),
+    })
+}
+
+pub struct Preview {
+    pub path: String,
+    pub width: u32,
+    pub height: u32,
+    pub png: Vec<u8>,
+}
+
+pub fn preview(snapshot: &Snapshot, wanted: &str) -> Result<Preview, String> {
+    let file = resolve(&snapshot.library, wanted)
+        .ok_or_else(|| format!("'{wanted}' is not in the Yoink index"))?;
+    if !Path::new(&file.path).is_file() {
+        return Err(format!("{} is missing on disk", file.path));
+    }
+    let picture = thumbs::make(Path::new(&file.path))
+        .map_err(|e| format!("cannot make a preview of {}: {e}", file.path))?;
+    let mut png = Vec::new();
+    picture
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .map_err(|e| format!("cannot encode the preview: {e}"))?;
+    Ok(Preview {
+        path: file.path.clone(),
+        width: picture.width(),
+        height: picture.height(),
+        png,
+    })
+}
+
+#[derive(Serialize)]
+pub struct FolderInfo {
+    pub path: String,
+    pub files: u32,
+    pub code: u32,
+}
+
+#[derive(Serialize)]
+pub struct CollectionInfo {
+    pub id: i64,
+    pub name: String,
+    pub files: Vec<String>,
+}
+
+#[derive(Serialize)]
+pub struct TagInfo {
+    pub name: String,
+    pub files: Vec<String>,
+}
+
+#[derive(Serialize)]
+pub struct ListsResult {
+    pub roots: Vec<String>,
+    pub folders: Vec<FolderInfo>,
+    pub favourites: Vec<String>,
+    pub collections: Vec<CollectionInfo>,
+    pub tags: Vec<TagInfo>,
+    pub file_count: usize,
+}
+
+pub fn lists(snapshot: &Snapshot) -> ListsResult {
+    let Snapshot { library, lists } = snapshot;
+    let folders = library
+        .dirs
+        .iter()
+        .map(|dir| {
+            let count = library.counts.get(dir).copied().unwrap_or_default();
+            FolderInfo {
+                path: dir.clone(),
+                files: count.all,
+                code: count.code,
+            }
+        })
+        .collect();
+    let collections = lists
+        .collections
+        .iter()
+        .map(|c| CollectionInfo {
+            id: c.id,
+            name: c.name.clone(),
+            files: c.files.iter().cloned().collect(),
+        })
+        .collect();
+    let tags = lists
+        .tags
+        .iter()
+        .map(|t| TagInfo {
+            name: t.name.clone(),
+            files: t.files.iter().cloned().collect(),
+        })
+        .collect();
+    ListsResult {
+        roots: library.roots.clone(),
+        folders,
+        favourites: lists.favourites.clone(),
+        collections,
+        tags,
+        file_count: library.files.len(),
+    }
+}
+
+/// used by scripts that read the JSON form
+pub fn as_value<T: Serialize>(value: &T) -> serde_json::Value {
+    serde_json::to_value(value).unwrap_or(serde_json::Value::Null)
+}
+
+pub fn copy_assets(snapshot: &Snapshot, files: &[String], to: &str) -> Result<String, String> {
+    let roots: Vec<std::path::PathBuf> = snapshot
+        .library
+        .roots
+        .iter()
+        .map(std::path::PathBuf::from)
+        .collect();
+    let sources: Vec<std::path::PathBuf> = files.iter().map(std::path::PathBuf::from).collect();
+    crate::export::copy_with_textures(Path::new(to), &sources, &roots)
+}
+
+const APP_NEEDED: &str = "Yoink isn't running, or changes by coding agents are turned off. Start Yoink, turn on 'Let coding agents make changes' in the About panel and try again.";
+
+/// sends one change to the running app and waits for it to be saved
+pub fn app_request(data_dir: &Path, request: serde_json::Value) -> Result<(), String> {
+    let text =
+        std::fs::read_to_string(data_dir.join("agent.json")).map_err(|_| APP_NEEDED.to_owned())?;
+    let info: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|_| "Yoink's listener file cannot be read. Restart Yoink.".to_owned())?;
+    let port = info
+        .get("port")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|p| u16::try_from(p).ok())
+        .ok_or_else(|| "Yoink's listener file has no port. Restart Yoink.".to_owned())?;
+    let key = info
+        .get("key")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| "Yoink's listener file has no key. Restart Yoink.".to_owned())?;
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3))
+        .map_err(|_| APP_NEEDED.to_owned())?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(25)))
+        .map_err(|e| format!("cannot talk to Yoink: {e}"))?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(3)))
+        .map_err(|e| format!("cannot talk to Yoink: {e}"))?;
+    let mut body = request;
+    body["key"] = serde_json::Value::String(key.to_owned());
+    let line =
+        serde_json::to_string(&body).map_err(|e| format!("cannot encode the request: {e}"))?;
+    stream
+        .write_all(line.as_bytes())
+        .and_then(|()| stream.write_all(b"\n"))
+        .and_then(|()| stream.flush())
+        .map_err(|e| format!("cannot send to Yoink: {e}"))?;
+    let mut reply = String::new();
+    BufReader::new(stream)
+        .read_line(&mut reply)
+        .map_err(|e| format!("Yoink did not answer: {e}"))?;
+    let answer: serde_json::Value = serde_json::from_str(&reply)
+        .map_err(|_| "Yoink sent an answer that cannot be read".to_owned())?;
+    if answer.get("ok").and_then(serde_json::Value::as_bool) == Some(true) {
+        Ok(())
+    } else {
+        Err(answer
+            .get("error")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("Yoink refused the change")
+            .to_owned())
+    }
+}
+
+/// checks that each path is in the index and returns its stored spelling
+pub fn known_files(snapshot: &Snapshot, files: &[String]) -> Result<Vec<String>, String> {
+    if files.is_empty() {
+        return Err("no files given".into());
+    }
+    files
+        .iter()
+        .map(|wanted| {
+            resolve(&snapshot.library, wanted)
+                .map(|f| f.path.clone())
+                .ok_or_else(|| format!("'{wanted}' is not in the Yoink index"))
+        })
+        .collect()
+}
+
+pub fn tag(
+    data_dir: &Path,
+    snapshot: &Snapshot,
+    name: &str,
+    files: &[String],
+    on: bool,
+) -> Result<(), String> {
+    let files = known_files(snapshot, files)?;
+    app_request(
+        data_dir,
+        serde_json::json!({
+            "action": if on { "tag" } else { "untag" },
+            "name": name,
+            "files": files,
+        }),
+    )
+}
+
+pub fn collect(
+    data_dir: &Path,
+    snapshot: &Snapshot,
+    name: &str,
+    add: &[String],
+    remove: &[String],
+) -> Result<(), String> {
+    let add = if add.is_empty() {
+        Vec::new()
+    } else {
+        known_files(snapshot, add)?
+    };
+    let remove = if remove.is_empty() {
+        Vec::new()
+    } else {
+        known_files(snapshot, remove)?
+    };
+    if add.is_empty() && remove.is_empty() {
+        return Err("collect needs files to add or remove".into());
+    }
+    app_request(
+        data_dir,
+        serde_json::json!({
+            "action": "collect",
+            "name": name,
+            "add": add,
+            "remove": remove,
+        }),
+    )
+}
+
+pub fn link(
+    data_dir: &Path,
+    snapshot: &Snapshot,
+    a: &str,
+    b: &str,
+    on: bool,
+) -> Result<(), String> {
+    let pair = known_files(snapshot, &[a.to_owned(), b.to_owned()])?;
+    app_request(
+        data_dir,
+        serde_json::json!({
+            "action": if on { "link" } else { "unlink" },
+            "a": pair[0],
+            "b": pair[1],
+        }),
+    )
+}
+
+pub fn send_assets(files: &[String], to: &str) -> Result<String, String> {
+    let sources: Vec<std::path::PathBuf> = files.iter().map(std::path::PathBuf::from).collect();
+    if sources.is_empty() {
+        return Err("Select a file first".into());
+    }
+    match to.to_ascii_lowercase().as_str() {
+        "blender" => crate::export::send_to_blender(&sources),
+        "unreal" => {
+            let editors = crate::export::unreal_editors()?;
+            crate::export::send_to_unreal(&editors[0], &sources)
+        }
+        other => Err(format!(
+            "unknown send target '{other}'; use blender or unreal"
+        )),
+    }
+}

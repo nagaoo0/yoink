@@ -1,0 +1,508 @@
+//! yoink-cli: the asset browser from a terminal, and later from coding agents
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::Path;
+use std::process::ExitCode;
+
+use yoink::format::grouped;
+use yoink::tools::{self, SearchRequest, Snapshot};
+
+#[path = "yoink_cli/mcp.rs"]
+mod mcp;
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match run(&args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(args: &[String]) -> Result<(), String> {
+    let Some(command) = args.first() else {
+        return Err(usage());
+    };
+    if command == "help" || command == "--help" || command == "-h" {
+        println!("{}", usage());
+        return Ok(());
+    }
+    let rest = &args[1..];
+    let json = rest.iter().any(|a| a == "--json");
+    match command.as_str() {
+        "search" => search(rest, json),
+        "show" => show(rest, json),
+        "preview" => preview(rest, json),
+        "lists" => lists(rest, json),
+        "copy" => copy(rest, json),
+        "send" => send(rest, json),
+        "tag" => tag(rest, true, json),
+        "untag" => tag(rest, false, json),
+        "collect" => collect(rest, json),
+        "link" => link(rest, true, json),
+        "unlink" => link(rest, false, json),
+        "mcp" => mcp::serve(yoink::indexer::data_dir()),
+        other => Err(format!("unknown command '{other}'. {}", usage())),
+    }
+}
+
+fn usage() -> String {
+    "usage: yoink-cli <command> [options]\n\
+     \n\
+     commands:\n\
+       search [words] [--type KIND] [--ext EXT] [--folder PATH] [--tag NAME]\n\
+                      [--collection NAME] [--limit N] [--offset N] [--sort BY] [--desc] [--code]\n\
+       show PATH\n\
+       preview PATH --out FILE.png\n\
+       lists\n\
+       copy PATH... --to FOLDER\n\
+       send PATH... [--to blender|unreal]\n\
+       tag NAME PATH...\n\
+       untag NAME PATH...\n\
+       collect NAME PATH... [--remove]\n\
+       link PATH_A PATH_B\n\
+       unlink PATH_A PATH_B\n\
+       mcp\n\
+     \n\
+     tag, untag, collect, link and unlink change Yoink's lists and need the app running\n\
+     with 'Let coding agents make changes' turned on in its About panel.\n\
+     \n\
+     add --json to any command for output a script can read"
+        .into()
+}
+
+fn usage_error(command: &str, message: &str) -> String {
+    format!("{message}. Try 'yoink-cli help' for {command} options")
+}
+
+struct Flags {
+    words: Vec<String>,
+    values: HashMap<String, Vec<String>>,
+    switches: HashSet<String>,
+}
+
+impl Flags {
+    fn parse(
+        args: &[String],
+        value_flags: &[&str],
+        switch_flags: &[&str],
+        command: &str,
+    ) -> Result<Flags, String> {
+        let mut words = Vec::new();
+        let mut values: HashMap<String, Vec<String>> = Default::default();
+        let mut switches: HashSet<String> = Default::default();
+        let mut i = 0;
+        while i < args.len() {
+            let arg = &args[i];
+            if arg == "--json" {
+                i += 1;
+                continue;
+            }
+            if let Some(name) = arg.strip_prefix("--") {
+                if switch_flags.contains(&name) {
+                    switches.insert(name.to_owned());
+                } else if value_flags.contains(&name) {
+                    let Some(value) = args.get(i + 1) else {
+                        return Err(usage_error(command, &format!("--{name} needs a value")));
+                    };
+                    values
+                        .entry(name.to_owned())
+                        .or_default()
+                        .push(value.clone());
+                    i += 1;
+                } else {
+                    return Err(usage_error(command, &format!("unknown option --{name}")));
+                }
+            } else {
+                words.push(arg.clone());
+            }
+            i += 1;
+        }
+        Ok(Flags {
+            words,
+            values,
+            switches,
+        })
+    }
+
+    fn one(&self, name: &str) -> Option<&str> {
+        self.values
+            .get(name)
+            .and_then(|v| v.last())
+            .map(String::as_str)
+    }
+
+    fn all(&self, name: &str) -> Vec<&str> {
+        self.values
+            .get(name)
+            .map_or(Vec::new(), |v| v.iter().map(String::as_str).collect())
+    }
+
+    fn has(&self, name: &str) -> bool {
+        self.switches.contains(name)
+    }
+}
+
+fn number(flags: &Flags, name: &str, default: usize, command: &str) -> Result<usize, String> {
+    match flags.one(name) {
+        None => Ok(default),
+        Some(text) => text
+            .parse()
+            .map_err(|_| usage_error(command, &format!("--{name} must be a number, got '{text}'"))),
+    }
+}
+
+fn search(args: &[String], json_out: bool) -> Result<(), String> {
+    let flags = Flags::parse(
+        args,
+        &[
+            "type",
+            "ext",
+            "folder",
+            "tag",
+            "collection",
+            "limit",
+            "offset",
+            "sort",
+        ],
+        &["desc", "code"],
+        "search",
+    )?;
+    let request = SearchRequest {
+        text: flags.words.join(" "),
+        kinds: flags.all("type").into_iter().map(str::to_owned).collect(),
+        extensions: flags.all("ext").into_iter().map(str::to_owned).collect(),
+        folder: flags.one("folder").map(str::to_owned),
+        tags: flags.all("tag").into_iter().map(str::to_owned).collect(),
+        collection: flags.one("collection").map(str::to_owned),
+        limit: number(&flags, "limit", 50, "search")?,
+        offset: number(&flags, "offset", 0, "search")?,
+        sort: flags.one("sort").map(str::to_owned),
+        descending: flags.has("desc"),
+        show_code: flags.has("code"),
+    };
+    let snapshot = Snapshot::load()?;
+    let result = tools::search(&snapshot, &request).map_err(|e| usage_error("search", &e))?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&result).unwrap());
+        return Ok(());
+    }
+    for file in &result.files {
+        println!("{}", file.path);
+    }
+    let range = if result.total == 0 {
+        "nothing found".to_owned()
+    } else {
+        format!("showing {} of {}", result.files.len(), result.total)
+    };
+    println!("{range}");
+    if !result.counts.is_empty() {
+        let counts: Vec<String> = result
+            .counts
+            .iter()
+            .map(|(kind, n)| format!("{n} {}", kind.to_lowercase()))
+            .collect();
+        println!("types: {}", counts.join(", "));
+    }
+    if let Some(name) = &result.collection {
+        println!("collection: {name}");
+    }
+    Ok(())
+}
+
+fn show(args: &[String], json_out: bool) -> Result<(), String> {
+    let flags = Flags::parse(args, &[], &[], "show")?;
+    let Some(wanted) = flags.words.first() else {
+        return Err(usage_error("show", "show needs a file path"));
+    };
+    if flags.words.len() > 1 {
+        return Err(usage_error(
+            "show",
+            "show takes one file path; quote paths with spaces",
+        ));
+    }
+    let snapshot = Snapshot::load()?;
+    let info = tools::show(&snapshot, wanted)?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&info).unwrap());
+        return Ok(());
+    }
+    println!("{}", info.path);
+    println!("kind: {}", info.kind);
+    println!(
+        "size: {} ({})",
+        info.size_label,
+        grouped(info.size as usize)
+    );
+    println!("modified: {}", info.modified_label);
+    if !info.exists {
+        println!("state: missing on disk");
+    }
+    println!(
+        "tags: {}",
+        if info.tags.is_empty() {
+            "(none)".into()
+        } else {
+            info.tags.join(", ")
+        }
+    );
+    println!(
+        "collections: {}",
+        if info.collections.is_empty() {
+            "(none)".into()
+        } else {
+            info.collections.join(", ")
+        }
+    );
+    if info.linked.is_empty() {
+        println!("linked files: (none)");
+    } else {
+        println!("linked files:");
+        for link in &info.linked {
+            println!("  {} [{}]", link.path, link.how);
+        }
+    }
+    if info.missing.is_empty() {
+        println!("missing textures or files: (none)");
+    } else {
+        println!("missing textures or files:");
+        for path in &info.missing {
+            println!("  {path}");
+        }
+    }
+    Ok(())
+}
+
+fn preview(args: &[String], json_out: bool) -> Result<(), String> {
+    let flags = Flags::parse(args, &["out"], &[], "preview")?;
+    let Some(wanted) = flags.words.first() else {
+        return Err(usage_error("preview", "preview needs a file path"));
+    };
+    if flags.words.len() > 1 {
+        return Err(usage_error(
+            "preview",
+            "preview takes one file path; quote paths with spaces",
+        ));
+    }
+    let out = flags
+        .one("out")
+        .ok_or_else(|| usage_error("preview", "--out <file.png> is needed to save the preview"))?;
+    let snapshot = Snapshot::load()?;
+    let made = tools::preview(&snapshot, wanted)?;
+    let out_path = Path::new(out);
+    if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    }
+    fs::write(out_path, &made.png)
+        .map_err(|e| format!("cannot write {}: {e}", out_path.display()))?;
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "path": made.path,
+                "image": out_path.display().to_string(),
+                "width": made.width,
+                "height": made.height,
+            }))
+            .unwrap()
+        );
+    } else {
+        println!(
+            "wrote {} ({}x{})",
+            out_path.display(),
+            made.width,
+            made.height
+        );
+    }
+    Ok(())
+}
+
+fn copy(args: &[String], json_out: bool) -> Result<(), String> {
+    let flags = Flags::parse(args, &["to"], &[], "copy")?;
+    let Some(to) = flags.one("to") else {
+        return Err(usage_error("copy", "--to FOLDER is needed"));
+    };
+    if flags.words.is_empty() {
+        return Err(usage_error("copy", "copy needs at least one file path"));
+    }
+    let snapshot = Snapshot::load()?;
+    let message = tools::copy_assets(&snapshot, &flags.words, to)?;
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "files": flags.words,
+                "to": to,
+                "message": message,
+            }))
+            .unwrap()
+        );
+    } else {
+        println!("{message}");
+    }
+    Ok(())
+}
+
+fn send(args: &[String], json_out: bool) -> Result<(), String> {
+    let flags = Flags::parse(args, &["to"], &[], "send")?;
+    if flags.words.is_empty() {
+        return Err(usage_error("send", "send needs at least one file path"));
+    }
+    let to = flags.one("to").unwrap_or("blender");
+    let message = tools::send_assets(&flags.words, to)?;
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "files": flags.words,
+                "to": to,
+                "message": message,
+            }))
+            .unwrap()
+        );
+    } else {
+        println!("{message}");
+    }
+    Ok(())
+}
+
+fn done(json_out: bool, result: Result<(), String>, message: &str) -> Result<(), String> {
+    result?;
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({"ok": true, "message": message}))
+                .unwrap()
+        );
+    } else {
+        println!("{message}");
+    }
+    Ok(())
+}
+
+fn tag(args: &[String], on: bool, json_out: bool) -> Result<(), String> {
+    let command = if on { "tag" } else { "untag" };
+    let flags = Flags::parse(args, &[], &[], command)?;
+    if flags.words.len() < 2 {
+        return Err(usage_error(
+            command,
+            &format!("{command} needs a tag name and at least one file path"),
+        ));
+    }
+    let (name, files) = (&flags.words[0], &flags.words[1..]);
+    let snapshot = Snapshot::load()?;
+    let result = tools::tag(&yoink::indexer::data_dir(), &snapshot, name, files, on);
+    let verb = if on { "Tagged" } else { "Untagged" };
+    done(
+        json_out,
+        result,
+        &format!("{verb} {} file(s) with '{name}'", files.len()),
+    )
+}
+
+fn collect(args: &[String], json_out: bool) -> Result<(), String> {
+    let flags = Flags::parse(args, &[], &["remove"], "collect")?;
+    if flags.words.len() < 2 {
+        return Err(usage_error(
+            "collect",
+            "collect needs a collection name and at least one file path",
+        ));
+    }
+    let (name, files) = (&flags.words[0], &flags.words[1..]);
+    let snapshot = Snapshot::load()?;
+    let (add, remove): (&[String], &[String]) = if flags.has("remove") {
+        (&[], files)
+    } else {
+        (files, &[])
+    };
+    let result = tools::collect(&yoink::indexer::data_dir(), &snapshot, name, add, remove);
+    let message = if flags.has("remove") {
+        format!("Removed {} file(s) from collection '{name}'", files.len())
+    } else {
+        format!("Added {} file(s) to collection '{name}'", files.len())
+    };
+    done(json_out, result, &message)
+}
+
+fn link(args: &[String], on: bool, json_out: bool) -> Result<(), String> {
+    let command = if on { "link" } else { "unlink" };
+    let flags = Flags::parse(args, &[], &[], command)?;
+    if flags.words.len() != 2 {
+        return Err(usage_error(
+            command,
+            &format!("{command} needs two file paths"),
+        ));
+    }
+    let snapshot = Snapshot::load()?;
+    let result = tools::link(
+        &yoink::indexer::data_dir(),
+        &snapshot,
+        &flags.words[0],
+        &flags.words[1],
+        on,
+    );
+    let verb = if on { "Linked" } else { "Unlinked" };
+    done(json_out, result, &format!("{verb} the two files"))
+}
+
+fn lists(args: &[String], json_out: bool) -> Result<(), String> {
+    let _flags = Flags::parse(args, &[], &[], "lists")?;
+    let snapshot = Snapshot::load()?;
+    let info = tools::lists(&snapshot);
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&info).unwrap());
+        return Ok(());
+    }
+    println!("Library folders ({} files):", grouped(info.file_count));
+    if info.roots.is_empty() {
+        println!("  (none)");
+    }
+    for root in &info.roots {
+        let count = info
+            .folders
+            .iter()
+            .find(|f| &f.path == root)
+            .map_or(0, |f| f.files);
+        println!("  {} ({} files)", root, grouped(count as usize));
+        for dir in info
+            .folders
+            .iter()
+            .filter(|d| &d.path != root && d.path.starts_with(&format!("{root}\\")))
+        {
+            let depth = dir.path[root.len() + 1..].matches('\\').count();
+            println!(
+                "{}  {} ({} files)",
+                "  ".repeat(depth + 1),
+                dir.path,
+                grouped(dir.files as usize)
+            );
+        }
+    }
+    println!(
+        "Favourites: {}",
+        if info.favourites.is_empty() {
+            "(none)".to_owned()
+        } else {
+            info.favourites.join(", ")
+        }
+    );
+    println!("Collections:");
+    if info.collections.is_empty() {
+        println!("  (none)");
+    }
+    for c in &info.collections {
+        println!("  {} ({} files, id {})", c.name, c.files.len(), c.id);
+    }
+    println!("Tags:");
+    if info.tags.is_empty() {
+        println!("  (none)");
+    }
+    for t in &info.tags {
+        println!("  {} ({} files)", t.name, t.files.len());
+    }
+    Ok(())
+}

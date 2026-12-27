@@ -1,5 +1,6 @@
 mod classes;
 pub mod export;
+pub mod format;
 pub mod indexer;
 pub mod library;
 pub mod links;
@@ -9,5 +10,6 @@ pub mod store;
 #[cfg(test)]
 mod tests_unreal;
 pub mod thumbs;
+pub mod tools;
 pub mod unreal;
 pub mod viewer;

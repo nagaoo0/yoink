@@ -2,7 +2,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::Arc;
 
-use rusqlite::{Connection, Result, ToSql};
+use std::time::Duration;
+
+use rusqlite::{Connection, OpenFlags, Result, ToSql};
 
 use crate::indexer::{Collection, Links, Lists, Tag};
 use crate::library::File;
@@ -28,8 +30,10 @@ impl Store {
         // if this fails, opening the database reports it
         let _ = std::fs::create_dir_all(data_dir);
         let db = Connection::open(data_dir.join("index.db"))?;
+        db.busy_timeout(Duration::from_secs(5))?;
         db.execute_batch(
-            "create table if not exists roots (path text primary key);
+            "pragma journal_mode = wal;
+             create table if not exists roots (path text primary key);
              create table if not exists files (
                  path text primary key, size integer not null, modified integer not null
              ) without rowid;
@@ -49,6 +53,16 @@ impl Store {
                  a text not null, b text not null, linked integer not null, primary key (a, b)
              ) without rowid;",
         )?;
+        Ok(Store(db))
+    }
+
+    /// opens the index without the right to change it; fails when there is none yet
+    pub fn open_read_only(data_dir: &Path) -> Result<Store> {
+        let db = Connection::open_with_flags(
+            data_dir.join("index.db"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        db.busy_timeout(Duration::from_secs(5))?;
         Ok(Store(db))
     }
 

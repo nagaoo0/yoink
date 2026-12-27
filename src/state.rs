@@ -115,6 +115,7 @@ pub struct State {
     pub thumbs: Option<Thumbs>,
     pub previews: Option<Previews>,
     pub background: Background,
+    agent: Option<crate::agent::AgentLink>,
     updates: Option<Receiver<Update>>,
 }
 
@@ -164,6 +165,7 @@ impl Default for State {
             thumbs: None,
             previews: None,
             background: Background::default(),
+            agent: None,
             updates: None,
         }
     }
@@ -199,6 +201,33 @@ impl State {
                 waker();
             }
         }));
+        if self.settings.agents_on {
+            self.start_agent();
+        }
+    }
+
+    fn start_agent(&mut self) {
+        let (Some(indexer), Some(dir)) = (&self.indexer, &self.data_dir) else {
+            return;
+        };
+        match crate::agent::AgentLink::start(dir, indexer.agent_handle()) {
+            Ok(link) => self.agent = Some(link),
+            Err(e) => {
+                self.error = Some(format!(
+                    "Could not start the listener for coding agents: {e}"
+                ))
+            }
+        }
+    }
+
+    pub fn toggle_agents_setting(&mut self) {
+        self.settings.agents_on = !self.settings.agents_on;
+        self.save_settings();
+        if self.settings.agents_on {
+            self.start_agent();
+        } else {
+            self.agent = None;
+        }
     }
 
     pub fn poll(&mut self, tx: &mut Tx) -> bool {

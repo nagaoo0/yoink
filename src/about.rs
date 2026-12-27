@@ -71,6 +71,7 @@ fn front(s: &State) -> El {
              under the same licence if you pass it on. It comes without any warranty.",
         ))
         .child(row().child(crate::intro::toggle(s)))
+        .child(row().child(crate::agent::toggle(s)))
 }
 
 fn long_text(page: Page) -> El {

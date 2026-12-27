@@ -17,6 +17,8 @@ pub struct Stage {
     folder: PathBuf,
     /// per source its copy, under the same file name
     pub files: Vec<PathBuf>,
+    /// every copied file as (original, copy)
+    entries: Vec<(PathBuf, PathBuf)>,
 }
 
 impl Stage {
@@ -37,7 +39,11 @@ impl Stage {
             .map(|(from, _)| fs::metadata(from).map_or(0, |m| m.len()))
             .sum();
         fs::create_dir_all(&folder).map_err(|e| format!("Cannot make a temp folder: {e}"))?;
-        let stage = Stage { folder, files };
+        let stage = Stage {
+            folder,
+            files,
+            entries: copies.clone(),
+        };
         let done = free_space(&stage.folder)
             .filter(|free| *free < needed)
             .map_or(Ok(()), |free| {
@@ -59,6 +65,14 @@ impl Stage {
 
     pub fn remove(self) {
         let _ = fs::remove_dir_all(self.folder);
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.folder
+    }
+
+    pub fn entries(&self) -> &[(PathBuf, PathBuf)] {
+        &self.entries
     }
 }
 

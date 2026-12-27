@@ -733,6 +733,105 @@ pub fn copy_to(
     }
 }
 
+/// true if `folder` is a root or below one, also when the folder does not exist yet
+fn library_contains(folder: &Path, roots: &[PathBuf]) -> io::Result<bool> {
+    let written = std::path::absolute(folder)?;
+    let mut existing = folder.to_path_buf();
+    let mut missing = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            break;
+        };
+        missing.push(name.to_os_string());
+        if !existing.pop() {
+            break;
+        }
+    }
+    let mut real = fs::canonicalize(&existing).unwrap_or(existing);
+    for part in missing.iter().rev() {
+        real.push(part);
+    }
+    Ok(roots.iter().any(|root| {
+        let real_root = fs::canonicalize(root).unwrap_or_else(|_| root.clone());
+        parts(&real).starts_with(&parts(&real_root)) || parts(&written).starts_with(&parts(root))
+    }))
+}
+
+/// copies files and the textures they name into a folder outside the library,
+/// keeping their places so models still find their textures. never replaces a file
+pub fn copy_with_textures(
+    folder: &Path,
+    files: &[PathBuf],
+    library_roots: &[PathBuf],
+) -> Result<String, String> {
+    if files.is_empty() {
+        return Err("Select a file first".into());
+    }
+    match library_contains(folder, library_roots) {
+        Ok(false) => {}
+        Ok(true) => {
+            return Err(
+                "That folder is in your library, which Yoink never changes. Choose a folder outside it."
+                    .into(),
+            );
+        }
+        Err(e) => return Err(format!("Cannot use {}: {e}", folder.display())),
+    }
+    for file in files {
+        if !file.is_file() {
+            return Err(format!("{} is missing on disk", name_of(file)));
+        }
+    }
+    let stage = Stage::make(files)?;
+    let (mut copied, mut skipped) = (0usize, 0usize);
+    let mut failed = Vec::new();
+    for (source, staged) in stage.entries() {
+        let relative = staged
+            .strip_prefix(stage.root())
+            .ok()
+            .map(|p| p.components().skip(1).collect::<PathBuf>());
+        let Some(relative) = relative else {
+            failed.push(name_of(source));
+            continue;
+        };
+        if relative
+            .components()
+            .any(|c| !matches!(c, std::path::Component::Normal(_)))
+        {
+            failed.push(name_of(source));
+            continue;
+        }
+        let target = folder.join(&relative);
+        let done = (|| -> io::Result<bool> {
+            fs::create_dir_all(target.parent().unwrap_or(folder))?;
+            let mut from = File::open(staged)?;
+            match copy_new(&mut from, &target) {
+                Ok(()) => Ok(true),
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(false),
+                Err(e) => Err(e),
+            }
+        })();
+        match done {
+            Ok(true) => copied += 1,
+            Ok(false) => skipped += 1,
+            Err(e) => failed.push(format!("{} ({e})", name_of(source))),
+        }
+    }
+    stage.remove();
+    let mut message = format!("{} copied to {}", files_text(copied), name_of(folder));
+    if skipped > 0 {
+        message += &format!(", {skipped} already there and left alone");
+    }
+    if !failed.is_empty() {
+        message += &format!(". Failed: {}", failed.join(", "));
+    }
+    if copied == 0 && !failed.is_empty() {
+        Err(message)
+    } else {
+        Ok(message)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

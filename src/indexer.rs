@@ -105,7 +105,59 @@ enum Msg {
     Untag(String, Vec<String>),
     Link(String, String, bool),
     Rescan(String),
+    Agent(AgentCmd, Reply),
     Stop,
+}
+
+type Reply = Sender<Result<(), String>>;
+
+enum AgentCmd {
+    Tag(String, Vec<String>),
+    Untag(String, Vec<String>),
+    Collect {
+        name: String,
+        add: Vec<String>,
+        remove: Vec<String>,
+    },
+    Link(String, String, bool),
+}
+
+/// changes from outside the window, each answered once the change is saved
+#[derive(Clone)]
+pub struct AgentHandle {
+    tx: Sender<Msg>,
+}
+
+impl AgentHandle {
+    fn ask(&self, cmd: AgentCmd) -> Result<(), String> {
+        let (reply, answer) = mpsc::channel();
+        self.tx
+            .send(Msg::Agent(cmd, reply))
+            .map_err(|_| "Yoink is not running".to_owned())?;
+        answer
+            .recv_timeout(Duration::from_secs(15))
+            .map_err(|_| "Yoink did not answer in time".to_owned())?
+    }
+
+    pub fn tag(&self, name: &str, files: Vec<String>) -> Result<(), String> {
+        self.ask(AgentCmd::Tag(name.to_owned(), files))
+    }
+
+    pub fn untag(&self, name: &str, files: Vec<String>) -> Result<(), String> {
+        self.ask(AgentCmd::Untag(name.to_owned(), files))
+    }
+
+    pub fn collect(&self, name: &str, add: Vec<String>, remove: Vec<String>) -> Result<(), String> {
+        self.ask(AgentCmd::Collect {
+            name: name.to_owned(),
+            add,
+            remove,
+        })
+    }
+
+    pub fn link(&self, a: &str, b: &str, on: bool) -> Result<(), String> {
+        self.ask(AgentCmd::Link(a.to_owned(), b.to_owned(), on))
+    }
 }
 
 /// dropping it saves what was sent so far and stops the background threads
@@ -186,6 +238,12 @@ impl Indexer {
 
     fn send(&self, msg: Msg) {
         let _ = self.tx.send(msg);
+    }
+
+    pub fn agent_handle(&self) -> AgentHandle {
+        AgentHandle {
+            tx: self.tx.clone(),
+        }
     }
 
     pub fn add_folder(&self, path: PathBuf) {
@@ -344,14 +402,32 @@ impl Worker {
                 Ok(Msg::Remove(path)) => self.remove(&path),
                 Ok(Msg::Rescan(root)) => self.rescan(root),
                 Ok(Msg::Favourite(folder, on)) => self.set_favourite(folder, on),
-                Ok(Msg::Create(name, files)) => self.create_collection(&name, files),
-                Ok(Msg::Rename(id, name)) => self.rename_collection(id, &name),
+                Ok(Msg::Create(name, files)) => {
+                    let _ = self.create_collection(&name, files);
+                }
+                Ok(Msg::Rename(id, name)) => {
+                    let _ = self.rename_collection(id, &name);
+                }
                 Ok(Msg::Delete(id)) => self.delete_collection(id),
-                Ok(Msg::AddFiles(id, files)) => self.add_files(id, files),
-                Ok(Msg::RemoveFiles(id, files)) => self.remove_files(id, &files),
-                Ok(Msg::Tag(name, files)) => self.tag(&name, files),
-                Ok(Msg::Untag(name, files)) => self.untag(&name, &files),
-                Ok(Msg::Link(a, b, linked)) => self.set_link(&a, &b, linked),
+                Ok(Msg::AddFiles(id, files)) => {
+                    let _ = self.add_files(id, files);
+                }
+                Ok(Msg::RemoveFiles(id, files)) => {
+                    let _ = self.remove_files(id, &files);
+                }
+                Ok(Msg::Tag(name, files)) => {
+                    let _ = self.tag(&name, files);
+                }
+                Ok(Msg::Untag(name, files)) => {
+                    let _ = self.untag(&name, &files);
+                }
+                Ok(Msg::Link(a, b, linked)) => {
+                    let _ = self.set_link(&a, &b, linked);
+                }
+                Ok(Msg::Agent(cmd, reply)) => {
+                    let result = self.agent(cmd);
+                    let _ = reply.send(result);
+                }
                 Ok(Msg::Watch(root, event)) => {
                     self.collect(root, event, &mut pending);
                     deadline.get_or_insert_with(|| Instant::now() + BATCH);
@@ -446,13 +522,20 @@ impl Worker {
     }
 
     /// writes one change of the lists and publishes the result
-    fn save_lists(&mut self, write: impl FnOnce(&mut Store) -> rusqlite::Result<()>) {
-        match self.store.as_mut().map(write) {
-            Some(Ok(())) => {}
-            Some(Err(e)) => self.error(format!("Can't save: {e}")),
-            None => self.error("Not saved, the index could not be opened".into()),
+    fn save_lists(
+        &mut self,
+        write: impl FnOnce(&mut Store) -> rusqlite::Result<()>,
+    ) -> Result<(), String> {
+        let result = match self.store.as_mut().map(write) {
+            Some(Ok(())) => Ok(()),
+            Some(Err(e)) => Err(format!("Can't save: {e}")),
+            None => Err("Not saved, the index could not be opened".into()),
+        };
+        if let Err(e) = &result {
+            self.error(e.clone());
         }
         self.publish_lists();
+        result
     }
 
     fn set_favourite(&mut self, folder: String, on: bool) {
@@ -463,23 +546,57 @@ impl Worker {
             }
             _ => return,
         }
-        self.save_lists(|store| store.set_favourite(&folder, on));
+        let _ = self.save_lists(|store| store.set_favourite(&folder, on));
     }
 
     /// the trimmed name, if no other collection than `id` has it
-    fn free_name(&self, name: &str, id: Option<i64>) -> Option<String> {
+    fn free_name(&self, name: &str, id: Option<i64>) -> Result<String, String> {
         let name = name.trim();
         if name.is_empty() {
-            self.error("A collection needs a name".into());
-            return None;
+            return Err("A collection needs a name".into());
         }
         let lower = name.to_lowercase();
         let taken = |c: &Collection| Some(c.id) != id && c.name.to_lowercase() == lower;
         if self.lists.collections.iter().any(taken) {
-            self.error(format!("There is already a collection called {name}"));
-            return None;
+            return Err(format!("There is already a collection called {name}"));
         }
-        Some(name.to_owned())
+        Ok(name.to_owned())
+    }
+
+    fn agent(&mut self, cmd: AgentCmd) -> Result<(), String> {
+        match cmd {
+            AgentCmd::Tag(name, files) => self.tag(&name, files),
+            AgentCmd::Untag(name, files) => self.untag(&name, &files),
+            AgentCmd::Collect { name, add, remove } => self.collect_files(&name, add, remove),
+            AgentCmd::Link(a, b, on) => self.set_link(&a, &b, on),
+        }
+    }
+
+    fn collect_files(
+        &mut self,
+        name: &str,
+        add: Vec<String>,
+        remove: Vec<String>,
+    ) -> Result<(), String> {
+        let found = self
+            .lists
+            .collections
+            .iter()
+            .find(|c| c.name.eq_ignore_ascii_case(name.trim()))
+            .map(|c| c.id);
+        match found {
+            None if add.is_empty() => Err(format!("no collection named '{}'", name.trim())),
+            None => self.create_collection(name, add),
+            Some(id) => {
+                if !add.is_empty() {
+                    self.add_files(id, add)?;
+                }
+                if !remove.is_empty() {
+                    self.remove_files(id, &remove)?;
+                }
+                Ok(())
+            }
+        }
     }
 
     fn sort_lists(&mut self) {
@@ -495,9 +612,13 @@ impl Worker {
         self.lists.collections.iter_mut().find(|c| c.id == id)
     }
 
-    fn create_collection(&mut self, name: &str, files: Vec<String>) {
-        let Some(name) = self.free_name(name, None) else {
-            return;
+    fn create_collection(&mut self, name: &str, files: Vec<String>) -> Result<(), String> {
+        let name = match self.free_name(name, None) {
+            Ok(name) => name,
+            Err(e) => {
+                self.error(e.clone());
+                return Err(e);
+            }
         };
         let id = self.next_id;
         self.next_id += 1;
@@ -510,43 +631,47 @@ impl Worker {
         let files = collection.files.clone();
         self.lists.collections.push(collection);
         self.sort_lists();
-        self.save_lists(|store| store.create_collection(id, &name, &files));
+        self.save_lists(|store| store.create_collection(id, &name, &files))
     }
 
-    fn rename_collection(&mut self, id: i64, name: &str) {
-        let Some(name) = self.free_name(name, Some(id)) else {
-            return;
+    fn rename_collection(&mut self, id: i64, name: &str) -> Result<(), String> {
+        let name = match self.free_name(name, Some(id)) {
+            Ok(name) => name,
+            Err(e) => {
+                self.error(e.clone());
+                return Err(e);
+            }
         };
         let Some(collection) = self.collection(id) else {
-            return;
+            return Err(format!("no collection with id {id}"));
         };
         collection.name.clone_from(&name);
         self.sort_lists();
-        self.save_lists(|store| store.rename_collection(id, &name));
+        self.save_lists(|store| store.rename_collection(id, &name))
     }
 
     fn delete_collection(&mut self, id: i64) {
         self.lists.collections.retain(|c| c.id != id);
-        self.save_lists(|store| store.delete_collection(id));
+        let _ = self.save_lists(|store| store.delete_collection(id));
     }
 
-    fn add_files(&mut self, id: i64, files: Vec<String>) {
+    fn add_files(&mut self, id: i64, files: Vec<String>) -> Result<(), String> {
         let Some(collection) = self.collection(id) else {
-            return;
+            return Err(format!("no collection with id {id}"));
         };
         Arc::make_mut(&mut collection.files).extend(files.iter().cloned());
-        self.save_lists(|store| store.add_members(id, &files));
+        self.save_lists(|store| store.add_members(id, &files))
     }
 
-    fn remove_files(&mut self, id: i64, files: &[String]) {
+    fn remove_files(&mut self, id: i64, files: &[String]) -> Result<(), String> {
         let Some(collection) = self.collection(id) else {
-            return;
+            return Err(format!("no collection with id {id}"));
         };
         let members = Arc::make_mut(&mut collection.files);
         for file in files {
             members.remove(file);
         }
-        self.save_lists(|store| store.remove_members(id, files));
+        self.save_lists(|store| store.remove_members(id, files))
     }
 
     /// where the tag with this name is, ignoring case
@@ -556,13 +681,13 @@ impl Worker {
         tags.iter().position(|t| t.name.to_lowercase() == lower)
     }
 
-    fn tag(&mut self, name: &str, files: Vec<String>) {
+    fn tag(&mut self, name: &str, files: Vec<String>) -> Result<(), String> {
         let name = name.trim();
         if name.is_empty() {
-            return self.error("A tag needs a name".into());
+            return Err("A tag needs a name".into());
         }
         if files.is_empty() {
-            return;
+            return Err("no files given".into());
         }
         let i = self.find_tag(name).unwrap_or_else(|| {
             self.lists.tags.push(Tag {
@@ -575,12 +700,12 @@ impl Worker {
         let name = tag.name.clone();
         Arc::make_mut(&mut tag.files).extend(files.iter().cloned());
         self.sort_lists();
-        self.save_lists(|store| store.tag(&name, &files));
+        self.save_lists(|store| store.tag(&name, &files))
     }
 
-    fn untag(&mut self, name: &str, files: &[String]) {
+    fn untag(&mut self, name: &str, files: &[String]) -> Result<(), String> {
         let Some(i) = self.find_tag(name.trim()) else {
-            return;
+            return Err(format!("no tag named '{}'", name.trim()));
         };
         let tag = &mut self.lists.tags[i];
         let name = tag.name.clone();
@@ -591,15 +716,15 @@ impl Worker {
         if members.is_empty() {
             self.lists.tags.remove(i);
         }
-        self.save_lists(|store| store.untag(&name, files));
+        self.save_lists(|store| store.untag(&name, files))
     }
 
-    fn set_link(&mut self, a: &str, b: &str, linked: bool) {
+    fn set_link(&mut self, a: &str, b: &str, linked: bool) -> Result<(), String> {
         if a == b {
-            return;
+            return Err("cannot link a file to itself".into());
         }
         Arc::make_mut(&mut self.lists.links).set(a, b, linked);
-        self.save_lists(|store| store.set_link(a, b, linked));
+        self.save_lists(|store| store.set_link(a, b, linked))
     }
 
     /// gives every entry of the lists that `moved` has a new path for that path,
@@ -664,7 +789,7 @@ impl Worker {
 
     fn save_moved(&mut self) {
         let lists = self.lists.clone();
-        self.save_lists(|store| store.rewrite_lists(&lists));
+        let _ = self.save_lists(|store| store.rewrite_lists(&lists));
     }
 
     fn watch(&self, root: &str) -> notify::Result<RecommendedWatcher> {

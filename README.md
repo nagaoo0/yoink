@@ -62,6 +62,22 @@ To run the tests:
 cargo test
 ```
 
+## Coding agents and the command line
+
+The build also makes `yoink-cli.exe`, a command line tool for the same library. It works whether Yoink is open or closed:
+
+```
+yoink-cli search "rusty metal" --type texture --limit 10
+yoink-cli show "D:\Library\Props\barrel.fbx"
+yoink-cli preview "D:\Library\Props\barrel.fbx" --out barrel.png
+yoink-cli lists
+yoink-cli copy "D:\Library\Props\barrel.fbx" --to D:\MyGame\Import
+```
+
+Add `--json` to any command for output a script can read. `yoink-cli mcp` runs the same read actions (`search`, `show`, `preview`, `lists`) and the `copy`, `send`, `tag`, `untag`, `collect`, `link` and `unlink` actions as an MCP server over stdio for coding agents.
+
+Changing tags, collections and links, and sending to Blender or Unreal, needs Yoink running with "Let coding agents make changes" turned on in the About panel, which opens a listener on this PC only. Agents cannot delete files, and copies never replace existing files.
+
 ## Your files
 
 Yoink reads your files to index them and to make thumbnails. It does not move, rename, edit or delete the files in your folders.

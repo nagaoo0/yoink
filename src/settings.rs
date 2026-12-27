@@ -25,6 +25,8 @@ pub struct Settings {
     pub intro_off: bool,
     /// the line about the tray has been shown
     pub told_about_tray: bool,
+    /// coding agents may change tags, collections and links through the local listener
+    pub agents_on: bool,
 }
 
 fn file(data_dir: &Path) -> PathBuf {
