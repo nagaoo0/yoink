@@ -93,15 +93,17 @@ Changing tags, collections and links, moving files, and copying into the library
 
 ![Yoink local AI tagging settings and tag plan preview](assets/readme-ai-tagging.png)
 
-`scripts/tag_library.py` (Python 3.10 or newer, standard library only) asks a local model served by [Ollama](https://ollama.com) for tags and then applies them in batches through `yoink-cli`. There is no API key and no per-file cost; pictures are not sent, only each file's path, folder, type and the names of its linked files.
+`scripts/tag_library.py` (Python 3.10 or newer, standard library only) asks a local model served by [Ollama](https://ollama.com) or [LM Studio](https://lmstudio.ai) for tags and then applies them in batches through `yoink-cli`. There is no API key and no per-file cost; only each file's path, folder, type and the names of its linked files are sent, and a preview picture only when a vision model is set.
 
-The model, the rules and the vocabulary are set in Yoink's **Settings** window (top bar):
+The server, the model, the rules and the vocabulary are set in Yoink's **Settings** window (top bar):
 
-- **Local AI**: the Ollama address, the model, an optional *Vision model*, and *Test connection*, which asks Ollama which models it has and lets you pick one of them for either model field.
+- **Local AI**: the server (*Ollama* or *LM Studio*), its address, the model, an optional *Vision model*, and *Test connection*, which asks the server which models it has and lets you pick one of them for either model field. With *LM Studio* the address starts as `http://127.0.0.1:1234`; start LM Studio's local server in its Developer tab (or run `lms server start`) and the models are LM Studio's ids, like `qwen/qwen3-8b`. An address pasted with `/v1` on the end is taken as it is.
 - **Tagging rules**: the instructions sent to the model with every file (`{max_tags}` becomes the number of tags picked below), how many tags a file may get, and whether files that already have tags are looked at too (only new tags are added).
 - **Vocabulary**: one tag per line, optionally `wood = wooden, timber` to list other words that mean the same. The model may only answer with tags from this list, so it cannot invent tags or spellings.
 
-*Save* writes `tagging.json` in `%LOCALAPPDATA%\Yoink` beside the index. The script reads it automatically (including `YOINK_DATA` when set), so flags are only needed to override a setting for one run. A fresh install starts from `scripts/tag_rules.txt` and `scripts/tag_vocab.txt`.
+*Save* writes `tagging.json` in `%LOCALAPPDATA%\Yoink` beside the index. The script reads it automatically (including `YOINK_DATA` when set), so flags are only needed to override a setting for one run: `--provider lmstudio`, `--host`, `--model` and `--vision-model` override the server for that run. A fresh install starts from `scripts/tag_rules.txt` and `scripts/tag_vocab.txt`, with Ollama at `http://127.0.0.1:11434`.
+
+The script speaks to Ollama's `/api/chat` (with `format` set to the tag schema) and to LM Studio's OpenAI-compatible `/v1/chat/completions` (with `response_format` as a JSON schema); LM Studio answers the same structured tag list, and pictures are sent as `image_url` data URLs. `--keep-alive` and `--think` apply to Ollama only.
 
 Pictures are only sent when a **Vision model** is set (for example `ollama pull gemma3:4b`, then pick it under *Installed models, click one for the vision model*). The script first tags by names; then, only for files that are still untagged or have generic names like `IMG_0042.png`, `mesh_01.fbx` or `untitled`, it has `yoink-cli preview` make the thumbnail and sends that picture to the vision model with the same vocabulary. Vision tags come first, then any extra tags from the names pass, up to the limit. Files Yoink has no thumbnail for are skipped and counted. `--vision-all` looks at every file that has a preview, `--no-vision` skips pictures for one run, and `--vision-model NAME` overrides the setting. Answers from the two models are cached separately, so adding or changing the vision model does not repeat the names pass.
 

@@ -9,7 +9,7 @@ use std::time::Duration;
 use rune::{El, ScrollSpec, TextEdit, col, icon, row, spacer, text};
 use rune_kit::glyphs::{CHECK, WARNING};
 use rune_kit::{Slider, TextArea, TextInput};
-use yoink::tagging::{Tagging, installed_models, parse_vocab, same_model};
+use yoink::tagging::{Provider, Tagging, installed_models, parse_vocab, same_model};
 
 use crate::state::State;
 use crate::theme;
@@ -19,6 +19,7 @@ use crate::widgets::{button, filled_button, hline};
 pub struct TagSettings {
     /// the saved settings, so what the window does not show is kept on save
     base: Tagging,
+    pub provider: Provider,
     pub host: TextEdit,
     pub model: TextEdit,
     /// empty turns the vision pass off
@@ -54,6 +55,7 @@ impl TagSettings {
     fn from_config(config: &Tagging) -> TagSettings {
         TagSettings {
             base: config.clone(),
+            provider: config.ai.provider,
             host: TextEdit::new(config.ai.host.clone()),
             model: TextEdit::new(config.ai.model.clone()),
             vision: TextEdit::new(config.ai.vision_model.clone()),
@@ -78,6 +80,7 @@ impl TagSettings {
 
     fn to_config(&self) -> Tagging {
         let mut config = self.base.clone();
+        config.ai.provider = self.provider;
         config.ai.host = self.host.text.clone();
         config.ai.model = self.model.text.clone();
         config.ai.vision_model = self.vision.text.clone();
@@ -197,19 +200,20 @@ impl State {
         }
     }
 
-    /// asks the Ollama at the address in the field which models it has, off the UI thread
+    /// asks the server at the address in the field (Ollama or LM Studio) which models it has, off the UI thread
     pub fn test_ai_connection(&mut self) {
         let Some(draft) = self.tag_settings.as_mut() else {
             return;
         };
         let host = draft.host.text.trim().trim_end_matches('/').to_owned();
+        let provider = draft.provider;
         let (tx, rx) = mpsc::channel();
         draft.error = None;
         draft.probe = Some(Probe::Checking);
         draft.rx = Some(rx);
         let waker = self.waker.clone();
         std::thread::spawn(move || {
-            let result = installed_models(&host, Duration::from_secs(5));
+            let result = installed_models(provider, &host, Duration::from_secs(5));
             let _ = tx.send(result);
             if let Some(wake) = waker {
                 wake();
@@ -257,6 +261,25 @@ impl State {
         if let Some(draft) = self.tag_settings.as_mut() {
             draft.error = None;
         }
+    }
+
+    /// switches between Ollama and LM Studio; an address still on the other one's default follows
+    pub fn set_ai_provider(&mut self, provider: Provider) {
+        let Some(draft) = self.tag_settings.as_mut() else {
+            return;
+        };
+        if draft.provider == provider {
+            return;
+        }
+        let host = draft.host.text.trim().trim_end_matches('/').to_owned();
+        if host.is_empty() || host.eq_ignore_ascii_case(draft.provider.default_host()) {
+            draft.host = TextEdit::new(provider.default_host());
+        }
+        draft.provider = provider;
+        draft.error = None;
+        draft.probe = None;
+        draft.models.clear();
+        draft.rx = None;
     }
 
     pub fn use_tag_model(&mut self, model: &str) {
@@ -310,25 +333,42 @@ fn label(words: &str) -> El {
         .color(theme::text_dim())
 }
 
+/// how to get a model the server does not list yet
+fn missing_hint(provider: Provider, model: &str) -> String {
+    match provider {
+        Provider::Ollama => format!("Pull it with: ollama pull {model}"),
+        Provider::LmStudio => "Download it in LM Studio, then start its local server.".to_owned(),
+    }
+}
+
 fn status_line(draft: &TagSettings) -> Option<El> {
+    let provider = draft.provider;
     let line = match draft.probe.as_ref()? {
         Probe::Checking => row().key("ai-status").w_full().child(
-            text(format!("Checking {}...", draft.host.text.trim()))
-                .font(theme::CAPTION)
-                .color(theme::text_dim()),
+            text(format!(
+                "Checking {} at {}...",
+                provider.label(),
+                draft.host.text.trim()
+            ))
+            .font(theme::CAPTION)
+            .color(theme::text_dim()),
         ),
         Probe::Done(Ok(models)) => {
             let wanted = draft.model.text.trim().to_owned();
             let installed = models.iter().any(|m| same_model(m, &wanted));
             let words = if models.is_empty() {
                 format!(
-                    "Connected to Ollama, but it has no models yet. Pull one with: ollama pull {wanted}"
+                    "Connected to {}, but it lists no models yet. {}",
+                    provider.label(),
+                    missing_hint(provider, &wanted)
                 )
             } else if wanted.is_empty() || installed {
-                format!("Connected. {wanted} is installed.")
+                format!("Connected. {wanted} is available.")
             } else {
                 format!(
-                    "Connected, but {wanted} is not installed. Pull it with: ollama pull {wanted}"
+                    "Connected to {}, but {wanted} is not in its list. {}",
+                    provider.label(),
+                    missing_hint(provider, &wanted)
                 )
             };
             row()
@@ -478,8 +518,8 @@ pub fn overlay(s: &State) -> Option<El> {
     let kit = theme::kit();
 
     let host = TextInput::new(&draft.host)
-        .placeholder("http://127.0.0.1:11434")
-        .label("Ollama address")
+        .placeholder(draft.provider.default_host())
+        .label("Server address")
         .width(None)
         .reveal_caret_on_focus(true)
         .on_edit(|s: &mut State| &mut s.tag_settings.as_mut().unwrap().host)
@@ -619,19 +659,43 @@ pub fn overlay(s: &State) -> Option<El> {
     .on_press(State::toggle_include_tagged);
 
     // ---- local AI
+    let mut provider_picker = row()
+        .key("ai-provider")
+        .role("radiogroup")
+        .label("Local AI server")
+        .w_full()
+        .gap(theme::GAP_TIGHT)
+        .center_y()
+        .child(label("Server:").key("ai-provider-label"));
+    for provider in Provider::ALL {
+        let on = provider == draft.provider;
+        provider_picker = provider_picker.child(
+            button(format!("provider-{}", provider.key()), provider.label())
+                .role("radio")
+                .checked(on)
+                .fill(if on { theme::hover() } else { theme::control() })
+                .child(
+                    text(provider.label())
+                        .font(theme::LABEL)
+                        .color(theme::text()),
+                )
+                .on_press(move |s: &mut State| s.set_ai_provider(provider)),
+        );
+    }
     let mut ai = col()
         .w_full()
         .gap(theme::GAP)
         .child(heading("Local AI").key("ai-heading"))
         .child(
             caption(
-                "Tagging runs in scripts/tag_library.py with a local model served by Ollama. \
-                 Yoink saves these settings for it in tagging.json. Nothing is sent to a paid \
-                 service; the model runs on this PC.",
+                "Tagging runs in scripts/tag_library.py with a local model served by Ollama or \
+                 LM Studio. Yoink saves these settings for it in tagging.json. Nothing is sent \
+                 to a paid service; the model runs on this PC.",
             )
             .key("ai-help"),
         )
-        .child(label("Ollama address").key("ai-host-label"))
+        .child(provider_picker)
+        .child(label("Server address").key("ai-host-label"))
         .child(host)
         .child(label("Model").key("ai-model-label"))
         .child(model)
@@ -655,7 +719,7 @@ pub fn overlay(s: &State) -> Option<El> {
                     filled_button("ai-test", "Test connection").on_press(State::test_ai_connection),
                 )
                 .child(
-                    text("Asks Ollama which models it has.")
+                    text("Asks the server which models it has.")
                         .font(theme::CAPTION)
                         .color(theme::text_dim()),
                 ),

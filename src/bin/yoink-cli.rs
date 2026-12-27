@@ -62,7 +62,7 @@ fn usage() -> String {
        show PATH\n\
        preview PATH --out FILE.png\n\
        lists\n\
-       export [--links]\n\
+       export [--links] [--folder PATH]\n\
        copy PATH... --to FOLDER\n\
        send PATH... [--to blender|unreal]\n\
        tag NAME PATH...\n\
@@ -575,11 +575,11 @@ fn undo(args: &[String], json_out: bool) -> Result<(), String> {
 }
 
 fn export(args: &[String], json_out: bool) -> Result<(), String> {
-    let flags = Flags::parse(args, &[], &["links"], "export")?;
+    let flags = Flags::parse(args, &["folder"], &["links"], "export")?;
     let snapshot = Snapshot::load()?;
     let stdout = std::io::stdout();
     let mut out = std::io::BufWriter::new(stdout.lock());
-    let summary = tools::export(&snapshot, flags.has("links"), &mut out)?;
+    let summary = tools::export(&snapshot, flags.has("links"), flags.one("folder"), &mut out)?;
     drop(out);
     if !json_out {
         eprintln!(

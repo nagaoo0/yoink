@@ -396,6 +396,7 @@ fn root_of<'a, 'b>(roots: &'a [String], path: &'b str) -> (&'a str, &'b str) {
 pub fn export(
     snapshot: &Snapshot,
     with_links: bool,
+    folder: Option<&str>,
     out: &mut impl Write,
 ) -> Result<ExportSummary, String> {
     let Snapshot { library, lists } = snapshot;
@@ -405,12 +406,25 @@ pub fn export(
             tags_of.entry(path.as_str()).or_default().push(&tag.name);
         }
     }
+    // only files below this folder, when one was given
+    let folder = folder
+        .map(|f| f.trim().trim_end_matches(['\\', '/']).replace('/', "\\"))
+        .filter(|f| !f.is_empty());
+    let below = |path: &str| match &folder {
+        None => true,
+        Some(folder) => {
+            path.len() > folder.len()
+                && path.is_char_boundary(folder.len())
+                && path.as_bytes()[folder.len()] == b'\\'
+                && path[..folder.len()].eq_ignore_ascii_case(folder)
+        }
+    };
     let mut summary = ExportSummary {
         files: 0,
         tagged: 0,
     };
     for file in &library.files {
-        if !Path::new(&file.path).is_file() {
+        if !below(&file.path) || !Path::new(&file.path).is_file() {
             continue;
         }
         let (root, relative) = root_of(&library.roots, &file.path);

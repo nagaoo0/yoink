@@ -315,6 +315,32 @@ fn export_streams_every_asset_as_json_lines() {
         "{found:?}"
     );
 
+    // --folder keeps only the files below it, in any spelling of the path
+    let props = fixture.library.join("Props");
+    let output = fixture.run(&[
+        "export",
+        "--folder",
+        &format!("{}/", props.to_string_lossy().replace('\\', "/")),
+        "--json",
+    ]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let names: Vec<String> = json_lines(&output)
+        .iter()
+        .map(|entry| entry["name"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(names, ["barrel.mtl", "barrel.obj", "rock.png", "wood.png"]);
+    let output = fixture.run(&[
+        "export",
+        "--folder",
+        &props.to_string_lossy().replace("Props", "props"),
+    ]);
+    assert!(output.status.success());
+    assert_eq!(json_lines(&output).len(), 4);
+
     // a deleted file is no longer exported
     fs::remove_file(&fixture.rock).unwrap();
     let after = fixture.run(&["export"]);

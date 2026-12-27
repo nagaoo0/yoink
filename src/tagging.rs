@@ -9,20 +9,72 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 pub const FILE: &str = "tagging.json";
-pub const DEFAULT_HOST: &str = "http://127.0.0.1:11434";
+pub const OLLAMA_HOST: &str = "http://127.0.0.1:11434";
+pub const LMSTUDIO_HOST: &str = "http://127.0.0.1:1234";
+/// Ollama's address, for callers that do not name a provider
+pub const DEFAULT_HOST: &str = OLLAMA_HOST;
 pub const DEFAULT_MODEL: &str = "qwen3:8b";
 /// the instructions sent to the model; `{max_tags}` is replaced by the limit
 pub const DEFAULT_RULES: &str = include_str!("../scripts/tag_rules.txt");
 /// one tag per line, optionally `tag = alias, alias`
 pub const DEFAULT_VOCAB: &str = include_str!("../scripts/tag_vocab.txt");
 
+/// the local program serving the models
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Provider {
+    #[default]
+    Ollama,
+    #[serde(rename = "lmstudio", alias = "lm-studio", alias = "lm studio")]
+    LmStudio,
+}
+
+impl Provider {
+    pub const ALL: [Provider; 2] = [Provider::Ollama, Provider::LmStudio];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Provider::Ollama => "Ollama",
+            Provider::LmStudio => "LM Studio",
+        }
+    }
+
+    /// as it is written in tagging.json and passed on the command line
+    pub fn key(self) -> &'static str {
+        match self {
+            Provider::Ollama => "ollama",
+            Provider::LmStudio => "lmstudio",
+        }
+    }
+
+    pub fn default_host(self) -> &'static str {
+        match self {
+            Provider::Ollama => OLLAMA_HOST,
+            Provider::LmStudio => LMSTUDIO_HOST,
+        }
+    }
+
+    /// what to tell someone whose check could not reach the program
+    pub fn not_running(self) -> &'static str {
+        match self {
+            Provider::Ollama => "Is Ollama running?",
+            Provider::LmStudio => {
+                "Is LM Studio's local server running? Start it in LM Studio's Developer tab."
+            }
+        }
+    }
+}
+
 /// the local model service the tagging script talks to
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Ai {
+    pub provider: Provider,
     pub host: String,
     /// the model tag, as `ollama list` shows it
     pub model: String,
+    /// a small vision model that looks at previews of files whose names say little; empty is off
+    pub vision_model: String,
     /// requests sent at once
     pub concurrency: u32,
     /// seconds to wait for one answer
@@ -36,8 +88,10 @@ pub struct Ai {
 impl Default for Ai {
     fn default() -> Ai {
         Ai {
+            provider: Provider::Ollama,
             host: DEFAULT_HOST.into(),
             model: DEFAULT_MODEL.into(),
+            vision_model: String::new(),
             concurrency: 2,
             timeout: 300,
             keep_alive: "30m".into(),
@@ -171,10 +225,26 @@ impl Tagging {
 
     /// checks and tidies what was typed; the error is meant for the person at the window
     pub fn tidy(&mut self) -> Result<(), String> {
-        self.ai.host = self.ai.host.trim().trim_end_matches('/').to_owned();
-        if self.ai.host.is_empty() {
-            self.ai.host = DEFAULT_HOST.into();
+        let provider = self.ai.provider;
+        let other = if provider == Provider::Ollama {
+            Provider::LmStudio
+        } else {
+            Provider::Ollama
+        };
+        let mut host = self.ai.host.trim().trim_end_matches('/').to_owned();
+        // the untouched address of the other program, or none, means this program's own
+        if host.is_empty() || host.eq_ignore_ascii_case(other.default_host()) {
+            host = provider.default_host().into();
         }
+        // LM Studio shows its address with /v1; the root is what the settings mean
+        if provider == Provider::LmStudio
+            && host.len() > 3
+            && host[host.len() - 3..].eq_ignore_ascii_case("/v1")
+        {
+            host.truncate(host.len() - 3);
+            host = host.trim_end_matches('/').to_owned();
+        }
+        self.ai.host = host;
         if !(self.ai.host.starts_with("http://") || self.ai.host.starts_with("https://")) {
             return Err(
                 "The Ollama address must start with http://, for example http://127.0.0.1:11434."
@@ -190,6 +260,10 @@ impl Tagging {
         }
         if self.ai.model.contains(char::is_whitespace) {
             return Err("The model name cannot contain spaces.".into());
+        }
+        self.ai.vision_model = self.ai.vision_model.trim().to_owned();
+        if self.ai.vision_model.contains(char::is_whitespace) {
+            return Err("The vision model name cannot contain spaces.".into());
         }
         self.ai.concurrency = self.ai.concurrency.clamp(1, 8);
         self.ai.timeout = self.ai.timeout.clamp(10, 3600);
@@ -212,23 +286,49 @@ impl Tagging {
     }
 }
 
-/// whether two Ollama model names mean the same model (`qwen3` and `qwen3:latest` do)
+/// whether two model names mean the same model (`qwen3` and `qwen3:latest` do)
 pub fn same_model(a: &str, b: &str) -> bool {
     let strip = |s: &str| s.trim().trim_end_matches(":latest").to_lowercase();
     strip(a) == strip(b)
 }
 
-/// lists the model names Ollama has, or says why it could not be asked
-pub fn installed_models(host: &str, timeout: Duration) -> Result<Vec<String>, String> {
-    let body = get(host, "/api/tags", timeout)?;
-    let answer: serde_json::Value = serde_json::from_str(&body)
-        .map_err(|e| format!("Ollama sent an answer that cannot be read: {e}"))?;
+/// lists the model names the server has, or says why it could not be asked:
+/// Ollama's `/api/tags`, or LM Studio's OpenAI-style `/v1/models`
+pub fn installed_models(
+    provider: Provider,
+    host: &str,
+    timeout: Duration,
+) -> Result<Vec<String>, String> {
+    let path = match provider {
+        Provider::Ollama => "/api/tags",
+        Provider::LmStudio => "/v1/models",
+    };
+    let (status, body) =
+        request(host, path, timeout).map_err(|e| format!("{e}. {}", provider.not_running()))?;
+    if status != 200 {
+        let detail: String = body.trim().chars().take(200).collect();
+        return Err(format!(
+            "{} answered HTTP {status}: {detail}",
+            provider.label()
+        ));
+    }
+    let answer: serde_json::Value = serde_json::from_str(&body).map_err(|e| {
+        format!(
+            "{} sent an answer that cannot be read: {e}",
+            provider.label()
+        )
+    })?;
+    let (list, field) = match provider {
+        Provider::Ollama => ("models", "name"),
+        Provider::LmStudio => ("data", "id"),
+    };
     let mut names: Vec<String> = answer
-        .get("models")
+        .get(list)
         .and_then(|m| m.as_array())
-        .map(|list| {
-            list.iter()
-                .filter_map(|m| m.get("name").and_then(|n| n.as_str()))
+        .map(|models| {
+            models
+                .iter()
+                .filter_map(|m| m.get(field).and_then(|n| n.as_str()))
                 .map(str::to_owned)
                 .collect()
         })
@@ -237,8 +337,8 @@ pub fn installed_models(host: &str, timeout: Duration) -> Result<Vec<String>, St
     Ok(names)
 }
 
-/// a plain GET over http, enough to ask a local Ollama how it is doing
-fn get(host: &str, path: &str, timeout: Duration) -> Result<String, String> {
+/// a plain GET over http, enough to ask a local server how it is doing; gives the status and body
+fn request(host: &str, path: &str, timeout: Duration) -> Result<(u16, String), String> {
     let (scheme, rest) = host
         .split_once("://")
         .ok_or_else(|| format!("'{host}' is not an address; use http://127.0.0.1:11434"))?;
@@ -247,7 +347,7 @@ fn get(host: &str, path: &str, timeout: Duration) -> Result<String, String> {
     }
     let authority = rest.split('/').next().unwrap_or("");
     if authority.is_empty() {
-        return Err("The Ollama address has no computer name.".into());
+        return Err("The server address has no computer name.".into());
     }
     let (name, port) = match authority.rsplit_once(':') {
         Some((name, port)) => (
@@ -263,7 +363,7 @@ fn get(host: &str, path: &str, timeout: Duration) -> Result<String, String> {
         .next()
         .ok_or_else(|| format!("Cannot find {authority}"))?;
     let mut stream = TcpStream::connect_timeout(&addr, timeout.min(Duration::from_secs(5)))
-        .map_err(|e| format!("Could not connect to {authority}: {e}. Is Ollama running?"))?;
+        .map_err(|e| format!("Could not connect to {authority}: {e}"))?;
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
     let request = format!(
@@ -279,9 +379,11 @@ fn get(host: &str, path: &str, timeout: Duration) -> Result<String, String> {
     let text = String::from_utf8_lossy(&raw);
     let (head, body) = text
         .split_once("\r\n\r\n")
-        .ok_or_else(|| format!("{authority} did not answer like an Ollama server"))?;
-    let status = head.lines().next().unwrap_or("");
-    let code = status
+        .ok_or_else(|| format!("{authority} did not answer like a local model server"))?;
+    let code = head
+        .lines()
+        .next()
+        .unwrap_or("")
         .split_whitespace()
         .nth(1)
         .and_then(|c| c.parse::<u16>().ok())
@@ -294,11 +396,7 @@ fn get(host: &str, path: &str, timeout: Duration) -> Result<String, String> {
     } else {
         body.to_owned()
     };
-    if code != 200 {
-        let detail: String = body.trim().chars().take(200).collect();
-        return Err(format!("{authority} answered {status}: {detail}"));
-    }
-    Ok(body)
+    Ok((code, body))
 }
 
 fn dechunk(body: &str) -> Result<String, String> {
@@ -308,10 +406,10 @@ fn dechunk(body: &str) -> Result<String, String> {
         let line_end = rest
             .windows(2)
             .position(|w| w == b"\r\n")
-            .ok_or("The answer from Ollama was cut short.")?;
+            .ok_or("The answer from the server was cut short.")?;
         let size_text = String::from_utf8_lossy(&rest[..line_end]);
         let size = usize::from_str_radix(size_text.split(';').next().unwrap_or("").trim(), 16)
-            .map_err(|_| "The answer from Ollama cannot be read.".to_owned())?;
+            .map_err(|_| "The answer from the server cannot be read.".to_owned())?;
         if size == 0 {
             break;
         }
@@ -319,7 +417,7 @@ fn dechunk(body: &str) -> Result<String, String> {
         let end = start
             .checked_add(size)
             .filter(|end| *end <= rest.len())
-            .ok_or("The answer from Ollama was cut short.")?;
+            .ok_or("The answer from the server was cut short.")?;
         out.extend_from_slice(&rest[start..end]);
         rest = rest[end..].strip_prefix(b"\r\n").unwrap_or(&rest[end..]);
     }
@@ -342,6 +440,52 @@ mod tests {
         );
         assert!(tagging.tags.rules.contains("{max_tags}"));
         assert_eq!(tagging.ai.host, DEFAULT_HOST);
+    }
+
+    #[test]
+    fn each_provider_has_its_own_default_address() {
+        assert_eq!(Provider::Ollama.default_host(), "http://127.0.0.1:11434");
+        assert_eq!(Provider::LmStudio.default_host(), "http://127.0.0.1:1234");
+        assert_eq!(Provider::LmStudio.label(), "LM Studio");
+        assert_eq!(Provider::LmStudio.key(), "lmstudio");
+        assert_eq!(Provider::Ollama.key(), "ollama");
+
+        // written and read as ollama / lmstudio, with room for how people spell it
+        let json = r#"{"ai": {"provider": "lmstudio", "host": "http://localhost:1234/v1/", "model": "qwen/qwen3-8b"}}"#;
+        let mut tagging: Tagging = serde_json::from_str(json).unwrap();
+        assert_eq!(tagging.ai.provider, Provider::LmStudio);
+        tagging.tidy().unwrap();
+        assert_eq!(tagging.ai.host, "http://localhost:1234");
+        assert_eq!(tagging.ai.vision_model, "");
+        assert_eq!(
+            serde_json::to_value(&tagging).unwrap()["ai"]["provider"],
+            "lmstudio"
+        );
+        let alias: Ai = serde_json::from_str(r#"{"provider": "lm-studio"}"#).unwrap();
+        assert_eq!(alias.provider, Provider::LmStudio);
+
+        // an address that is still the other program's default follows the provider
+        let mut switched = Tagging::default();
+        switched.ai.provider = Provider::LmStudio;
+        switched.tidy().unwrap();
+        assert_eq!(switched.ai.host, "http://127.0.0.1:1234");
+        switched.ai.provider = Provider::Ollama;
+        switched.tidy().unwrap();
+        assert_eq!(switched.ai.host, "http://127.0.0.1:11434");
+
+        // a chosen address is kept, with /v1 taken off for LM Studio
+        let mut own = Tagging::default();
+        own.ai.provider = Provider::LmStudio;
+        own.ai.host = "http://192.168.1.20:1234/v1".into();
+        own.tidy().unwrap();
+        assert_eq!(own.ai.host, "http://192.168.1.20:1234");
+
+        // settings saved before providers existed are Ollama's
+        let old: Tagging = serde_json::from_str(
+            r#"{"ai": {"host": "http://127.0.0.1:11434", "model": "qwen3:8b"}}"#,
+        )
+        .unwrap();
+        assert_eq!(old.ai.provider, Provider::Ollama);
     }
 
     #[test]
@@ -383,6 +527,14 @@ mod tests {
         let mut bad = Tagging::default();
         bad.ai.model = "  ".into();
         assert!(bad.tidy().unwrap_err().contains("model"));
+        let mut bad = Tagging::default();
+        bad.ai.vision_model = " qwen 2.5 vl ".into();
+        assert!(bad.tidy().unwrap_err().contains("vision model"));
+        let mut fine = Tagging::default();
+        fine.ai.vision_model = " qwen2.5vl:3b ".into();
+        fine.tidy().unwrap();
+        assert_eq!(fine.ai.vision_model, "qwen2.5vl:3b");
+        assert!(Tagging::default().ai.vision_model.is_empty());
         let mut bad = Tagging::default();
         bad.tags.rules = " \n".into();
         assert!(bad.tidy().unwrap_err().contains("rules"));

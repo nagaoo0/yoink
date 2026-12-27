@@ -10,29 +10,42 @@ library, asks the model for tags from a closed vocabulary, and writes a plan:
     python scripts/tag_library.py --in library.jsonl --apply    # then tag through Yoink
 
 Settings come from the Settings window in Yoink, saved in tagging.json in
-Yoink's data folder (%LOCALAPPDATA%\\Yoink, or YOINK_DATA when set): the Ollama
-address and model, how many requests run at once, the tagging rules and the
-tag vocabulary. Command line flags override them for one run.
+Yoink's data folder (%LOCALAPPDATA%\\Yoink, or YOINK_DATA when set): the local
+server (Ollama or LM Studio), its address, the text model, an optional vision
+model, how many requests run at once, the tagging rules and the tag vocabulary.
+Command line flags override them for one run.
 
-How it works:
-  * Untagged files are read from the JSON Lines file made by `yoink-cli export`.
-    Each file is described by its path, folder, type, size and the names of the
-    files linked to it. Pictures are never sent for the bulk pass.
-  * The model may only answer with tags from the vocabulary (constrained JSON
+Both servers are spoken to locally over http: Ollama through /api/chat, LM
+Studio through its OpenAI-compatible /v1/chat/completions (start it in LM
+Studio's Developer tab; LM Studio answers the address with or without /v1).
+
+Two passes:
+  * Names pass: untagged files from `yoink-cli export --links` are described by
+    their path, folder, type, size and the names of the files linked to them.
+    The model may only answer with tags from the vocabulary (constrained JSON
     output), so it cannot invent new tags or spellings.
-  * Every answer is cached in tag_cache.jsonl, keyed by model, vocabulary,
-    rules, path, size and modified time. Running again only asks about new or
-    changed files.
-  * --apply groups the plan by tag and calls `yoink-cli tag TAG PATH...` in
-    batches. Yoink must be running with "Let coding agents make changes" on.
+  * Vision pass (only when a vision model is set): files the names pass could
+    not tag, files with generic names like IMG_0042 or mesh_01, or every
+    eligible file with --vision-all, get their preview made by `yoink-cli
+    preview` and sent to the vision model with the same vocabulary. Vision
+    tags come first, then any extra tags from the names pass, up to max tags.
 
-Requires Python 3.10+ and Ollama (https://ollama.com) with a model pulled, for
-example `ollama pull qwen3:8b`. Only the standard library is used.
+Every answer is cached in tag_cache.jsonl, keyed by the model, vocabulary,
+rules, path, size and modified time. Running again only asks about new or
+changed files. --apply groups the plan by tag and calls `yoink-cli tag TAG
+PATH...` in batches. Yoink must be running with "Let coding agents make
+changes" on.
+
+Requires Python 3.10+ and a local model server: Ollama (https://ollama.com)
+with a model pulled, for example `ollama pull qwen3:8b` and, for the vision
+pass, `ollama pull gemma3:4b`; or LM Studio with the models downloaded and its
+local server running. Only the standard library is used.
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
 import concurrent.futures
 import hashlib
 import json
@@ -41,6 +54,7 @@ import random
 import re
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -48,6 +62,34 @@ from pathlib import Path
 
 PROMPT_VERSION = "2"
 HERE = Path(__file__).resolve().parent
+
+# the local programs that can serve models, their names and default addresses
+PROVIDER_LABEL = {"ollama": "Ollama", "lmstudio": "LM Studio"}
+PROVIDER_HOST = {"ollama": "http://127.0.0.1:11434", "lmstudio": "http://127.0.0.1:1234"}
+PROVIDER_HINT = {
+    "ollama": "Is Ollama running (`ollama serve`)?",
+    "lmstudio": "Is LM Studio's local server running? Start it in LM Studio's Developer tab (or run `lms server start`).",
+}
+
+# kinds of files Yoink can draw a thumbnail of, so there is a picture to show a vision model
+VISION_KINDS = {"model", "texture", "work file", "engine file", "material"}
+# names that say nothing about the asset, so a look at the preview is worth it
+GENERIC_STEMS = {
+    "untitled", "image", "img", "picture", "photo", "texture", "tex", "material", "mat", "mesh",
+    "model", "object", "cube", "plane", "sphere", "cylinder", "asset", "new", "final", "render",
+    "preview", "default", "temp", "tmp", "test", "export", "scan", "file", "document", "sprite",
+    "icon", "pattern",
+}
+GENERIC_RE = re.compile(
+    r"^(?:"
+    r"(?:img|dsc|dscn|dcim|pxl|pic|photo|screenshot|untitled|new|final|render|export|mesh|model|tex|texture|mat|material|obj|object|file|asset|scan)[ _\-]*\d*"
+    r"|\d+"
+    r"|[0-9a-f]{8,}"
+    r"|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+    r"|[a-z]{1,3}\d*"
+    r")$"
+)
+TRAILING_RE = re.compile(r"[\s_\-]*(?:copy|final|new|v\d+)(?:[\s_\-]*\d+)*$")
 
 
 class Fatal(Exception):
@@ -67,7 +109,43 @@ def basename(path: str) -> str:
     return path.replace("/", "\\").rsplit("\\", 1)[-1]
 
 
+def generic_name(asset: dict) -> bool:
+    """whether the file's own name says little: IMG_0042, mesh_01, c1a2b3d4, untitled..."""
+    name = basename(asset.get("path", ""))
+    stem = (name.rsplit(".", 1)[0] if "." in name else name).strip().lower()
+    if not stem:
+        return True
+    if stem in GENERIC_STEMS:
+        return True
+    trimmed = TRAILING_RE.sub("", stem).strip(" _-") or stem
+    return bool(GENERIC_RE.match(stem) or GENERIC_RE.match(trimmed))
+
+
+def wants_vision(asset: dict, has_tags: bool, vision_all: bool) -> bool:
+    """files whose names left them untagged, or whose names say little, get a look"""
+    if str(asset.get("kind", "")).lower() not in VISION_KINDS:
+        return False
+    return vision_all or not has_tags or generic_name(asset)
+
+
 # ---------------------------------------------------------------- settings
+
+
+def normalize_provider(value) -> str:
+    """ollama or lmstudio; anything else gives an empty string"""
+    key = str(value or "ollama").strip().lower()
+    return {"ollama": "ollama", "lmstudio": "lmstudio", "lm-studio": "lmstudio", "lm studio": "lmstudio", "lm_studio": "lmstudio"}.get(key, "")
+
+
+def normalize_host(provider: str, host: str) -> str:
+    """the address without a trailing slash or LM Studio's /v1; an empty or other-server address becomes this server's own"""
+    host = str(host or "").strip().rstrip("/")
+    other = PROVIDER_HOST["lmstudio" if provider == "ollama" else "ollama"]
+    if not host or host.lower() == other:
+        host = PROVIDER_HOST[provider]
+    if provider == "lmstudio" and host.lower().endswith("/v1"):
+        host = host[:-3].rstrip("/")
+    return host
 
 
 def default_config_path() -> Path:
@@ -88,8 +166,10 @@ def default_config() -> dict:
     """what Yoink starts with before anything is saved in its Settings window"""
     return {
         "ai": {
+            "provider": "ollama",
             "host": "http://127.0.0.1:11434",
             "model": "qwen3:8b",
+            "vision_model": "",
             "concurrency": 2,
             "timeout": 300,
             "keep_alive": "30m",
@@ -152,12 +232,18 @@ def parse_vocab(text: str, where: str = "the vocabulary") -> tuple[list[str], di
 # ---------------------------------------------------------------- prompts
 
 
-def system_prompt(rules: str, vocab: list[str], aliases: dict[str, list[str]], max_tags: int) -> str:
+def system_prompt(rules: str, vocab: list[str], aliases: dict[str, list[str]], max_tags: int,
+                  vision: bool = False) -> str:
     instructions = rules.strip()
     if "{max_tags}" in instructions:
         instructions = instructions.replace("{max_tags}", str(max_tags))
     else:
         instructions += f"\nPick at most {max_tags} tags."
+    if vision:
+        instructions += (
+            "\nYou also see a small preview picture of this file (its thumbnail); use what it shows "
+            "together with its name and folder."
+        )
     entries = []
     for tag in vocab:
         extra = aliases.get(tag)
@@ -197,9 +283,15 @@ def profile(asset: dict) -> str:
 
 
 class Tagger:
-    def __init__(self, host: str, model: str, system: str, vocab: list[str], max_tags: int,
+    """one model on one server: Ollama's /api/chat, or LM Studio's OpenAI-compatible
+    /v1/chat/completions. Both get the same vocabulary as a JSON schema."""
+
+    def __init__(self, provider: str, host: str, model: str, system: str, vocab: list[str], max_tags: int,
                  timeout: float, think: bool, keep_alive: str):
-        self.url = host.rstrip("/") + "/api/chat"
+        self.provider = provider
+        self.host = host.rstrip("/")
+        self.model_label = PROVIDER_LABEL[provider]
+        self.url = self.host + ("/api/chat" if provider == "ollama" else "/v1/chat/completions")
         self.model = model
         self.system = system
         self.allowed = set(vocab)
@@ -207,6 +299,8 @@ class Tagger:
         self.timeout = timeout
         self.think = think
         self.keep_alive = keep_alive
+        # LM Studio: send reasoning_effort none; dropped for this model if the server refuses it
+        self.reasoning_off = True
         self.schema = {
             "type": "object",
             "properties": {
@@ -219,55 +313,140 @@ class Tagger:
             "required": ["tags"],
         }
 
-    def check(self) -> None:
-        url = self.url[: -len("/api/chat")] + "/api/tags"
+    def listed_names(self) -> list[str]:
+        """the model names the server lists: Ollama's /api/tags, LM Studio's /v1/models"""
+        url = self.host + ("/api/tags" if self.provider == "ollama" else "/v1/models")
+        label = self.model_label
         try:
             with urllib.request.urlopen(url, timeout=10) as reply:
-                names = [m.get("name", "") for m in json.load(reply).get("models", [])]
-        except (urllib.error.URLError, OSError) as error:
+                data = json.load(reply)
+        except (urllib.error.URLError, OSError, ValueError) as error:
             raise Fatal(
-                f"cannot reach Ollama at {url}: {error}. Is Ollama running (`ollama serve`)? "
-                "The address and model are in Yoink's Settings window."
+                f"cannot reach {label} at {url}: {error}. {PROVIDER_HINT[self.provider]} "
+                "The server, models and address are in Yoink's Settings window."
             ) from error
-        if self.model not in names and f"{self.model}:latest" not in names:
-            print(
-                f"note: '{self.model}' is not in Ollama's list ({', '.join(names[:6]) or 'empty'}); "
-                f"if the next step fails, run: ollama pull {self.model}",
-                file=sys.stderr,
-            )
+        if self.provider == "ollama":
+            return [m.get("name", "") for m in data.get("models", []) if isinstance(m, dict)]
+        return [m.get("id", "") for m in data.get("data", []) if isinstance(m, dict)]
 
-    def ask(self, asset: dict) -> list[str]:
+    def check(self, what: str = "model", required: bool = False) -> None:
+        names = self.listed_names()
+        lower = {name.lower() for name in names}
+        if self.model not in names and f"{self.model}:latest" not in names and self.model.lower() not in lower:
+            if self.provider == "ollama":
+                how = f"run: ollama pull {self.model}"
+            else:
+                how = "download it in LM Studio, or pick another model"
+            message = f"'{self.model}' is not in {self.model_label}'s list ({', '.join(names[:6]) or 'empty'}); {how}"
+            if required:
+                raise Fatal(
+                    f"the {what} is not available: {message}. Or clear it in Yoink's Settings window."
+                )
+            print(f"note: {message}", file=sys.stderr)
+
+    def request_body(self, asset: dict, image: str | None, max_tokens: int = 256,
+                     reasoning_off: bool = True) -> dict:
+        text = profile(asset)
+        if self.provider == "ollama":
+            user: dict = {"role": "user", "content": text}
+            if image:
+                user["images"] = [image]
+            return {
+                "model": self.model,
+                "messages": [
+                    {"role": "system", "content": self.system},
+                    user,
+                ],
+                "stream": False,
+                "format": self.schema,
+                "options": {"temperature": 0, "num_ctx": 2048, "num_predict": 128},
+                "keep_alive": self.keep_alive,
+                "think": self.think,
+            }
+        # LM Studio, the OpenAI-compatible way
+        if image:
+            content: object = [
+                {"type": "text", "text": text},
+                {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{image}"}},
+            ]
+        else:
+            content = text
         body = {
             "model": self.model,
             "messages": [
                 {"role": "system", "content": self.system},
-                {"role": "user", "content": profile(asset)},
+                {"role": "user", "content": content},
             ],
+            "temperature": 0,
+            "max_tokens": max_tokens,
             "stream": False,
-            "format": self.schema,
-            "options": {"temperature": 0, "num_ctx": 2048, "num_predict": 128},
-            "keep_alive": self.keep_alive,
-            "think": self.think,
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {"name": "tags", "strict": True, "schema": self.schema},
+            },
         }
-        data = json.dumps(body).encode("utf-8")
+        # thinking models (Qwen3 and the like) otherwise spend the whole budget reasoning and
+        # never answer; LM Studio takes reasoning_effort none to turn that off
+        if reasoning_off:
+            body["reasoning_effort"] = "none"
+        return body
+
+    def answer_details(self, answer: dict) -> tuple[str, str, str]:
+        """the text of the answer, how it ended and any reasoning the model showed"""
+        if self.provider == "ollama":
+            message = answer.get("message") or {}
+            return message.get("content") or "", str(answer.get("done_reason") or ""), message.get("thinking") or ""
+        choices = answer.get("choices") or []
+        choice = choices[0] if choices and isinstance(choices[0], dict) else {}
+        message = choice.get("message") or {}
+        content = message.get("content") or ""
+        if isinstance(content, list):  # content parts, as some OpenAI-compatible servers send
+            content = "".join(part.get("text", "") for part in content if isinstance(part, dict))
+        return str(content), str(choice.get("finish_reason") or ""), str(message.get("reasoning_content") or "")
+
+    def ask(self, asset: dict, image: str | None = None) -> list[str]:
+        reasoning_off = self.provider == "lmstudio" and self.reasoning_off
+        max_tokens = 256
+        long_tried = False
         last: Exception | None = None
-        for attempt in range(3):
+        attempt = 0
+        while attempt < 3:
+            body = self.request_body(asset, image, max_tokens=max_tokens, reasoning_off=reasoning_off)
+            data = json.dumps(body).encode("utf-8")
             request = urllib.request.Request(
                 self.url, data=data, headers={"Content-Type": "application/json"}
             )
             try:
                 with urllib.request.urlopen(request, timeout=self.timeout) as reply:
                     answer = json.load(reply)
-                content = (answer.get("message") or {}).get("content", "")
-                return self.parse(content)
+                content, finish, reasoning = self.answer_details(answer)
+                if content.strip():
+                    return self.parse(content)
+                # no answer text: a thinking model may have spent the whole budget reasoning
+                if not long_tried:
+                    long_tried = True
+                    max_tokens = 2048
+                    continue
+                raise RuntimeError(
+                    f"{self.model_label} returned no answer for {self.model} (stopped: {finish or 'unknown'}, "
+                    f"reasoning: {'yes' if reasoning else 'no'}). If the model thinks before answering, "
+                    "turn reasoning off for it, or pick a model that answers directly."
+                )
             except urllib.error.HTTPError as error:
                 detail = error.read().decode("utf-8", "replace")[:300]
                 if error.code == 404:
-                    raise Fatal(f"Ollama refused the request: {detail}") from error
+                    raise Fatal(f"{self.model_label} refused the request: {detail}") from error
+                if (self.provider == "lmstudio" and reasoning_off and error.code == 400
+                        and "reasoning" in detail.lower()):
+                    # this model takes no reasoning setting; ask again without it
+                    reasoning_off = False
+                    self.reasoning_off = False
+                    continue
                 last = RuntimeError(f"HTTP {error.code}: {detail}")
             except (urllib.error.URLError, TimeoutError, OSError, ValueError) as error:
                 last = error
-            time.sleep(1.5 * (attempt + 1))
+            attempt += 1
+            time.sleep(1.5 * attempt)
         raise RuntimeError(f"gave up after 3 tries: {last}")
 
     def parse(self, content: str) -> list[str]:
@@ -286,13 +465,81 @@ class Tagger:
         return tags
 
 
+# ---------------------------------------------------------------- pictures
+
+
+def make_preview(cli: str, path: str, out_path: str) -> bytes | None:
+    """asks yoink-cli for the file's thumbnail; None when it has none to give"""
+    try:
+        done = subprocess.run([cli, "preview", path, "--out", out_path], capture_output=True, timeout=180)
+    except FileNotFoundError:
+        raise Fatal(
+            f"cannot run '{cli}' to make previews. Put yoink-cli on PATH or pass --cli with its full path"
+        ) from None
+    except subprocess.TimeoutExpired:
+        return None
+    try:
+        if done.returncode != 0 or not os.path.isfile(out_path) or os.path.getsize(out_path) == 0:
+            return None
+        with open(out_path, "rb") as handle:
+            return handle.read()
+    finally:
+        try:
+            os.unlink(out_path)
+        except OSError:
+            pass
+
+
+# ---------------------------------------------------------------- running a pass
+
+
+def run_pass(todo: list, ask, concurrency: int, on_result) -> str | None:
+    """asks `ask(payload)` for every (item, payload) in todo, a few at a time, and hands each
+    (item, result, error) to on_result. Returns a fatal message when one task ended the run."""
+    if not todo:
+        return None
+    pending: dict[concurrent.futures.Future, object] = {}
+    queue = iter(todo)
+    exhausted = False
+    fatal: str | None = None
+
+    def fill() -> None:
+        nonlocal exhausted
+        while fatal is None and not exhausted and len(pending) < concurrency * 3:
+            try:
+                item, payload = next(queue)
+            except StopIteration:
+                exhausted = True
+                break
+            pending[pool.submit(ask, payload)] = item
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as pool:
+        fill()
+        while pending and fatal is None:
+            finished, _ = concurrent.futures.wait(pending, return_when=concurrent.futures.FIRST_COMPLETED)
+            for future in finished:
+                item = pending.pop(future)
+                try:
+                    result = future.result()
+                except Fatal as error:
+                    fatal = str(error)
+                    break
+                except Exception as error:  # noqa: BLE001 - one bad file must not stop the batch
+                    on_result(item, None, str(error))
+                    continue
+                on_result(item, result, None)
+            fill()
+    return fatal
+
+
 # ---------------------------------------------------------------- cache and plan
 
 
-def cache_key(model: str, vocab_hash: str, rules_hash: str, max_tags: int, think: bool, asset: dict) -> str:
+def cache_key(provider: str, model: str, vocab_hash: str, rules_hash: str, max_tags: int, think: bool,
+              asset: dict, vision: bool = False) -> str:
     parts = (
-        PROMPT_VERSION, model, vocab_hash, rules_hash, str(max_tags), str(think),
-        asset["path"], str(asset.get("size", "")), str(asset.get("modified", "")),
+        PROMPT_VERSION, provider, "vision" if vision else "text", model, vocab_hash, rules_hash,
+        str(max_tags), str(think), asset["path"], str(asset.get("size", "")), str(asset.get("modified", "")),
     )
     h = hashlib.sha1()
     for part in parts:
@@ -316,27 +563,47 @@ def load_cache(path: Path) -> dict[str, list[str]]:
 
 
 def load_assets(path: Path) -> list[dict]:
+    # PowerShell's `>` writes UTF-16, cmd's writes UTF-8, some editors add a byte order mark
+    raw = path.read_bytes()
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        text = raw.decode("utf-16", "replace")
+    elif b"\x00" in raw[:4]:
+        text = raw.decode("utf-16-le" if raw[1:2] == b"\x00" else "utf-16-be", "replace")
+    else:
+        text = raw.decode("utf-8-sig", "replace")
     assets = []
-    with path.open(encoding="utf-8") as handle:
-        for number, line in enumerate(handle, 1):
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                asset = json.loads(line)
-            except ValueError as error:
-                sys.exit(f"{path}:{number}: not JSON ({error}). Make the file with: yoink-cli export > library.jsonl")
-            if "path" not in asset:
-                sys.exit(f"{path}:{number}: line has no path; is this a yoink-cli export?")
-            assets.append(asset)
+    for number, line in enumerate(text.splitlines(), 1):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            asset = json.loads(line)
+        except ValueError as error:
+            sys.exit(f"{path}:{number}: not JSON ({error}). Make the file with: yoink-cli export > library.jsonl")
+        if not isinstance(asset, dict) or "path" not in asset:
+            sys.exit(f"{path}:{number}: line has no path; is this a yoink-cli export?")
+        assets.append(asset)
     return assets
+
+
+def under(asset: dict, folder: str) -> bool:
+    """whether the file is inside the folder; folder is already normalized and lower case"""
+    path = str(asset.get("path", "")).replace("/", "\\").lower()
+    if path == folder or path.startswith(folder + "\\"):
+        return True
+    # a folder given relative to the library, like "Props/Textures"
+    rel = str(asset.get("relative") or "").replace("/", "\\").lower()
+    return ":" not in folder and (rel == folder or rel.startswith(folder + "\\"))
 
 
 def select(assets: list[dict], args: argparse.Namespace, include_tagged: bool) -> list[dict]:
     kinds = [k.strip().lower() for k in args.kind.split(",") if k.strip()] if args.kind else []
+    folders = [f.strip().replace("/", "\\").rstrip("\\").lower() for f in (getattr(args, "folder", None) or []) if f.strip()]
     chosen = []
     for asset in assets:
         if not include_tagged and asset.get("tags"):
+            continue
+        if folders and not any(under(asset, folder) for folder in folders):
             continue
         if kinds:
             kind = str(asset.get("kind", "")).lower()
@@ -415,7 +682,7 @@ def apply_plan(plan_path: Path, cli: str, max_files: int, max_chars: int) -> int
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Tag a Yoink library with a local LLM through Ollama, in batches. "
-        "Connection, rules and vocabulary come from Yoink's Settings window (tagging.json); "
+        "Connection, models, rules and vocabulary come from Yoink's Settings window (tagging.json); "
         "flags below override them for one run.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
@@ -424,6 +691,7 @@ def parse_args() -> argparse.Namespace:
             "  python scripts/tag_library.py --in library.jsonl --sample 300\n"
             "  python scripts/tag_library.py --in library.jsonl --apply\n"
             "  python scripts/tag_library.py --apply            # re-apply an edited plan\n"
+            "  python scripts/tag_library.py --in library.jsonl --vision-model gemma3:4b --vision-all\n"
         ),
     )
     parser.add_argument("--in", dest="input", type=Path, help="JSON Lines file from `yoink-cli export --links`")
@@ -431,24 +699,33 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--cache", type=Path, default=Path("tag_cache.jsonl"), help="answer cache (default: tag_cache.jsonl)")
     parser.add_argument("--config", type=Path, default=None,
                         help="settings file (default: tagging.json in Yoink's data folder, edited in Yoink's Settings window)")
-    parser.add_argument("--model", default=None, help="Ollama model; overrides the settings")
-    parser.add_argument("--host", default=None, help="Ollama address; overrides the settings")
+    parser.add_argument("--provider", default=None, help="local AI server: ollama or lmstudio; overrides the settings")
+    parser.add_argument("--model", default=None, help="text model name; overrides the settings")
+    parser.add_argument("--host", default=None, help="Ollama or LM Studio address; overrides the settings")
+    parser.add_argument("--vision-model", default=None,
+                        help="small vision model that looks at previews of files whose names say little; "
+                             "an empty string turns the vision pass off; overrides the settings")
+    parser.add_argument("--no-vision", action="store_true", help="skip the vision pass on this run, even if a vision model is set")
+    parser.add_argument("--vision-all", action="store_true",
+                        help="look at previews of every eligible file, not only ones the names left untagged or with generic names")
     parser.add_argument("--vocab", type=Path, default=None, help="read the vocabulary from this file instead of the settings")
     parser.add_argument("--max-tags", type=int, default=None, help="most tags per file; overrides the settings")
     parser.add_argument("--concurrency", type=int, default=None, help="requests in flight; overrides the settings")
     parser.add_argument("--timeout", type=float, default=None, help="seconds to wait for one answer; overrides the settings")
-    parser.add_argument("--keep-alive", default=None, help="how long Ollama keeps the model loaded; overrides the settings")
+    parser.add_argument("--keep-alive", default=None, help="how long Ollama keeps the model loaded (Ollama only); overrides the settings")
     parser.add_argument("--think", action=argparse.BooleanOptionalAction, default=None,
-                        help="let thinking models reason first (--think / --no-think); overrides the settings")
+                        help="let thinking models reason first, Ollama only (--think / --no-think); overrides the settings")
     parser.add_argument("--include-tagged", action=argparse.BooleanOptionalAction, default=None,
                         help="also look at files that already have tags, adding only new ones (--include-tagged / --no-include-tagged)")
     parser.add_argument("--kind", help="only these kinds, comma separated: model,texture,work,engine,...")
+    parser.add_argument("--folder", action="append", metavar="PATH",
+                        help="only files under this folder (absolute, or relative to its library root); can be given more than once")
     parser.add_argument("--limit", type=int, help="only the first N files after filtering")
     parser.add_argument("--sample", type=int, help="random sample of N files after filtering (for a trial run)")
     parser.add_argument("--seed", type=int, default=1, help="random seed for --sample (default: 1)")
     parser.add_argument("--refresh", action="store_true", help="ignore cached answers and ask again")
     parser.add_argument("--apply", action="store_true", help="tag through yoink-cli after writing the plan (or apply the existing plan when --in is not given)")
-    parser.add_argument("--cli", default="yoink-cli", help="yoink-cli command or full path (default: yoink-cli)")
+    parser.add_argument("--cli", default="yoink-cli", help="yoink-cli command or full path, used for previews and tags (default: yoink-cli)")
     parser.add_argument("--batch-files", type=int, default=300, help="most paths per yoink-cli tag call (default: 300)")
     parser.add_argument("--batch-chars", type=int, default=20000, help="most characters of paths per yoink-cli tag call (default: 20000)")
     return parser.parse_args()
@@ -468,8 +745,12 @@ def main() -> int:
     def setting(cli_value, section: str, key: str):
         return cli_value if cli_value is not None else config[section][key]
 
-    host = str(setting(args.host, "ai", "host")).strip().rstrip("/")
+    provider = normalize_provider(setting(args.provider, "ai", "provider"))
+    if not provider:
+        sys.exit(f"unknown provider '{setting(args.provider, 'ai', 'provider')}'; use ollama or lmstudio (in Yoink's Settings window or with --provider)")
+    host = normalize_host(provider, str(setting(args.host, "ai", "host")))
     model = str(setting(args.model, "ai", "model")).strip()
+    vision_model = "" if args.no_vision else str(setting(args.vision_model, "ai", "vision_model")).strip()
     concurrency = max(1, int(setting(args.concurrency, "ai", "concurrency")))
     timeout = float(setting(args.timeout, "ai", "timeout"))
     keep_alive = str(setting(args.keep_alive, "ai", "keep_alive"))
@@ -493,117 +774,187 @@ def main() -> int:
         return 0
 
     tagger = Tagger(
-        host, model, system_prompt(rules, vocab, aliases, max_tags), vocab,
+        provider, host, model, system_prompt(rules, vocab, aliases, max_tags), vocab,
         max_tags, timeout, think, keep_alive,
     )
     print(
         f"settings: {config_path} ({'saved in Yoink' if saved else 'built-in defaults, nothing saved yet'})",
         file=sys.stderr, flush=True,
     )
-    tagger.check()
-    cache = {} if args.refresh else load_cache(args.cache)
-    new_keys: set[str] = set()
-    cached = 0
-    fetched = 0
-    failures: list[tuple[str, str]] = []
-    counts: dict[str, int] = {}
-    planned = 0
-    started = time.monotonic()
-    last_report = started
-    done_count = 0
-
-    def record(asset: dict, tags: list[str]) -> None:
-        nonlocal planned, done_count, last_report
-        existing = {t.lower() for t in asset.get("tags") or []}
-        added = [t for t in tags if t not in existing]
-        if added:
-            plan.write(json.dumps({"path": asset["path"], "tags": added}, ensure_ascii=False) + "\n")
-            planned += 1
-            for tag in added:
-                counts[tag] = counts.get(tag, 0) + 1
-        done_count += 1
-        now = time.monotonic()
-        if now - last_report >= 5 or done_count == len(chosen):
-            last_report = now
-            print(
-                f"  {done_count}/{len(chosen)} files, {fetched} asked, {cached} from cache, "
-                f"{len(failures)} failed, {now - started:.0f}s",
-                file=sys.stderr, flush=True,
-            )
-
-    def key_of(asset: dict) -> str:
-        return cache_key(model, vocab_hash, rules_hash, max_tags, think, asset)
-
-    def task(asset: dict, key: str) -> tuple[dict, str, list[str] | None, str | None]:
-        try:
-            return asset, key, tagger.ask(asset), None
-        except Fatal as error:
-            return asset, key, None, f"fatal: {error}"
-        except Exception as error:  # noqa: BLE001 - one bad file must not stop the batch
-            return asset, key, None, str(error)
-
+    tagger.check("model")
+    vision_tagger = None
+    if vision_model:
+        vision_tagger = Tagger(
+            provider, host, vision_model, system_prompt(rules, vocab, aliases, max_tags, vision=True), vocab,
+            max_tags, timeout, think, keep_alive,
+        )
+        vision_tagger.check("vision model", required=True)
     print(
-        f"{len(chosen)} file(s) selected, {len(vocab)} tags in vocabulary, model {model} at {host}",
+        f"{len(chosen)} file(s) selected, {len(vocab)} tags in vocabulary, model {model}"
+        + (f", vision model {vision_model}" if vision_tagger else ", names only")
+        + f" at {PROVIDER_LABEL[provider]} {host}",
         file=sys.stderr, flush=True,
     )
-    pending: dict[concurrent.futures.Future, tuple[dict, str]] = {}
-    queue = iter(chosen)
-    exhausted = False
-    fatal: str | None = None
+
+    cache = {} if args.refresh else load_cache(args.cache)
+    new_keys: set[str] = set()
+    text_results: dict[str, list[str]] = {}
+    vision_results: dict[str, list[str] | None] = {}
+    failures: list[tuple[str, str]] = []
+    skipped_previews: list[str] = []
+    started = time.monotonic()
     args.cache.parent.mkdir(parents=True, exist_ok=True)
-    with args.out.open("w", encoding="utf-8") as plan, args.cache.open("a", encoding="utf-8") as cache_file:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as pool:
-            while True:
-                while not exhausted and not fatal and len(pending) < concurrency * 3:
-                    try:
-                        asset = next(queue)
-                    except StopIteration:
-                        exhausted = True
-                        break
-                    key = key_of(asset)
-                    if key in cache:
-                        cached += 1
-                        record(asset, cache[key])
-                        continue
-                    pending[pool.submit(task, asset, key)] = (asset, key)
-                if fatal or not pending:
-                    break
-                finished, _ = concurrent.futures.wait(pending, return_when=concurrent.futures.FIRST_COMPLETED)
-                for future in finished:
-                    pending.pop(future)
-                    asset, key, tags, error = future.result()
-                    if error is not None:
-                        if error.startswith("fatal: "):
-                            fatal = error[len("fatal: "):]
-                            continue
-                        failures.append((asset["path"], error))
-                        done_count += 1
-                        continue
-                    assert tags is not None
-                    fetched += 1
-                    record(asset, tags)
-                    if key not in new_keys:
-                        cache[key] = tags
-                        new_keys.add(key)
-                        cache_file.write(
-                            json.dumps(
-                                {"key": key, "model": model, "path": asset["path"],
-                                 "size": asset.get("size"), "modified": asset.get("modified"), "tags": tags},
-                                ensure_ascii=False,
-                            ) + "\n"
-                        )
-                cache_file.flush()
-        plan.flush()
-    if fatal:
-        print(f"stopped: {fatal}", file=sys.stderr)
-        return 2
+
+    def remember(model_name: str, key: str, asset: dict, tags: list[str], cache_file) -> None:
+        if key in new_keys:
+            return
+        new_keys.add(key)
+        cache[key] = tags
+        cache_file.write(
+            json.dumps(
+                {"key": key, "model": model_name, "path": asset["path"],
+                 "size": asset.get("size"), "modified": asset.get("modified"), "tags": tags},
+                ensure_ascii=False,
+            ) + "\n"
+        )
+
+    def key_of(model_name: str, asset: dict, vision: bool = False) -> str:
+        return cache_key(provider, model_name, vocab_hash, rules_hash, max_tags, think, asset, vision=vision)
+
+    with args.cache.open("a", encoding="utf-8") as cache_file:
+        # ---- pass 1: names, folders and linked files
+        todo = []
+        cached_text = 0
+        for asset in chosen:
+            key = key_of(model, asset)
+            if key in cache:
+                cached_text += 1
+                text_results[asset["path"]] = cache[key]
+            else:
+                todo.append((asset, asset))
+        fetched_text = 0
+        asked = [0]
+
+        def text_done(asset: dict, tags: list[str] | None, error: str | None) -> None:
+            nonlocal fetched_text
+            asked[0] += 1
+            if error is not None:
+                failures.append((asset["path"], error))
+                return
+            assert tags is not None
+            fetched_text += 1
+            text_results[asset["path"]] = tags
+            remember(model, key_of(model, asset), asset, tags, cache_file)
+            if asked[0] % 250 == 0:
+                print(
+                    f"  names: {asked[0]}/{len(todo)} asked, {time.monotonic() - started:.0f}s",
+                    file=sys.stderr, flush=True,
+                )
+
+        fatal = run_pass(todo, tagger.ask, concurrency, text_done)
+        cache_file.flush()
+        if fatal:
+            print(f"stopped: {fatal}", file=sys.stderr)
+            return 2
+        print(
+            f"names pass: {len(text_results)} file(s), {fetched_text} asked, {cached_text} from cache, "
+            f"{len(failures)} failed, {time.monotonic() - started:.0f}s",
+            file=sys.stderr, flush=True,
+        )
+
+        # ---- pass 2: previews, for files whose names say little or that got no tags
+        vision_fetched = vision_cached = 0
+        if vision_tagger is not None:
+            candidates: list[dict] = []
+            for asset in chosen:
+                path = asset["path"]
+                if path not in text_results:
+                    # the names pass failed for it; there is nothing to build on
+                    continue
+                existing = {t.lower() for t in asset.get("tags") or []}
+                has_tags = bool(existing or text_results[path])
+                if wants_vision(asset, has_tags, args.vision_all):
+                    candidates.append(asset)
+            if candidates:
+                print(
+                    f"vision pass: {len(candidates)} of {len(chosen)} file(s) to look at with {vision_model}",
+                    file=sys.stderr, flush=True,
+                )
+                with tempfile.TemporaryDirectory(prefix="yoink-previews-") as thumbs:
+                    todo = []
+                    for i, asset in enumerate(candidates):
+                        key = key_of(vision_model, asset, vision=True)
+                        if key in cache:
+                            vision_cached += 1
+                            vision_results[asset["path"]] = cache[key]
+                        else:
+                            todo.append((asset, (i, asset)))
+
+                    def vision_done(asset: dict, tags: list[str] | None, error: str | None) -> None:
+                        nonlocal vision_fetched
+                        path = asset["path"]
+                        if error is not None:
+                            failures.append((path, f"vision: {error}"))
+                            vision_results[path] = None
+                            return
+                        if tags is None:
+                            # no preview to show (Yoink has no thumbnail for this kind of file)
+                            skipped_previews.append(path)
+                            vision_results[path] = None
+                            return
+                        vision_fetched += 1
+                        vision_results[path] = tags
+                        remember(vision_model, key_of(vision_model, asset, True), asset, tags, cache_file)
+
+                    def look(payload: tuple[int, dict]) -> list[str] | None:
+                        i, asset = payload
+                        png = make_preview(args.cli, asset["path"], os.path.join(thumbs, f"{i}.png"))
+                        if png is None:
+                            return None
+                        return vision_tagger.ask(asset, base64.b64encode(png).decode("ascii"))
+
+                    fatal = run_pass(todo, look, concurrency, vision_done)
+                    cache_file.flush()
+                if fatal:
+                    print(f"stopped: {fatal}", file=sys.stderr)
+                    return 2
+                print(
+                    f"vision pass: {len(candidates)} file(s), {vision_fetched} asked, {vision_cached} from cache, "
+                    f"{len(skipped_previews)} had no preview, {time.monotonic() - started:.0f}s",
+                    file=sys.stderr, flush=True,
+                )
+
+    # ---- the plan: vision tags first (it looked at the file), then extra tags from the names
+    counts: dict[str, int] = {}
+    planned = 0
+    with args.out.open("w", encoding="utf-8") as plan:
+        for asset in chosen:
+            path = asset["path"]
+            if path not in text_results:
+                continue  # failed in the names pass, already reported
+            existing = {t.lower() for t in asset.get("tags") or []}
+            combined: list[str] = []
+            for tag in (vision_results.get(path) or []) + text_results.get(path, []):
+                if tag not in combined:
+                    combined.append(tag)
+            added = [t for t in combined[:max_tags] if t not in existing]
+            if added:
+                plan.write(json.dumps({"path": path, "tags": added}, ensure_ascii=False) + "\n")
+                planned += 1
+                for tag in added:
+                    counts[tag] = counts.get(tag, 0) + 1
 
     elapsed = time.monotonic() - started
-    print(f"\nplan written to {args.out}: {planned} file(s) would get tags ({fetched} new answers, {cached} from cache, {elapsed:.0f}s)")
+    print(f"\nplan written to {args.out}: {planned} file(s) would get tags ({elapsed:.0f}s)")
     if counts:
         print("most common tags:")
         for tag, n in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:25]:
             print(f"  {tag:<22} {n}")
+    if skipped_previews:
+        print(
+            f"{len(skipped_previews)} file(s) had no preview Yoink could make, so the vision model did not see them",
+            file=sys.stderr,
+        )
     if failures:
         print(f"{len(failures)} file(s) failed and were skipped:", file=sys.stderr)
         for path, error in failures[:10]:
