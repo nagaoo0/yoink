@@ -185,6 +185,8 @@ pub struct Query {
     /// names of chosen tags, a file needs all of them
     pub tagged: Vec<String>,
     pub sort: Sort,
+    /// lowercase extensions without the dot that are left out of results and counts
+    pub hidden_extensions: Vec<String>,
 }
 
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
@@ -349,6 +351,9 @@ impl Library {
                 continue;
             }
             let extension = file.extension();
+            if q.hidden_extensions.iter().any(|h| h == extension) {
+                continue;
+            }
             let typed = |e: &Extension| match e {
                 Extension::Is(e) => extension == *e,
                 Extension::Starts(start) => extension.starts_with(start),

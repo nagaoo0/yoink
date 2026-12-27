@@ -415,6 +415,7 @@ impl State {
             tagged: self.tagged.clone(),
             sort: self.browse.sort,
             extensions: self.views.extensions.on.clone(),
+            hidden_extensions: self.settings.hidden_extensions.clone(),
         }
     }
 

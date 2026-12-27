@@ -270,6 +270,57 @@ fn following_a_linked_file_clears_filters_that_would_hide_it() {
 }
 
 #[test]
+fn extension_menu_lists_the_most_common_first() {
+    let mut rt = app();
+    rt.update(|s, _| {
+        s.views.extensions.on = vec!["rare".into()];
+        s.views.extensions.counts = vec![
+            ("obj".into(), 1),
+            ("png".into(), 4),
+            ("fbx".into(), 2),
+            ("jpg".into(), 2),
+        ];
+    });
+    assert_eq!(
+        rt.state.views.extensions.listed(),
+        vec![
+            ("png".into(), 4),
+            ("fbx".into(), 2),
+            ("jpg".into(), 2),
+            ("obj".into(), 1),
+            ("rare".into(), 0),
+        ]
+    );
+}
+
+#[test]
+fn hidden_extensions_stay_out_of_the_grid_and_the_extension_menu() {
+    let mut rt = app();
+    rt.update(|s, _| {
+        s.settings.hidden_extensions = vec!["png".into()];
+        s.query_changed();
+    });
+    settle(&mut rt);
+    assert!(rt.state.hits.iter().all(|f| f.extension() != "png"));
+    assert!(
+        rt.state
+            .views
+            .extensions
+            .counts
+            .iter()
+            .all(|(e, _)| e != "png")
+    );
+    assert!(
+        rt.state
+            .views
+            .extensions
+            .listed()
+            .iter()
+            .all(|(e, _)| e != "png")
+    );
+}
+
+#[test]
 fn typed_extensions_filter_too() {
     for typed in [".fbx", "ext:fbx"] {
         let mut rt = app();

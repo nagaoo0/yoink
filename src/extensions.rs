@@ -32,10 +32,12 @@ impl Extensions {
         let typed = typed.trim_start_matches('.');
         let mut all = self.counts.clone();
         for on in &self.on {
-            if let Err(at) = all.binary_search_by(|(e, _)| e.cmp(on)) {
-                all.insert(at, (on.clone(), 0));
+            if !all.iter().any(|(e, _)| e == on) {
+                all.push((on.clone(), 0));
             }
         }
+        // most common first, then by name
+        all.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         all.retain(|(e, _)| e.contains(typed));
         all
     }

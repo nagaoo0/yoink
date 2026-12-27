@@ -21,8 +21,12 @@ pub struct TagSettings {
     base: Tagging,
     pub host: TextEdit,
     pub model: TextEdit,
+    /// empty turns the vision pass off
+    pub vision: TextEdit,
     pub rules: TextEdit,
     pub vocab: TextEdit,
+    /// comma or space separated extensions to leave out of the library view
+    pub hidden: TextEdit,
     pub max_tags: u32,
     pub concurrency: u32,
     pub include_tagged: bool,
@@ -46,8 +50,10 @@ impl TagSettings {
             base: config.clone(),
             host: TextEdit::new(config.ai.host.clone()),
             model: TextEdit::new(config.ai.model.clone()),
+            vision: TextEdit::new(config.ai.vision_model.clone()),
             rules: TextEdit::new(config.tags.rules.clone()),
             vocab: TextEdit::new(config.tags.vocab.clone()),
+            hidden: TextEdit::default(),
             max_tags: config.tags.max_tags,
             concurrency: config.ai.concurrency,
             include_tagged: config.tags.include_tagged,
@@ -62,6 +68,7 @@ impl TagSettings {
         let mut config = self.base.clone();
         config.ai.host = self.host.text.clone();
         config.ai.model = self.model.text.clone();
+        config.ai.vision_model = self.vision.text.clone();
         config.ai.concurrency = self.concurrency;
         config.tags.max_tags = self.max_tags;
         config.tags.include_tagged = self.include_tagged;
@@ -77,7 +84,9 @@ impl State {
             .data_dir
             .as_ref()
             .map_or_else(Tagging::default, |dir| Tagging::load(dir));
-        self.tag_settings = Some(Box::new(TagSettings::from_config(&config)));
+        let mut draft = TagSettings::from_config(&config);
+        draft.hidden = TextEdit::new(self.settings.hidden_extensions.join(", "));
+        self.tag_settings = Some(Box::new(draft));
     }
 
     pub fn close_tag_settings(&mut self) {
@@ -100,7 +109,22 @@ impl State {
             draft.error = Some(format!("Could not save the settings: {e}"));
             return;
         }
+        let mut hidden: Vec<String> = draft
+            .hidden
+            .text
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .map(|e| e.trim().trim_start_matches('.').to_ascii_lowercase())
+            .filter(|e| !e.is_empty())
+            .collect();
+        hidden.sort();
+        hidden.dedup();
+        let changed = hidden != self.settings.hidden_extensions;
+        self.settings.hidden_extensions = hidden;
+        self.save_settings();
         self.tag_settings = None;
+        if changed {
+            self.query_changed();
+        }
     }
 
     /// asks the Ollama at the address in the field which models it has, off the UI thread
@@ -168,6 +192,12 @@ impl State {
     pub fn use_tag_model(&mut self, model: &str) {
         if let Some(draft) = self.tag_settings.as_mut() {
             draft.model = TextEdit::new(model);
+        }
+    }
+
+    pub fn use_tag_vision_model(&mut self, model: &str) {
+        if let Some(draft) = self.tag_settings.as_mut() {
+            draft.vision = TextEdit::new(model);
         }
     }
 
@@ -295,6 +325,38 @@ fn model_chips(draft: &TagSettings) -> Option<El> {
     )
 }
 
+fn vision_chips(draft: &TagSettings) -> Option<El> {
+    if draft.models.is_empty() {
+        return None;
+    }
+    let wanted = draft.vision.text.trim();
+    let mut chips = row().w_full().gap(theme::GAP_TIGHT).flex_wrap();
+    for (i, name) in draft.models.iter().enumerate() {
+        let chosen = !wanted.is_empty() && same_model(name, wanted);
+        let pick = name.clone();
+        let label = format!("Use {name} as vision model");
+        let mut chip = button(format!("use-vision-model-{i}"), &label)
+            .help(format!("Use {name} as the vision model"))
+            .child(text(name.clone()).font(theme::LABEL).color(if chosen {
+                theme::text()
+            } else {
+                theme::text_dim()
+            }));
+        if chosen {
+            chip = chip.fill(theme::hover());
+        }
+        chips = chips.child(chip.on_press(move |s: &mut State| s.use_tag_vision_model(&pick)));
+    }
+    Some(
+        col()
+            .key("ai-vision-models")
+            .w_full()
+            .gap(theme::GAP_TIGHT)
+            .child(caption("Installed models, click one for the vision model:"))
+            .child(chips),
+    )
+}
+
 /// what the vocabulary box says under itself: how many tags there are, or what is wrong with it
 fn vocab_note(words: &str) -> (String, bool) {
     match parse_vocab(words) {
@@ -331,6 +393,15 @@ pub fn overlay(s: &State) -> Option<El> {
         .on_change(|s: &mut State, _| s.clear_settings_error())
         .build(&kit)
         .key("set-model");
+    let vision = TextInput::new(&draft.vision)
+        .placeholder("none")
+        .label("Vision model")
+        .width(None)
+        .reveal_caret_on_focus(true)
+        .on_edit(|s: &mut State| &mut s.tag_settings.as_mut().unwrap().vision)
+        .on_change(|s: &mut State, _| s.clear_settings_error())
+        .build(&kit)
+        .key("set-vision");
     let rules = TextArea::new(&draft.rules)
         .rows(8)
         .width(None)
@@ -351,6 +422,16 @@ pub fn overlay(s: &State) -> Option<El> {
         .on_change(|s: &mut State, _| s.clear_settings_error())
         .build(&kit)
         .key("set-vocab");
+
+    let hidden = TextInput::new(&draft.hidden)
+        .placeholder("for example: py, txt, blend1")
+        .label("Hidden extensions")
+        .width(None)
+        .reveal_caret_on_focus(true)
+        .on_edit(|s: &mut State| &mut s.tag_settings.as_mut().unwrap().hidden)
+        .on_change(|s: &mut State, _| s.clear_settings_error())
+        .build(&kit)
+        .key("set-hidden");
 
     let max_tags = Slider::new("set-max-tags", draft.max_tags as f32)
         .range(1.0..=10.0)
@@ -406,6 +487,16 @@ pub fn overlay(s: &State) -> Option<El> {
         .child(host)
         .child(label("Model").key("ai-model-label"))
         .child(model)
+        .child(label("Vision model (optional)").key("ai-vision-label"))
+        .child(vision)
+        .child(
+            caption(
+                "A small vision model (for example gemma3:4b or qwen2.5vl:3b) looks at the \
+                 previews of files whose names say little or that the text pass could not tag. \
+                 Leave empty to tag from names only.",
+            )
+            .key("ai-vision-help"),
+        )
         .child(
             row()
                 .key("ai-test-row")
@@ -425,6 +516,9 @@ pub fn overlay(s: &State) -> Option<El> {
         ai = ai.child(status);
     }
     if let Some(chips) = model_chips(draft) {
+        ai = ai.child(chips);
+    }
+    if let Some(chips) = vision_chips(draft) {
         ai = ai.child(chips);
     }
     ai = ai.child(
@@ -491,6 +585,19 @@ pub fn overlay(s: &State) -> Option<El> {
                 .w_full()
                 .gap(theme::GAP_WIDE)
                 .child(ai)
+                .child(
+                    col()
+                        .w_full()
+                        .gap(theme::GAP)
+                        .child(heading("Library view").key("view-heading"))
+                        .child(
+                            caption(
+                                "Hidden extensions stay in the index and in files on disk, but are left out of Yoink's listings, counts and search. Separate them with commas or spaces, for example: py, txt, blend1.",
+                            )
+                            .key("hidden-help"),
+                        )
+                        .child(hidden),
+                )
                 .child(rules_part)
                 .child(vocab_part),
         );

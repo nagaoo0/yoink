@@ -232,6 +232,7 @@ pub fn search(snapshot: &Snapshot, request: &SearchRequest) -> Result<SearchResu
             by: sort_by,
             descending: request.descending,
         },
+        hidden_extensions: Vec::new(),
     };
     let hits = library.search(&query);
     let total = hits.files.len();

@@ -27,6 +27,8 @@ pub struct Settings {
     pub told_about_tray: bool,
     /// coding agents may change tags, collections and links through the local listener
     pub agents_on: bool,
+    /// lowercase extensions without the dot that Yoink leaves out of listings and search
+    pub hidden_extensions: Vec<String>,
 }
 
 fn file(data_dir: &Path) -> PathBuf {
