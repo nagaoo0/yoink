@@ -167,6 +167,16 @@ pub struct UndoParams {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct DuplicateParams {
+    /// ignore files smaller than this many bytes
+    #[serde(default)]
+    pub min_size: Option<u64>,
+    /// how many groups to return, 50 by default
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct DownloadParams {
     /// full paths of Git LFS stand-in files to download
     pub files: Vec<String>,
@@ -361,6 +371,22 @@ impl YoinkServer {
     fn undo(&self, Parameters(params): Parameters<UndoParams>) -> Result<String, String> {
         let answer = tools::undo(&self.data_dir, params.id)?;
         Ok(serde_json::to_string_pretty(&answer).unwrap_or_default())
+    }
+
+    /// Finds indexed files that have exactly the same size, largest wasted space first.
+    /// Same size is a hint, not proof: open them with preview before deleting anything.
+    #[tool]
+    fn duplicates(
+        &self,
+        Parameters(params): Parameters<DuplicateParams>,
+    ) -> Result<String, String> {
+        let snapshot = self.snapshot()?;
+        let found = tools::duplicates(
+            &snapshot,
+            params.min_size.unwrap_or(1),
+            params.limit.unwrap_or(50),
+        );
+        Ok(serde_json::to_string(&found).unwrap_or_default())
     }
 
     /// Downloads Git LFS stand-in files from their server so they become the real files.

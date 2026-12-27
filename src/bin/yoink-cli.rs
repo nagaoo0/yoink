@@ -49,6 +49,7 @@ fn run(args: &[String]) -> Result<(), String> {
         "undo" => undo(rest, json),
         "queue-delete" => queue_delete(rest, json),
         "download" => download(rest, json),
+        "duplicates" => duplicates(rest, json),
         "mcp" => mcp::serve(yoink::indexer::data_dir()),
         other => Err(format!("unknown command '{other}'. {}", usage())),
     }
@@ -75,6 +76,7 @@ fn usage() -> String {
        undo [--id N]\n\
        queue-delete PATH... --reason TEXT [--remove]\n\
        download PATH...\n\
+       duplicates [--min-size BYTES] [--limit N]\n\
        mcp\n\
      \n\
      tag, untag, collect, link, unlink, move and undo need the app running with\n\
@@ -519,6 +521,42 @@ fn move_files(args: &[String], json_out: bool) -> Result<(), String> {
             "Moved {} file(s). Undo number {}.",
             answer["moved"], answer["undo_id"]
         );
+    }
+    Ok(())
+}
+
+fn duplicates(args: &[String], json_out: bool) -> Result<(), String> {
+    let flags = Flags::parse(args, &["min-size", "limit"], &[], "duplicates")?;
+    let min_size = match flags.one("min-size") {
+        None => 1u64,
+        Some(text) => text.parse::<u64>().map_err(|_| {
+            usage_error(
+                "duplicates",
+                &format!("--min-size must be a number, got '{text}'"),
+            )
+        })?,
+    };
+    let limit = number(&flags, "limit", 50, "duplicates")?;
+    let snapshot = Snapshot::load()?;
+    let found = tools::duplicates(&snapshot, min_size, limit);
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&found).unwrap());
+        return Ok(());
+    }
+    println!(
+        "{} groups of same-size files, {} could be saved",
+        found.groups,
+        yoink::format::size_label(found.wasted)
+    );
+    for group in &found.items {
+        println!(
+            "{} each ({} wasted)",
+            yoink::format::size_label(group.size),
+            yoink::format::size_label(group.wasted)
+        );
+        for path in &group.files {
+            println!("  {path}");
+        }
     }
     Ok(())
 }

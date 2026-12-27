@@ -698,6 +698,54 @@ pub fn move_files(
     app_call(data_dir, request)
 }
 
+#[derive(Serialize)]
+pub struct DuplicateGroup {
+    pub size: u64,
+    pub wasted: u64,
+    pub files: Vec<String>,
+}
+
+#[derive(Serialize)]
+pub struct DuplicatesResult {
+    pub groups: usize,
+    pub wasted: u64,
+    pub items: Vec<DuplicateGroup>,
+}
+
+/// files of the same size, largest wasted space first; size zero is ignored
+pub fn duplicates(snapshot: &Snapshot, min_size: u64, limit: usize) -> DuplicatesResult {
+    let mut by_size: BTreeMap<u64, Vec<String>> = BTreeMap::new();
+    for file in &snapshot.library.files {
+        if file.size >= min_size.max(1) && Path::new(&file.path).is_file() {
+            by_size
+                .entry(file.size)
+                .or_default()
+                .push(file.path.clone());
+        }
+    }
+    let mut groups: Vec<DuplicateGroup> = by_size
+        .into_iter()
+        .filter(|(_, files)| files.len() > 1)
+        .map(|(size, mut files)| {
+            files.sort();
+            DuplicateGroup {
+                size,
+                wasted: size.saturating_mul(files.len() as u64 - 1),
+                files,
+            }
+        })
+        .collect();
+    groups.sort_by(|a, b| b.wasted.cmp(&a.wasted).then_with(|| a.size.cmp(&b.size)));
+    let total_wasted: u64 = groups.iter().map(|g| g.wasted).sum();
+    let total_groups = groups.len();
+    groups.truncate(limit.max(1));
+    DuplicatesResult {
+        groups: total_groups,
+        wasted: total_wasted,
+        items: groups,
+    }
+}
+
 pub fn queue_delete(
     data_dir: &Path,
     files: Vec<String>,
