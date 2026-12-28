@@ -98,7 +98,8 @@ GENERIC_RE = re.compile(
     r"|\d+"
     r"|[0-9a-f]{8,}"
     r"|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
-    r"|[a-z]{1,3}\d*"
+    r"|[a-z]{1,2}\d*"
+    r"|[bcdfghjklmnpqrstvwxz]{3}\d*"
     r")$"
 )
 TRAILING_RE = re.compile(r"[\s_\-]*(?:copy|final|new|v\d+)(?:[\s_\-]*\d+)*$")
@@ -203,7 +204,7 @@ def load_config(path: Path) -> dict:
     if not path.is_file():
         return config
     try:
-        saved = json.loads(path.read_text(encoding="utf-8"))
+        saved = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError) as error:
         print(f"warning: cannot read {path} ({error}); using the built-in defaults", file=sys.stderr)
         return config
@@ -238,7 +239,8 @@ def parse_vocab(text: str, where: str = "the vocabulary") -> tuple[list[str], di
         aliases[name] = [a for a in dict.fromkeys(words) if a and a != name]
     if not tags:
         sys.exit(f"{where}: no tags in the vocabulary (add them in Yoink's Settings window)")
-    digest = hashlib.sha1("\n".join(tags).encode("utf-8")).hexdigest()[:12]
+    described = "\n".join(f"{tag}={','.join(aliases[tag])}" for tag in tags)
+    digest = hashlib.sha1(described.encode("utf-8")).hexdigest()[:12]
     return tags, aliases, digest
 
 
@@ -274,13 +276,20 @@ IRREGULAR_PLURALS = {
 def normalize_tokens(text: str) -> list[str]:
     """lower-case words of a name or path; camelCase, _ - . & and spaces all break words"""
     text = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", text)
-    text = re.sub(r"(?<=[A-Z])(?=[A-Z][a-z])", " ", text)
+    # but the s of LODs or UVs stays on its word
+    text = re.sub(r"(?<=[A-Z])(?=[A-Z](?!s(?![a-z]))[a-z])", " ", text)
     return re.findall(r"[a-z0-9]+", text.lower())
+
+
+def takes_es(word: str) -> bool:
+    return word.endswith(("s", "x", "z", "ch", "sh", "o"))
 
 
 def plural_forms(word: str) -> set[str]:
     """simple plural spellings of a word, plus its irregular one"""
-    forms = {word + "s", word + "es", word}
+    forms = {word + "s", word}
+    if takes_es(word):
+        forms.add(word + "es")
     if word.endswith("y") and len(word) > 1 and word[-2] not in "aeiouy":
         forms.add(word[:-1] + "ies")
     if word.endswith("f"):
@@ -303,9 +312,8 @@ def matching_forms(word: str) -> set[str]:
     if word.endswith("ves") and len(word) > 3:
         forms.add(word[:-3] + "f")
         forms.add(word[:-3] + "fe")
-    if word.endswith("es") and len(word) > 2:
+    if word.endswith("es") and len(word) > 2 and takes_es(word[:-2]):
         forms.add(word[:-2])
-        forms.add(word[:-1])
     if word.endswith("s") and not word.endswith("ss") and len(word) > 1:
         forms.add(word[:-1])
     return forms
@@ -333,8 +341,9 @@ def _plain_matcher(pattern: str, where: str, number: int) -> dict:
         sys.exit(f"{where}, auto rule line {number}: the pattern is empty")
     return {
         "kind": "plain",
-        "words": [w.lower() for w in words],
-        "words_set": {w.lower() for w in words},
+        # only ext compares these, with or without the dot
+        "words": [w.lower().lstrip(".") for w in words],
+        "words_set": {w.lower().lstrip(".") for w in words},
         "forms": [[matching_forms(word) for word in phrase] for phrase in phrases],
     }
 
@@ -688,7 +697,7 @@ class Tagger:
                 ],
                 "stream": False,
                 "format": self.schema,
-                "options": {"temperature": 0, "num_ctx": OLLAMA_NUM_CTX, "num_predict": 128},
+                "options": {"temperature": 0, "num_ctx": OLLAMA_NUM_CTX, "num_predict": max_tokens},
                 "keep_alive": self.keep_alive,
                 "think": self.think,
             }
@@ -735,8 +744,9 @@ class Tagger:
 
     def ask(self, asset: dict, image: str | None = None) -> list[str]:
         reasoning_off = self.provider == "lmstudio" and self.reasoning_off
-        max_tokens = 256
-        long_tried = False
+        # thinking comes out of the same budget
+        max_tokens = 2048 if self.think else 256
+        long_tried = self.think
         last: Exception | None = None
         attempt = 0
         while attempt < 3:
@@ -881,7 +891,8 @@ def load_cache(path: Path) -> dict[str, list[str]]:
     cache: dict[str, list[str]] = {}
     if not path.is_file():
         return cache
-    with path.open(encoding="utf-8") as handle:
+    # a line cut inside a character then just fails to parse
+    with path.open(encoding="utf-8", errors="replace") as handle:
         for line in handle:
             try:
                 record = json.loads(line)
@@ -901,7 +912,8 @@ def load_assets(path: Path) -> list[dict]:
     else:
         text = raw.decode("utf-8-sig", "replace")
     assets = []
-    for number, line in enumerate(text.splitlines(), 1):
+    # not splitlines: names may hold other separators, which json leaves as they are
+    for number, line in enumerate(text.split("\n"), 1):
         line = line.strip()
         if not line:
             continue
@@ -973,22 +985,34 @@ def apply_plan(plan_path: Path, cli: str, max_files: int, max_chars: int) -> int
         batch: list[str] = []
         chars = 0
 
-        def flush() -> None:
-            nonlocal batch, chars, ok, failed
-            if not batch:
-                return
+        def send(files: list[str]) -> None:
+            nonlocal ok, failed
             try:
                 done = subprocess.run(
-                    [cli, "tag", tag, *batch], capture_output=True, text=True, encoding="utf-8", errors="replace"
+                    [cli, "tag", tag, *files], capture_output=True, text=True, encoding="utf-8", errors="replace"
                 )
             except FileNotFoundError:
                 sys.exit(f"cannot run '{cli}'. Put yoink-cli on PATH or pass --cli with its full path")
             if done.returncode == 0:
-                ok += len(batch)
-            else:
-                failed += len(batch)
-                message = (done.stderr or done.stdout).strip().splitlines()
-                print(f"  '{tag}': {message[-1] if message else 'yoink-cli failed'}", file=sys.stderr)
+                ok += len(files)
+                return
+            message = (done.stderr or done.stdout).strip().splitlines()
+            reason = message[-1].removeprefix("error: ") if message else "yoink-cli failed"
+            # halving cannot help when the app takes no changes at all
+            if "Yoink isn't running" in reason or "Yoink is not running" in reason:
+                sys.exit(f"stopped: {reason}")
+            # one bad path rejects the whole call, so narrow it down
+            if len(files) > 1:
+                send(files[: len(files) // 2])
+                send(files[len(files) // 2 :])
+                return
+            failed += 1
+            print(f"  '{tag}': {files[0]}: {reason}", file=sys.stderr)
+
+        def flush() -> None:
+            nonlocal batch, chars
+            if batch:
+                send(batch)
             batch = []
             chars = 0
 

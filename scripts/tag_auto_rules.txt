@@ -230,7 +230,7 @@ name: surreal | surrealism | dreamlike => surreal
 name: eldritch | lovecraftian => eldritch
 name: cute | kawaii | adorable => cute
 name: blueprint | blueprints => blueprint
-name: re:(?<![a-z])lod[ _-]?\d*(?![a-z]) & kind: model => lod
+name: re:(?<![a-z])lods?[ _-]?\d*(?![a-z]) & kind: model => lod
 
 # ---- props and furniture, from the file name (model files only)
 name: crate | crates & kind: model => crate, prop
