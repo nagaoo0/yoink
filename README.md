@@ -18,6 +18,7 @@ It is written in Rust, with the user interface built on [Rune](https://github.co
 - Drag files out to other programs.
 - Copy files to a folder, open them in a program you add, or send them to Blender or to a running Unreal Editor. These use temporary copies and stay on your PC. For Unreal, Python remote execution has to be enabled in the editor.
 - Read Unreal packages (.uasset, .umap): the thumbnail saved in the package, its class and engine version, and the packages it needs.
+- Show the git repositories in your folders with their branch, mark files that are changed, new or in conflict, and filter by those marks. Git LFS files that are not downloaded yet are marked too. Needs Git installed.
 - Closing the window keeps Yoink in the tray. It goes on making thumbnails at low priority; pause or resume from the tray menu.
 - A short logo intro plays at start. It can be turned off in the About panel.
 
@@ -124,8 +125,11 @@ The first runs only write `tag_plan.jsonl` so you can read what would be tagged;
 
 ## Your files
 
-Yoink reads your files to index them and to make thumbnails. It does not move, rename, edit or delete the files in your folders.
+Yoink reads your files to index them and to make thumbnails. It never edits what is inside them, except when a Git LFS file is downloaded, and it only moves, renames or deletes files when you allow it:
 
+- Coding agents can move or rename files only while "Let coding agents make changes" is on. `undo` puts a move back.
+- Files queued for deletion stay where they are until you choose Delete, which sends them to the Windows Recycle Bin.
+- Downloading a Git LFS file through `yoink-cli` replaces its small stand-in with the real file. Coding agents can do this through the MCP server too, even while that setting is off.
 - "Copy to folder" writes copies to a folder you choose, outside the folders Yoink lists.
 - Sending to Blender or Unreal uses temporary copies.
 - "Open in" and drag and drop hand your original files to another program. What that program does with them is up to it.

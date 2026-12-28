@@ -1,0 +1,583 @@
+# Default automatic tagging rules for scripts/tag_library.py (no model needed)
+#
+# Each rule is one line:
+#
+#   [target:] pattern => tag, tag
+#
+# Targets (and what they look at):
+#   any     file name, folder, linked and missing file names (the default)
+#   name    the file name, with extension          stem    the file name without extension
+#   folder  folders between the library root and the file
+#   path    the path relative to the library root  ext     the extension, without the dot
+#   kind    Yoink's type: model, texture, material, work file, engine file, document, audio, video, code...
+#   root    the library folder's own name          linked  names of files linked to it
+#   missing names of linked files that are missing on disk
+#
+# How a pattern matches:
+#   - case does not matter, and camelCase, "_", "-", ".", spaces and "&" all count as word breaks,
+#     so "hard surface" matches HardSurface, hard_surface and hard-surface;
+#   - whole words match, and simple plurals count (crate matches crates, foot matches feet);
+#   - separate alternatives with "|":        name: rough | roughness
+#   - "re:" makes the pattern a regular expression: name: re:(?<![a-z])lod[ _-]?\d
+#   - join conditions with "&" (all must match): folder: props & kind: model
+#
+# Tags are added in rule order, top to bottom, so the ones you care most about come first.
+# Automatic tags run before any model pass and are kept to the same max tags per file, so a file
+# whose automatic tags already fill the limit is not sent to the model.
+# Only tags from the vocabulary (tag_vocab.txt) are kept; others are skipped with a warning.
+# Lines starting with # are ignored. Empty this list to turn automatic rules off.
+
+# What the file is, from Yoink's type (also useful for documents, audio and code).
+kind: document => document
+kind: document & name: help | manual | guide | instructions | readme => manual
+kind: document & name: tutorial | tutorials | walkthrough => tutorial
+kind: document & name: blueprint | blueprints | schematic | schematics | diagram | diagrams => blueprint
+kind: document & name: reference | references | ref => reference
+kind: audio => sound
+kind: audio & name: music | soundtrack | song | theme => music
+kind: audio & name: ambient | ambience | atmosphere => ambient
+kind: audio & name: voice | dialogue | vocal | speech | vo => voice
+kind: audio & name: ui | interface | menu | click | notification | alert => ui-sound
+kind: audio & name: loop | loops | looping => loop
+kind: audio & name: foley | footstep | footsteps | impact => foley
+kind: video => video
+kind: code => code
+kind: material => material
+
+# Texture maps, from the file name (texture files only). These come before materials so the map
+# role leads; kind: texture adds the general texture tag after them.
+name: albedo | basecolor | base color | diffuse | diffuse map | color | colour & kind: texture => albedo
+name: normal | normal map | nrm | nor | normal gl | normal dx & kind: texture => normal-map
+name: rough | roughness | rgh & kind: texture => roughness-map
+name: metallic | metalness | metallic map | metal map & kind: texture => metallic-map
+name: ao | ambient occlusion | occlusion & kind: texture => ao-map
+name: height | height map | heightmap | displacement | disp & kind: texture => displacement-map
+name: specular | spec | gloss | glossiness & kind: texture => specular-map
+name: opacity | alpha | alpha mask | cutout | transparency & kind: texture => opacity-map
+name: emissive | emission | glow & kind: texture => emissive-map
+name: orm | mrao | rma | packed & kind: texture => orm
+name: mask | masks | id map & kind: texture => mask-map
+name: detail | details & kind: texture => detail-map
+name: noise & kind: texture => noise-map
+name: grunge | dirt map & kind: texture => grunge-map
+name: pbr & kind: texture => pbr
+kind: texture => texture
+
+# 2D roles, from the file name.
+name: hdri | hdris | skybox | skyboxes | panorama & kind: texture => hdri
+name: decal | decals & kind: texture => decal
+name: sprite sheet | spritesheet | sprite-sheet & kind: texture => spritesheet
+name: sprite | sprites & kind: texture => sprite
+name: tileset | tilesets | tile set & kind: texture => tileset
+name: icon | icons & kind: texture => icon
+name: pattern | patterns & kind: texture => pattern
+name: seamless | tileable | tiling & kind: texture => tileable
+name: logo | logos => logo
+name: font | fonts | typeface => font
+name: ui | interface | hud & kind: texture => ui
+name: scan | scans | photogrammetry => scan
+
+# ---- materials, from words in the file name
+name: wood | wooden | timber | lumber => wood
+name: metal | metallic | steel | iron | aluminium | aluminum => metal
+name: rust | rusty | rusted | corroded => rust
+name: gold | golden | gilded => gold
+name: silver | silvery => silver
+name: copper => copper
+name: bronze => bronze
+name: brass => brass
+name: chrome => chrome
+name: patina => patina
+name: stone | rock | rocky | boulder | boulders | cobble | cobblestone => stone
+name: concrete | cement => concrete
+name: brick | bricks | brickwork => brick
+name: marble => marble
+name: glass | glassy => glass
+name: plastic => plastic
+name: rubber | rubbery => rubber
+name: leather => leather
+name: fabric | cloth | textile => fabric
+name: silk => silk
+name: velvet => velvet
+name: wool | knitted => wool
+name: denim => denim
+name: linen => linen
+name: canvas => canvas
+name: felt => felt
+name: lace => lace
+name: paper => paper
+name: cardboard => cardboard
+name: ceramic | pottery => ceramic
+name: clay => clay
+name: terracotta => terracotta
+name: porcelain => porcelain
+name: bone => bone
+name: skin => skin
+name: fur => fur
+name: hair => hair
+name: feathers | feather | plumage => feathers
+name: crystal | gem | gemstone | jewel => crystal
+name: ice | icy => ice
+name: snow | snowy => snow
+name: water | liquid => water
+name: sand | sandy => sand
+name: dirt | soil | earth => dirt
+name: mud | muddy => mud
+name: moss | mossy => moss
+name: bark => bark
+name: asphalt | tarmac => asphalt
+name: gravel => gravel
+name: tile | tiles | tiled => tile
+name: wax => wax
+name: foam => foam
+name: sponge => sponge
+name: bamboo => bamboo
+name: wicker | rattan => wicker
+name: rope | cord | string => rope
+name: chainmail | chain mail => chainmail
+name: enamel => enamel
+name: paint | painted => paint
+name: plaster => plaster
+name: stucco => stucco
+name: thatch => thatch
+name: straw | hay => straw
+name: obsidian => obsidian
+name: jade => jade
+name: pearl => pearl
+name: ivory => ivory
+name: coral => coral
+name: lava | magma => lava
+name: oil => oil
+name: tar | bitumen => tar
+name: soot => soot
+name: ash => ash
+name: dust | dusty => dust
+name: powder => powder
+name: blood => blood
+name: slime | goo | ooze => slime
+name: neon => neon
+name: carbon fiber | carbon-fibre | carbon-fiber | carbonfibre => carbon-fiber
+name: fiberglass | fibre glass => fiberglass
+name: acrylic => acrylic
+name: resin => resin
+name: amber => amber
+
+# ---- style, genre, era and condition, from words in the file name
+name: lowpoly | low poly | low-poly => lowpoly
+name: highpoly | high poly | high-poly => highpoly
+name: stylized | stylised | stylization => stylized
+name: realistic | photoreal | photorealistic => realistic
+name: scifi | sci fi | sci-fi | science fiction => scifi
+name: futuristic => futuristic
+name: cyberpunk => cyberpunk
+name: steampunk => steampunk
+name: dieselpunk => dieselpunk
+name: solarpunk => solarpunk
+name: post apocalyptic | post-apocalyptic | wasteland => post-apocalyptic
+name: medieval | middle ages => medieval
+name: fantasy => fantasy
+name: dark fantasy | dark-fantasy | grimdark => dark-fantasy
+name: modern | contemporary => modern
+name: industrial => industrial
+name: ancient | antique | antiquity => ancient
+name: prehistoric | stone age => prehistoric
+name: norse | viking | vikings | nordic => norse
+name: egyptian => egyptian
+name: japanese => japanese
+name: chinese => chinese
+name: aztec | mayan => aztec
+name: samurai => samurai
+name: renaissance => renaissance
+name: victorian => victorian
+name: gothic => gothic
+name: baroque => baroque
+name: art deco | art-deco => art-deco
+name: western | wild west | cowboy => western
+name: military | army | tactical => military
+name: horror | scary | creepy => horror
+name: festive | christmas | holiday => festive
+name: halloween => halloween
+name: winter | frosty => winter
+name: tropical | jungle => tropical
+name: arctic | polar => arctic
+name: underwater | deep sea => underwater
+name: space | cosmic | galaxy => space
+name: ruined | ruin | ruins | abandoned | derelict => ruined
+name: damaged | broken | cracked | destroyed | wrecked => damaged
+name: dirty | grimy | grungy | grunge | stained | filthy => dirty
+name: clean => clean
+name: worn | weathered | aged => worn
+name: polished | shiny | glossy => polished
+name: burned | burnt | charred | scorched => burned
+name: melted | molten => melted
+name: frozen => frozen
+name: overgrown => overgrown
+name: retro | vintage | old school | old-school => retro
+name: ornate | intricate | decorative | embellished => ornate
+name: minimalist | minimal => minimalist
+name: cartoon | toon => cartoon
+name: anime | manga => anime
+name: pixel art | pixelart | pixel-art | 8-bit | 16-bit => pixel
+name: voxel | blocky => voxel
+name: cel shaded | cel-shaded | toon shaded => cel-shaded
+name: painterly => painterly
+name: hand painted | hand-painted | handpainted => hand-painted
+name: concept art | concept-art | conceptart => concept-art
+name: sketch | drawing | doodle => sketch
+name: line art | line-art | lineart => line-art
+name: abstract => abstract
+name: surreal | surrealism | dreamlike => surreal
+name: eldritch | lovecraftian => eldritch
+name: cute | kawaii | adorable => cute
+name: blueprint | blueprints => blueprint
+name: re:(?<![a-z])lod[ _-]?\d*(?![a-z]) & kind: model => lod
+
+# ---- props and furniture, from the file name (model files only)
+name: crate | crates & kind: model => crate, prop
+name: barrel | barrels & kind: model => barrel, prop
+name: container | box | chest & kind: model => container, prop
+name: door | doors & kind: model => door, prop
+name: window | windows & kind: model => window, prop
+name: lamp | lantern & kind: model => lamp, prop
+name: candle | candles & kind: model => candle, prop
+name: bottle | bottles | flask & kind: model => bottle, prop
+name: key | keys & kind: model => key, prop
+name: lock | padlock & kind: model => lock, prop
+name: book | books & kind: model => book, prop
+name: map | maps & kind: model => map, prop
+name: coin | coins & kind: model => coin, prop
+name: treasure | loot & kind: model => treasure, prop
+name: potion | potions | elixir & kind: model => potion, prop
+name: banner | flag | flags & kind: model => banner, prop
+name: sign | signs | signage & kind: model => sign, prop
+name: cage | cages & kind: model => cage, prop
+name: statue | statues & kind: model => statue, prop
+name: mirror | mirrors & kind: model => mirror, prop
+name: clock | clocks & kind: model => clock, prop
+name: frame | frames & kind: model => frame, prop
+name: carpet | rug & kind: model => carpet, prop
+name: curtain | curtains | drapes & kind: model => curtain, prop
+name: pillow | cushion & kind: model => pillow, prop
+name: basket | baskets & kind: model => basket, prop
+name: bag | bags | sack | pouch | satchel & kind: model => bag, prop
+name: backpack | rucksack & kind: model => backpack, prop
+name: bucket | buckets | pail & kind: model => bucket, prop
+name: pot | pots | cauldron & kind: model => pot, prop
+name: vase | vases | urn & kind: model => vase, prop
+name: torch | torches & kind: model => torch, prop
+name: chair | chairs & kind: model => chair, furniture
+name: table | tables | desk & kind: model => table, furniture
+name: sofa | couch & kind: model => sofa, furniture
+name: bench | benches & kind: model => bench, furniture
+name: shelf | shelves & kind: model => shelf, furniture
+name: cabinet | cupboard | wardrobe | dresser & kind: model => cabinet, furniture
+name: bed | beds & kind: model => bed, furniture
+name: stool | stools & kind: model => stool, furniture
+
+# ---- buildings and places, from the file name (model files only)
+name: building | buildings & kind: model => building
+name: house | houses | home | cottage | cabin & kind: model => house, building
+name: hut | huts | shack | shed & kind: model => hut
+name: tower | towers & kind: model => tower, building
+name: castle | castles | fortress & kind: model => castle, building
+name: church | churches | cathedral | chapel & kind: model => church, building
+name: temple | temples | shrine & kind: model => temple, building
+name: gate | gates & kind: model => gate
+name: arch | arches & kind: model => arch
+name: pillar | pillars | column | columns & kind: model => pillar
+name: stair | stairs | staircase & kind: model => stairs
+name: railing | railings | balustrade & kind: model => railing
+name: fence | fences & kind: model => fence
+name: platform | platforms & kind: model => platform
+name: ramp | ramps & kind: model => ramp
+name: tunnel | tunnels & kind: model => tunnel
+name: bridge | bridges & kind: model => bridge, building
+name: wall | walls & kind: model => wall
+name: floor | floors & kind: model => floor
+name: ceiling | ceilings & kind: model => ceiling
+name: roof | roofs | rooftop & kind: model => roof
+name: well | wells & kind: model => well
+name: windmill | windmills & kind: model => windmill, building
+name: lighthouse | lighthouses & kind: model => lighthouse, building
+name: cave | caves | cavern & kind: model => cave
+name: dungeon | dungeons & kind: model => dungeon
+name: room | rooms & kind: model => room
+name: corridor | corridors | hallway & kind: model => corridor
+name: bunker | bunkers | shelter & kind: model => bunker, building
+name: hangar | hangars & kind: model => hangar, building
+name: warehouse | warehouses & kind: model => warehouse, building
+name: factory | factories & kind: model => factory, building
+name: laboratory | lab & kind: model => laboratory, building
+name: smithy | forge & kind: model => smithy, building
+name: tavern | inn & kind: model => tavern, building
+name: shop | shops | store & kind: model => shop, building
+name: village | villages & kind: model => village
+name: town | towns & kind: model => town
+name: city | cities & kind: model => city
+name: street | streets | avenue & kind: model => street
+
+# ---- vehicles, from the file name (model files only)
+name: car | cars | sedan | coupe & kind: model => car, vehicle
+name: truck | trucks | lorry | pickup & kind: model => truck, vehicle
+name: van | vans | minivan & kind: model => van, vehicle
+name: bus | buses | coach & kind: model => bus, vehicle
+name: motorcycle | motorcycles | motorbike & kind: model => motorcycle, vehicle
+name: bike | bikes | bicycle | cycle & kind: model => bike, vehicle
+name: boat | boats | rowboat | dinghy | speedboat & kind: model => boat, vehicle
+name: ship | ships | vessel | sailboat | galleon | freighter & kind: model => ship, vehicle
+name: submarine | submarines | submersible & kind: model => submarine, vehicle
+name: aircraft | airplane | plane | jet | airliner & kind: model => aircraft, vehicle
+name: helicopter | helicopters | chopper & kind: model => helicopter, vehicle
+name: drone | drones | quadcopter & kind: model => drone, vehicle
+name: spaceship | spaceships | starship | spacecraft & kind: model => spaceship, vehicle
+name: rocket | rockets | launch vehicle & kind: model => rocket, vehicle
+name: train | trains | locomotive | railcar | tram & kind: model => train, vehicle
+name: wagon | wagons | cart | carriage & kind: model => wagon, vehicle
+name: sled | sledge & kind: model => sled, vehicle
+name: wheel | wheels | rim & kind: model => wheel
+name: tire | tires | tyre | tyres & kind: model => tire
+name: propeller | propellers | rotor & kind: model => propeller
+name: thruster | thrusters & kind: model => thruster
+
+# ---- weapons, from the file name (model files only)
+name: sword | swords | blade | blades | katana | longsword & kind: model => sword, weapon
+name: knife | knives | dagger | bayonet & kind: model => knife, weapon
+name: axe | axes | hatchet & kind: model => axe, weapon
+name: mace | maces | flail | morningstar & kind: model => mace, weapon
+name: club | clubs | cudgel & kind: model => club, weapon
+name: spear | spears | lance | pike & kind: model => spear, weapon
+name: polearm | polearms | halberd | glaive & kind: model => polearm, weapon
+name: bow | bows | longbow & kind: model => bow, weapon
+name: crossbow | crossbows & kind: model => crossbow, weapon
+name: arrow | arrows & kind: model => arrow, weapon
+name: shield | shields | buckler & kind: model => shield
+name: gun | guns | firearm | firearms & kind: model => gun, weapon
+name: pistol | pistols | handgun | revolver & kind: model => pistol, weapon
+name: rifle | rifles | carbine & kind: model => rifle, weapon
+name: shotgun | shotguns & kind: model => shotgun, weapon
+name: sniper | snipers & kind: model => sniper, weapon
+name: cannon | cannons | artillery & kind: model => cannon, weapon
+name: launcher | launchers | bazooka & kind: model => launcher, weapon
+name: grenade | grenades & kind: model => grenade, weapon
+name: bomb | bombs | dynamite | explosive | explosives & kind: model => bomb, weapon
+name: ammo | ammunition | bullets | shells & kind: model => ammo
+name: scope | scopes | sight & kind: model => scope
+name: staff | staffs | stave & kind: model => staff, weapon
+name: wand | wands & kind: model => wand, weapon
+name: scythe | scythes & kind: model => scythe, weapon
+name: whip | whips & kind: model => whip, weapon
+
+# ---- tools, machinery and technology, from the file name (model files only)
+name: tool | tools | implement & kind: model => tool
+name: wrench | wrenches | spanner & kind: model => wrench, tool
+name: screwdriver | screwdrivers & kind: model => screwdriver, tool
+name: pliers & kind: model => pliers, tool
+name: drill | drills & kind: model => drill, tool
+name: saw | saws & kind: model => saw, tool
+name: shovel | shovels | spade & kind: model => shovel, tool
+name: pickaxe | pickaxes | pick & kind: model => pickaxe, tool
+name: crowbar | crowbars | pry bar & kind: model => crowbar, tool
+name: chain | chains & kind: model => chain
+name: hook | hooks & kind: model => hook
+name: buckle | buckles & kind: model => buckle
+name: hinge | hinges & kind: model => hinge
+name: bolt | bolts | screw | screws | nut | nuts | fastener | fasteners & kind: model => bolt
+name: gear | gears | cog | cogwheel & kind: model => gear
+name: spring | springs | coil spring & kind: model => coil-spring
+name: lever | levers & kind: model => lever
+name: valve | valves & kind: model => valve
+name: pipe | pipes | plumbing | tubing & kind: model => pipe
+name: vent | vents | grille | grate & kind: model => vent
+name: hatch | hatches & kind: model => hatch
+name: panel | panels | plating & kind: model => panel
+name: bracket | brackets & kind: model => bracket
+name: clamp | clamps & kind: model => clamp
+name: handle | handles | grip & kind: model => handle
+name: knob | knobs | dial | switch & kind: model => knob
+name: machine | machines | machinery | apparatus & kind: model => machine
+name: engine | engines | motor | motors & kind: model => engine, machine
+name: turbine | turbines & kind: model => turbine, machine
+name: reactor | reactors & kind: model => reactor, machine
+name: generator | generators & kind: model => generator, machine
+name: battery | batteries & kind: model => battery, electronics
+name: electronics | electronic | gadget | gadgets & kind: model => electronics
+name: circuit | circuits | circuit board | pcb | motherboard & kind: model => circuit, electronics
+name: chip | chips | microchip | cpu | processor & kind: model => chip, electronics
+name: screen | screens | monitor | display & kind: model => screen
+name: keyboard | keyboards & kind: model => keyboard, electronics
+name: console | consoles | control panel | terminal & kind: model => console
+name: antenna | antennas | antennae | aerial & kind: model => antenna
+name: satellite | satellites & kind: model => satellite
+name: sensor | sensors & kind: model => sensor
+name: camera | cameras & kind: model => camera, electronics
+name: speaker | speakers & kind: model => speaker, electronics
+name: microphone | microphones | mic | mics & kind: model => microphone, electronics
+name: cable | cables | wire | wires & kind: model => cable
+name: hologram | holograms | holographic & kind: model => hologram
+name: laser | lasers & kind: model => laser
+name: cyberware | implant | implants | augmentation & kind: model => cyberware, cyberpunk
+name: robot | robots | android | droid | automaton & kind: model => robot
+name: mech | mechs | mecha | exosuit | walker & kind: model => mech, robot
+name: cyborg | cyborgs | bionic & kind: model => cyborg
+
+# ---- characters, creatures and body parts, from the file name (model files only)
+name: character | characters | avatar | npc & kind: model => character
+name: creature | creatures | beast | critter & kind: model => creature
+name: human | humans | person | people & kind: model => human
+name: humanoid | humanoids & kind: model => humanoid
+name: male | man | masculine & kind: model => male
+name: female | woman | feminine & kind: model => female
+name: child | children | kid | kids & kind: model => child
+name: face | faces & kind: model => face
+name: head | heads & kind: model => head
+name: eye | eyes & kind: model => eye
+name: teeth | tooth | fang | fangs | tusk | tusks & kind: model => teeth
+name: hand | hands & kind: model => hand
+name: arm | arms & kind: model => arm
+name: leg | legs & kind: model => leg
+name: foot | feet & kind: model => foot
+name: torso | body & kind: model => torso
+name: muscle | muscles | muscular & kind: model => muscle
+name: tail | tails & kind: model => tail
+name: wing | wings & kind: model => wing
+name: horn | horns | antler | antlers & kind: model => horn
+name: claw | claws | talon | talons & kind: model => claw
+name: tentacle | tentacles & kind: model => tentacle
+name: alien | aliens | extraterrestrial & kind: model => alien, creature
+name: monster | monsters | monstrosity & kind: model => monster, creature
+name: dragon | dragons | wyvern & kind: model => dragon, creature
+name: demon | demons | devil | fiend & kind: model => demon, creature
+name: angel | angels | seraph & kind: model => angel
+name: undead | zombie | zombies | lich | revenant & kind: model => undead, creature
+name: ghost | ghosts | spirit | phantom | specter & kind: model => ghost, undead
+name: mutant | mutants | mutation & kind: model => mutant, creature
+name: animal | animals | wildlife & kind: model => animal
+name: bird | birds | avian & kind: model => bird, animal
+name: fish | fishes & kind: model => fish, animal
+name: insect | insects | bug | bugs | beetle & kind: model => insect, animal
+name: reptile | reptiles | lizard | snake | serpent & kind: model => reptile, animal
+name: amphibian | amphibians | frog & kind: model => amphibian, animal
+name: arachnid | arachnids | spider | spiders & kind: model => arachnid, animal
+name: crustacean | crustaceans | crab | lobster & kind: model => crustacean, animal
+name: dinosaur | dinosaurs | dino | raptor & kind: model => dinosaur, animal
+
+# ---- nature and terrain, from the file name (model files only)
+name: tree | trees & kind: model => tree, vegetation
+name: bush | bushes | shrub | shrubs & kind: model => bush, vegetation
+name: plant | plants & kind: model => plant, vegetation
+name: flower | flowers | blossom | bloom & kind: model => flower, plant
+name: grass | grasses & kind: model => grass, vegetation
+name: fern | ferns & kind: model => fern, plant
+name: mushroom | mushrooms | fungus | fungi & kind: model => mushroom
+name: cactus | cacti | succulent & kind: model => cactus, plant
+name: palm | palms & kind: model => palm, tree
+name: pine | pines | conifer & kind: model => pine, tree
+name: log | logs & kind: model => log
+name: stump | stumps & kind: model => stump
+name: branch | branches | bough & kind: model => branch
+name: leaf | leaves & kind: model => leaf
+name: rock | rocks | boulder | boulders & kind: model => rock
+name: cliff | cliffs | bluff & kind: model => cliff
+name: mountain | mountains | peak | ridge & kind: model => mountain
+name: hill | hills & kind: model => hill
+name: volcano | volcanoes | volcanic & kind: model => volcano
+name: island | islands | isle & kind: model => island
+name: coast | shoreline | seaside & kind: model => coast
+name: beach | beaches | shore & kind: model => beach
+name: ocean | oceans | sea & kind: model => ocean
+name: lake | lakes | pond & kind: model => lake
+name: river | rivers | stream | creek & kind: model => river
+name: waterfall | waterfalls | cascade & kind: model => waterfall
+name: forest | forests | woods | woodland & kind: model => forest
+name: path | paths | trail | footpath & kind: model => path
+name: road | roads | roadway & kind: model => road
+name: glacier | glaciers & kind: model => glacier
+name: vegetation | foliage | flora & kind: model => vegetation
+name: terrain | landform & kind: model => terrain
+
+# Collection, style and theme, from the folder structure.
+folder: kitbash | kitbashing | kit-bash => kitbash
+folder: hard surface | hard-surface | hardsurface => hard-surface
+folder: modular | modules => modular
+folder: greeble | greebles => greeble
+folder: sculpt | sculpts | zbrush => sculpt
+folder: lowpoly | low poly | low-poly => lowpoly
+folder: highpoly | high poly | high-poly => highpoly
+folder: game ready | gameready | game-ready => game-ready
+folder: pbr => pbr
+folder: sci fi | sci-fi | scifi => scifi
+folder: cyberpunk => cyberpunk
+folder: steampunk => steampunk
+folder: dieselpunk => dieselpunk
+folder: solarpunk => solarpunk
+folder: post apocalyptic | post-apocalyptic => post-apocalyptic
+folder: medieval => medieval
+folder: fantasy => fantasy
+folder: dark fantasy | dark-fantasy | grimdark => dark-fantasy
+folder: modern => modern
+folder: industrial => industrial
+folder: ancient => ancient
+folder: military | army => military
+folder: horror => horror
+folder: nature | natural => nature
+folder: environment | environments | level | levels => environment
+folder: urban | city => urban
+folder: western => western
+folder: gothic => gothic
+folder: victorian => victorian
+folder: winter => winter
+folder: tropical => tropical
+folder: arctic => arctic
+folder: underwater => underwater
+folder: space => space
+folder: ruined => ruined
+folder: damaged => damaged
+folder: retro | vintage => retro
+folder: stylized | stylised => stylized
+folder: realistic | photoreal => realistic
+
+# What a folder says its files are.
+folder: texture | textures | tex => texture
+folder: material | materials | mat => material
+folder: shader | shaders => shader
+folder: albedo | basecolor | base color => albedo
+folder: normal | normals | nrm => normal-map
+folder: roughness | rough => roughness-map
+folder: metallic | metalness => metallic-map
+folder: height | displacement => displacement-map
+folder: emissive | emission => emissive-map
+folder: orm | packed => orm
+folder: decal | decals => decal
+folder: hdri | hdris | skybox | skyboxes => hdri
+folder: sprite | sprites => sprite
+folder: spritesheet | sprite sheet => spritesheet
+folder: tileset | tilesets => tileset
+folder: icon | icons => icon
+folder: ui | interface | hud => ui
+folder: font | fonts => font
+folder: brush | brushes => brush
+folder: concept art | concept-art | conceptart => concept-art
+folder: reference | references | refs => reference
+folder: tutorial | tutorials => tutorial
+folder: manual | manuals | documentation | docs => manual
+folder: blueprint | blueprints => blueprint
+folder: sound | sounds | audio | sfx => sound
+folder: music | soundtrack => music
+folder: video | videos | footage => video
+folder: code | script | scripts => code
+folder: scan | scans | photogrammetry => scan
+
+# What kind of models a folder collects (models only, so a texture in Props is not a prop).
+folder: prop | props & kind: model => prop
+folder: character | characters | chars & kind: model => character
+folder: creature | creatures | monsters & kind: model => creature
+folder: vehicle | vehicles & kind: model => vehicle
+folder: weapon | weapons & kind: model => weapon
+folder: furniture & kind: model => furniture
+folder: vegetation | foliage | plants & kind: model => vegetation
+folder: tree | trees & kind: model => tree
+folder: rock | rocks | boulder | boulders & kind: model => rock
+folder: building | buildings | architecture & kind: model => building
+folder: tool | tools & kind: model => tool
+folder: machine | machines | machinery & kind: model => machine
+folder: robot | robots | mech | mechs & kind: model => robot
