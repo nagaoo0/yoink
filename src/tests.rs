@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::thread::sleep;
 use std::time::Duration;
 
-use rune::{DragOperation, Env, Key, KeyEvent, Mods, Runtime};
+use rune::{DragOperation, Env, Key, KeyEvent, Mods, Runtime, TextEdit};
 use yoink::indexer::Update;
 use yoink::library::{File, Library};
 
@@ -101,6 +101,37 @@ fn typing_filters_and_the_clear_button_resets() {
     );
     click(&mut rt, "Clear");
     assert_eq!(rt.state.hits.len(), all);
+}
+
+#[test]
+fn search_finds_synonyms_and_typos_as_you_type() {
+    let mut rt = app();
+    // mossy is an alias of the moss tag in the default vocabulary
+    type_text(&mut rt, "mossy");
+    assert_eq!(names(&rt), ["moss.mat"]);
+    click(&mut rt, "Clear");
+    type_text(&mut rt, "knigth");
+    assert_eq!(
+        names(&rt),
+        [
+            "knight_albedo_4k.png",
+            "knight_armor.obj",
+            "knight_body_lowpoly_final_v03.fbx",
+            "knight_normal_4k.png",
+            "rig_test.blend"
+        ]
+    );
+    click(&mut rt, "Clear");
+    // a new vocabulary saved in Settings is used by the current search at once
+    type_text(&mut rt, "velvet");
+    assert!(names(&rt).is_empty());
+    rt.update(|s, _| s.open_tag_settings());
+    rt.update(|s, _| {
+        s.tag_settings.as_mut().unwrap().vocab = TextEdit::new("moss = velvet\n");
+    });
+    settle(&mut rt);
+    click(&mut rt, "Save");
+    assert_eq!(names(&rt), ["moss.mat"]);
 }
 
 #[test]

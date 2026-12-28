@@ -161,6 +161,35 @@ fn search_filters_and_matches_the_library() {
 }
 
 #[test]
+fn search_finds_synonyms_and_typos() {
+    let fixture = Fixture::new("fuzzy");
+    // the default vocabulary has rock = rocks, boulder, boulders, and wood = timber...
+    let synonym = fixture.json(&["search", "boulder", "--json"]);
+    assert_eq!(synonym["total"], 1);
+    assert_eq!(synonym["files"][0]["path"], fixture.rock.as_str());
+    let timber = fixture.json(&["search", "timber", "--json"]);
+    assert_eq!(timber["total"], 1);
+    assert_eq!(timber["files"][0]["path"], fixture.wood.as_str());
+    // a typo still finds rock.png
+    let typo = fixture.json(&["search", "rokc", "--json"]);
+    assert_eq!(typo["total"], 1);
+    assert_eq!(typo["files"][0]["path"], fixture.rock.as_str());
+}
+
+#[test]
+fn search_uses_the_saved_vocabulary_aliases() {
+    let fixture = Fixture::new("vocab");
+    fs::write(
+        fixture.data.join("tagging.json"),
+        r#"{"tags":{"vocab":"rock = pebble\n"}}"#,
+    )
+    .unwrap();
+    let found = fixture.json(&["search", "pebble", "--json"]);
+    assert_eq!(found["total"], 1);
+    assert_eq!(found["files"][0]["path"], fixture.rock.as_str());
+}
+
+#[test]
 fn show_names_lists_and_preview() {
     let fixture = Fixture::new("show");
     let info = fixture.json(&["show", &fixture.barrel, "--json"]);

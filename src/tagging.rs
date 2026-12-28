@@ -227,6 +227,11 @@ impl Tagging {
         serde_json::from_slice(&text).unwrap_or_default()
     }
 
+    /// the vocabulary as search reads it for synonyms and alternate spellings
+    pub fn vocab_entries(&self) -> Vec<VocabEntry> {
+        parse_vocab(&self.tags.vocab).unwrap_or_default()
+    }
+
     pub fn save(&self, data_dir: &Path) -> io::Result<()> {
         let new = data_dir.join("tagging.json.new");
         fs::write(&new, serde_json::to_vec_pretty(self)?)?;

@@ -11,14 +11,16 @@ use serde::Serialize;
 
 use crate::format::{date_label, size_label};
 use crate::indexer::Lists;
-use crate::library::{File, Kind, Library, Query, Sort, SortBy};
+use crate::library::{File, Kind, Library, Query, Sort, SortBy, Synonyms};
 use crate::store::Store;
+use crate::tagging::Tagging;
 use crate::{links, thumbs};
 
 /// the index and the lists as they were when read
 pub struct Snapshot {
     pub library: Library,
     pub lists: Lists,
+    pub synonyms: Arc<Synonyms>,
 }
 
 impl Snapshot {
@@ -42,9 +44,11 @@ impl Snapshot {
             .load_lists()
             .map_err(|e| format!("cannot read tags, collections and links: {e}"))?;
         let files = files.into_iter().map(Arc::new).collect();
+        let synonyms = Arc::new(Synonyms::new(&Tagging::load(dir).vocab_entries()));
         Ok(Snapshot {
             library: Library::new(roots, files),
             lists,
+            synonyms,
         })
     }
 }
@@ -145,7 +149,11 @@ pub struct SearchResult {
 }
 
 pub fn search(snapshot: &Snapshot, request: &SearchRequest) -> Result<SearchResult, String> {
-    let Snapshot { library, lists } = snapshot;
+    let Snapshot {
+        library,
+        lists,
+        synonyms,
+    } = snapshot;
     let mut kinds = Vec::new();
     for name in &request.kinds {
         let kind = parse_kind(name).ok_or_else(|| {
@@ -233,6 +241,7 @@ pub fn search(snapshot: &Snapshot, request: &SearchRequest) -> Result<SearchResu
             descending: request.descending,
         },
         hidden_extensions: Vec::new(),
+        synonyms: synonyms.clone(),
     };
     let hits = library.search(&query);
     let total = hits.files.len();
@@ -287,7 +296,7 @@ pub struct ShowResult {
 }
 
 pub fn show(snapshot: &Snapshot, wanted: &str) -> Result<ShowResult, String> {
-    let Snapshot { library, lists } = snapshot;
+    let Snapshot { library, lists, .. } = snapshot;
     let file = resolve(library, wanted).ok_or_else(|| {
         format!(
             "'{wanted}' is not in the Yoink index. Run a search to find its path, or add its folder in Yoink."
@@ -399,7 +408,7 @@ pub fn export(
     folder: Option<&str>,
     out: &mut impl Write,
 ) -> Result<ExportSummary, String> {
-    let Snapshot { library, lists } = snapshot;
+    let Snapshot { library, lists, .. } = snapshot;
     let mut tags_of: HashMap<&str, Vec<&str>> = HashMap::new();
     for tag in &lists.tags {
         for path in tag.files.iter() {
@@ -545,7 +554,7 @@ pub struct ListsResult {
 }
 
 pub fn lists(snapshot: &Snapshot) -> ListsResult {
-    let Snapshot { library, lists } = snapshot;
+    let Snapshot { library, lists, .. } = snapshot;
     let folders = library
         .dirs
         .iter()

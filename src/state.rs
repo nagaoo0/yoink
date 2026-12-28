@@ -6,7 +6,8 @@ use std::sync::mpsc::{self, Receiver};
 use rune::{DragItem, Key, Latest, Mods, TextEdit, Tx, Waker};
 use rune_kit::{TreeModel, natural_cmp};
 use yoink::indexer::{self, Collection, Indexer, Lists, Update};
-use yoink::library::{File, Hits, Kind, Library, Query};
+use yoink::library::{File, Hits, Kind, Library, Query, Synonyms};
+use yoink::tagging::Tagging;
 use yoink::thumbs::Thumbs;
 
 use crate::browse::{Browse, saved_sort};
@@ -61,6 +62,8 @@ pub struct Rename {
 pub struct State {
     pub lib: Arc<Library>,
     pub lists: Arc<Lists>,
+    /// search synonyms from the tag vocabulary, refreshed when it is saved
+    pub synonyms: Arc<Synonyms>,
     pub query: TextEdit,
     pub show_code: bool,
     pub place: Place,
@@ -134,6 +137,7 @@ impl Default for State {
         State {
             lib: Arc::default(),
             lists: Arc::default(),
+            synonyms: Arc::new(Synonyms::new(&Tagging::default().vocab_entries())),
             query: TextEdit::default(),
             show_code: false,
             place: Place::All,
@@ -201,6 +205,7 @@ impl State {
     pub fn open(&mut self, data_dir: PathBuf, waker: Waker) {
         self.waker = Some(waker.clone());
         self.settings = Settings::load(&data_dir);
+        self.synonyms = Arc::new(Synonyms::new(&Tagging::load(&data_dir).vocab_entries()));
         yoink::scan::set_ignored(self.settings.ignored_folders.clone());
         yoink::thumbs::set_max_makers(self.settings.max_thumb_makers as usize);
         theme::set_highlight(self.settings.highlight);
@@ -431,6 +436,7 @@ impl State {
             q.hidden_extensions = self.settings.hidden_extensions.clone();
             q.sort = self.browse.sort;
             q.show_code |= self.show_code;
+            q.synonyms = self.synonyms.clone();
             return q;
         }
         let (folder, only) = match &self.place {
@@ -452,6 +458,7 @@ impl State {
             sort: self.browse.sort,
             extensions: self.views.extensions.on.clone(),
             hidden_extensions: self.settings.hidden_extensions.clone(),
+            synonyms: self.synonyms.clone(),
         }
     }
 

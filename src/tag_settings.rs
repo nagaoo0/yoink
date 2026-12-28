@@ -3,12 +3,14 @@
 //! What is saved here is `tagging.json` in the data folder, which
 //! `scripts/tag_library.py` reads when it tags the library.
 
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Duration;
 
 use rune::{El, ScrollSpec, TextEdit, col, icon, row, spacer, text};
 use rune_kit::glyphs::{CHECK, WARNING};
 use rune_kit::{Slider, TextArea, TextInput};
+use yoink::library::Synonyms;
 use yoink::tagging::{Provider, Tagging, installed_models, parse_vocab, same_model};
 
 use crate::state::State;
@@ -159,6 +161,7 @@ impl State {
             draft.error = Some(format!("Could not save the settings: {e}"));
             return;
         }
+        let synonyms = Arc::new(Synonyms::new(&config.vocab_entries()));
         let mut hidden: Vec<String> = draft
             .hidden
             .text
@@ -211,12 +214,16 @@ impl State {
         yoink::thumbs::set_max_makers(makers as usize);
         self.save_settings();
         self.tag_settings = None;
+        let vocab_changed = *self.synonyms != *synonyms;
+        if vocab_changed {
+            self.synonyms = synonyms;
+        }
         if ignored_changed && let Some(indexer) = &self.indexer {
             for root in &self.lib.roots {
                 indexer.rescan(root);
             }
         }
-        if changed {
+        if changed || vocab_changed {
             self.query_changed();
         }
     }
@@ -493,7 +500,7 @@ fn vocab_note(words: &str) -> (String, bool) {
     match parse_vocab(words) {
         Ok(entries) => (
             format!(
-                "{} tag(s). One tag per line; after = write other words that mean the same, like: wood = wooden, timber. The model may only use tags on the left.",
+                "{} tag(s). One tag per line; after = write other words that mean the same, like: wood = wooden, timber. Search uses them too, so either word finds the other. The model may only use tags on the left.",
                 entries.len()
             ),
             false,

@@ -79,6 +79,7 @@ fn smart_query(q: &Query) -> Query {
         hidden_extensions: Vec::new(),
         only: None,
         tags: Vec::new(),
+        synonyms: Arc::default(),
     }
 }
 
