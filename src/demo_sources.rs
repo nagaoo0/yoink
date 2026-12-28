@@ -41,6 +41,7 @@ pub fn remove(s: &mut State) {
     sources(s);
     s.apply(Update::Lists(Arc::new(Lists {
         collections: vec![Collection {
+            query: None,
             id: 1,
             name: "Props".into(),
             files: Arc::new(

@@ -418,5 +418,12 @@ pub fn filters(s: &State, kit: &Kit, layer: &mut Vec<El>) -> El {
                 .on_press(State::clear_chips),
         );
     }
+    if !matches!(s.place, crate::state::Place::Collection(_)) {
+        bar = bar.child(
+            filled_button("save-search", "Save search")
+                .fill(Color::TRANSPARENT)
+                .on_press(State::save_search),
+        );
+    }
     bar.child(spacer())
 }

@@ -55,7 +55,10 @@ impl Store {
              create table if not exists queued (
                  path text primary key, reason text not null, size integer not null,
                  modified integer not null, used_by text not null
-             ) without rowid;",
+             ) without rowid;
+             create table if not exists smart (
+                 id integer primary key, query text not null
+             );",
         )?;
         Ok(Store(db))
     }
@@ -109,18 +112,29 @@ impl Store {
         let mut members = self
             .0
             .prepare("select path from members where collection = ?1")?;
+        let mut smart: std::collections::HashMap<i64, String> = std::collections::HashMap::new();
+        if let Ok(mut statement) = self.0.prepare("select id, query from smart") {
+            let mut rows = statement.query(())?;
+            while let Some(row) = rows.next()? {
+                smart.insert(row.get(0)?, row.get(1)?);
+            }
+        }
         let collections = self
             .0
             .prepare("select id, name from collections")?
             .query_map((), |row| {
-                let id = row.get(0)?;
+                let id: i64 = row.get(0)?;
                 let files: BTreeSet<String> = members
                     .query_map([id], |row| row.get(0))?
                     .collect::<Result<_>>()?;
+                let query = smart
+                    .get(&id)
+                    .and_then(|text| serde_json::from_str(text).ok());
                 Ok(Collection {
                     id,
                     name: row.get(1)?,
                     files: Arc::new(files),
+                    query,
                 })
             })?
             .collect::<Result<_>>()?;
@@ -190,6 +204,7 @@ impl Store {
         id: i64,
         name: &str,
         files: &BTreeSet<String>,
+        query: Option<&crate::library::Query>,
     ) -> Result<()> {
         let tx = self.0.transaction()?;
         tx.execute("insert into collections values (?1, ?2)", (id, name))?;
@@ -197,6 +212,10 @@ impl Store {
             let mut add = tx.prepare("insert into members values (?1, ?2)")?;
             for file in files {
                 add.execute((id, file))?;
+            }
+            if let Some(query) = query {
+                let text = serde_json::to_string(query).unwrap_or_default();
+                tx.execute("insert or replace into smart values (?1, ?2)", (id, text))?;
             }
         }
         tx.commit()
@@ -211,6 +230,7 @@ impl Store {
     pub fn delete_collection(&mut self, id: i64) -> Result<()> {
         let tx = self.0.transaction()?;
         tx.execute("delete from members where collection = ?1", [id])?;
+        tx.execute("delete from smart where id = ?1", [id])?;
         tx.execute("delete from collections where id = ?1", [id])?;
         tx.commit()
     }
@@ -261,7 +281,7 @@ impl Store {
         let tx = self.0.transaction()?;
         tx.execute_batch(
             "delete from favourites; delete from members; delete from tags; delete from links;
-             delete from queued;",
+             delete from queued; delete from smart;",
         )?;
         {
             let mut favourite = tx.prepare("insert into favourites values (?1)")?;
@@ -269,9 +289,14 @@ impl Store {
                 favourite.execute([folder])?;
             }
             let mut member = tx.prepare("insert into members values (?1, ?2)")?;
+            let mut smart = tx.prepare("insert into smart values (?1, ?2)")?;
             for collection in &lists.collections {
                 for file in collection.files.iter() {
                     member.execute((collection.id, file))?;
+                }
+                if let Some(query) = &collection.query {
+                    let text = serde_json::to_string(query).unwrap_or_default();
+                    smart.execute((collection.id, text))?;
                 }
             }
             let mut tag = tx.prepare("insert into tags values (?1, ?2)")?;

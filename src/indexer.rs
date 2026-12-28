@@ -13,7 +13,7 @@ use notify::event::{EventKind, ModifyKind, RenameMode};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 
 use crate::classes::{self, Classes};
-use crate::library::{File, Library, prefix};
+use crate::library::{File, Library, Query, Sort, prefix};
 use crate::scan::{self, Scan};
 use crate::store::{Changes, Store};
 use crate::unreal;
@@ -62,6 +62,24 @@ pub struct Collection {
     pub id: i64,
     pub name: String,
     pub files: Arc<BTreeSet<String>>,
+    /// a smart collection holds a saved search instead of files
+    pub query: Option<Query>,
+}
+
+/// what a smart collection saves: enough to find its files again, without the place it came from
+fn smart_query(q: &Query) -> Query {
+    Query {
+        text: q.text.clone(),
+        folder: q.folder.clone(),
+        kinds: q.kinds.clone(),
+        extensions: q.extensions.clone(),
+        show_code: q.show_code,
+        tagged: q.tagged.clone(),
+        sort: Sort::default(),
+        hidden_extensions: Vec::new(),
+        only: None,
+        tags: Vec::new(),
+    }
 }
 
 #[derive(Clone)]
@@ -109,6 +127,7 @@ enum Msg {
     Probed(String, bool),
     Favourite(String, bool),
     Create(String, Vec<String>),
+    CreateSmart(String, Query),
     Rename(i64, String),
     Delete(i64),
     AddFiles(i64, Vec<String>),
@@ -338,6 +357,10 @@ impl Indexer {
         self.send(Msg::Create(name.to_owned(), files));
     }
 
+    pub fn create_smart_collection(&self, name: &str, query: Query) {
+        self.send(Msg::CreateSmart(name.to_owned(), query));
+    }
+
     pub fn rename_collection(&self, id: i64, name: &str) {
         self.send(Msg::Rename(id, name.to_owned()));
     }
@@ -470,6 +493,9 @@ impl Worker {
                 Ok(Msg::Favourite(folder, on)) => self.set_favourite(folder, on),
                 Ok(Msg::Create(name, files)) => {
                     let _ = self.create_collection(&name, files);
+                }
+                Ok(Msg::CreateSmart(name, query)) => {
+                    let _ = self.create_smart_collection(&name, query);
                 }
                 Ok(Msg::Rename(id, name)) => {
                     let _ = self.rename_collection(id, &name);
@@ -948,6 +974,16 @@ impl Worker {
             None if add.is_empty() => Err(format!("no collection named '{}'", name.trim())),
             None => self.create_collection(name, add),
             Some(id) => {
+                if self
+                    .lists
+                    .collections
+                    .iter()
+                    .any(|c| c.id == id && c.query.is_some())
+                {
+                    return Err(format!(
+                        "'{name}' is a smart collection and follows its saved search; it cannot be changed by hand"
+                    ));
+                }
                 if !add.is_empty() {
                     self.add_files(id, add)?;
                 }
@@ -987,11 +1023,33 @@ impl Worker {
             id,
             name: name.clone(),
             files: Arc::new(files),
+            query: None,
         };
         let files = collection.files.clone();
         self.lists.collections.push(collection);
         self.sort_lists();
-        self.save_lists(|store| store.create_collection(id, &name, &files))
+        self.save_lists(|store| store.create_collection(id, &name, &files, None))
+    }
+
+    fn create_smart_collection(&mut self, name: &str, query: Query) -> Result<(), String> {
+        let name = match self.free_name(name, None) {
+            Ok(name) => name,
+            Err(e) => {
+                self.error(e.clone());
+                return Err(e);
+            }
+        };
+        let id = self.next_id;
+        self.next_id += 1;
+        let query = smart_query(&query);
+        self.lists.collections.push(Collection {
+            id,
+            name: name.clone(),
+            files: Arc::default(),
+            query: Some(query.clone()),
+        });
+        self.sort_lists();
+        self.save_lists(|store| store.create_collection(id, &name, &BTreeSet::new(), Some(&query)))
     }
 
     fn rename_collection(&mut self, id: i64, name: &str) -> Result<(), String> {

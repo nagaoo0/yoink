@@ -77,7 +77,7 @@ impl Fixture {
             .unwrap();
         store.tag("stone", &[rock.clone(), wood.clone()]).unwrap();
         store
-            .create_collection(1, "Rocks", &BTreeSet::from([rock.clone()]))
+            .create_collection(1, "Rocks", &BTreeSet::from([rock.clone()]), None)
             .unwrap();
         store.set_link(&rock, &barrel, true).unwrap();
         Fixture {

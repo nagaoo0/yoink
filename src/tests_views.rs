@@ -321,6 +321,34 @@ fn hidden_extensions_stay_out_of_the_grid_and_the_extension_menu() {
 }
 
 #[test]
+fn a_saved_search_is_a_live_collection() {
+    let mut rt = app();
+    type_text(&mut rt, "rock");
+    rt.update(|s, _| s.toggle_extension("fbx"));
+    settle(&mut rt);
+    let before = names(&rt).len();
+    assert_eq!(before, 2);
+    rt.click("save-search");
+    settle(&mut rt);
+    let smart = rt
+        .state
+        .lists
+        .collections
+        .iter()
+        .find(|c| c.name == "Saved search")
+        .expect("saved");
+    assert!(smart.query.is_some());
+    let id = smart.id;
+    rt.update(|s, _| s.set_place(Place::Collection(id)));
+    settle(&mut rt);
+    assert_eq!(names(&rt).len(), 2);
+    rt.update(|s, _| s.clear_query());
+    settle(&mut rt);
+    assert_eq!(names(&rt).len(), 2, "the saved search still applies");
+    assert!(rt.state.hits.iter().all(|f| f.name().contains("rock")));
+}
+
+#[test]
 fn typed_extensions_filter_too() {
     for typed in [".fbx", "ext:fbx"] {
         let mut rt = app();

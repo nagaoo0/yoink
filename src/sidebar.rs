@@ -347,9 +347,13 @@ fn collections(s: &State, kit: &Kit) -> Vec<El> {
                     }
                 })
                 .child(
-                    text(grouped(c.files.len()))
-                        .font(theme::CAPTION)
-                        .color(theme::text_dim()),
+                    text(if c.query.is_some() {
+                        "live".to_owned()
+                    } else {
+                        grouped(c.files.len())
+                    })
+                    .font(theme::CAPTION)
+                    .color(theme::text_dim()),
                 )
                 .on_press(move |s: &mut State| s.set_place(Place::Collection(id)))
                 .on_double_press(move |s: &mut State, _: &mut Tx| s.start_rename(id)),

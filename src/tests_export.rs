@@ -267,6 +267,7 @@ fn missing_files_are_left_out() {
     let gone = [r"D:\Library\gone.fbx", r"D:\Library\lost.fbx"];
     let lists = Lists {
         collections: vec![Collection {
+            query: None,
             id: 1,
             name: "Some gone".into(),
             files: Arc::new([there, gone[0], gone[1]].map(String::from).into()),

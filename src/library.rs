@@ -7,7 +7,7 @@ use memchr::memmem::Finder;
 use crate::indexer::Tag;
 use crate::unreal;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Kind {
     Model,
     Texture,
@@ -169,11 +169,12 @@ impl FolderCount {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct Query {
     pub text: String,
     pub folder: Option<String>,
     /// paths of a collection
+    #[serde(skip)]
     pub only: Option<Arc<BTreeSet<String>>>,
     /// empty means all
     pub kinds: Vec<Kind>,
@@ -181,21 +182,23 @@ pub struct Query {
     pub extensions: Vec<String>,
     pub show_code: bool,
     /// all tags there are, so the text can find them
+    #[serde(skip)]
     pub tags: Vec<Tag>,
     /// names of chosen tags, a file needs all of them
     pub tagged: Vec<String>,
     pub sort: Sort,
     /// lowercase extensions without the dot that are left out of results and counts
+    #[serde(skip)]
     pub hidden_extensions: Vec<String>,
 }
 
-#[derive(Clone, Copy, Default, Debug, PartialEq)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Sort {
     pub by: SortBy,
     pub descending: bool,
 }
 
-#[derive(Clone, Copy, Default, Debug, PartialEq)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum SortBy {
     /// files with all words in the name first, then by path
     #[default]

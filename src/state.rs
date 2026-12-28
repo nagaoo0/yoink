@@ -413,6 +413,26 @@ impl State {
     }
 
     pub fn wanted(&self) -> Query {
+        if let Place::Collection(id) = &self.place
+            && let Some(query) = self.collection(*id).and_then(|c| c.query.clone())
+        {
+            let mut q = query;
+            q.text = [q.text.trim(), self.query.text.trim()]
+                .iter()
+                .filter(|s| !s.is_empty())
+                .copied()
+                .collect::<Vec<_>>()
+                .join(" ");
+            q.tagged.extend(self.tagged.iter().cloned());
+            if !self.views.extensions.on.is_empty() {
+                q.extensions = self.views.extensions.on.clone();
+            }
+            q.tags = self.lists.tags.clone();
+            q.hidden_extensions = self.settings.hidden_extensions.clone();
+            q.sort = self.browse.sort;
+            q.show_code |= self.show_code;
+            return q;
+        }
         let (folder, only) = match &self.place {
             Place::All => (None, None),
             Place::Folder(f) => (Some(f.clone()), None),
@@ -473,6 +493,39 @@ impl State {
         self.views.extensions.on.clear();
         self.git_filter = None;
         self.query_changed();
+    }
+    /// keeps the current search and filters as a live smart collection
+    pub fn save_search(&mut self) {
+        let query = self.wanted();
+        if let Some(indexer) = &self.indexer {
+            indexer.create_smart_collection("Saved search", query);
+            self.created = Some("Saved search".to_owned());
+            return;
+        }
+        // no index behind this window, as in the demo scenes
+        let id = self
+            .lists
+            .collections
+            .iter()
+            .map(|c| c.id)
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let files = Arc::default();
+        let mut list = (*self.lists).clone();
+        list.collections.push(yoink::indexer::Collection {
+            id,
+            name: "Saved search".into(),
+            files,
+            query: Some(yoink::library::Query {
+                tags: Vec::new(),
+                only: None,
+                hidden_extensions: Vec::new(),
+                sort: Default::default(),
+                ..query
+            }),
+        });
+        self.lists = Arc::new(list);
     }
 
     pub fn toggle_git_filter(&mut self, change: crate::git::Change) {

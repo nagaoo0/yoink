@@ -85,6 +85,7 @@ pub fn load(s: &mut State, names: &[String]) {
     ))));
     s.tree.set_expanded(&format!(r"{ROOT}\Characters"), true);
     let collection = |id, name: &str, members: &[usize]| Collection {
+        query: None,
         id,
         name: name.into(),
         files: Arc::new(
