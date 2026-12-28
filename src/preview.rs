@@ -61,6 +61,10 @@ pub struct Previews {
     dragged: [f32; 2],
     /// the arrows moved on, so focus belongs on another tile than the one it came from
     moved: bool,
+    /// 0 textured, 1 clay, 2 uv checker, 3 wireframe
+    mode: u8,
+    grid: bool,
+    stats: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -129,7 +133,48 @@ impl Previews {
             zoomed: None,
             dragged: [0.0; 2],
             moved: false,
+            mode: 0,
+            grid: false,
+            stats: false,
         }
+    }
+
+    pub fn set_mode(&mut self, mode: u8) {
+        self.mode = mode;
+        self.viewer.set_mode(mode);
+    }
+
+    pub fn toggle_grid(&mut self) {
+        self.grid = !self.grid;
+        self.viewer.set_grid(self.grid);
+    }
+
+    pub fn toggle_stats(&mut self) {
+        self.stats = !self.stats;
+    }
+
+    pub fn save_screenshot(&self, data_dir: Option<&Path>, file: &File) -> Result<String, String> {
+        let status = self.viewer.status();
+        if status.picture.size() == (0, 0) {
+            return Err("No picture to save yet".into());
+        }
+        let dir = data_dir
+            .unwrap_or(&std::env::temp_dir())
+            .join("screenshots");
+        std::fs::create_dir_all(&dir).map_err(|e| format!("Cannot make {}: {e}", dir.display()))?;
+        let stem = file.name().rsplit_once('.').map_or(file.name(), |n| n.0);
+        let mut out = dir.join(format!("{stem}.png"));
+        for n in 2..1000 {
+            if !out.exists() {
+                break;
+            }
+            out = dir.join(format!("{stem}-{n}.png"));
+        }
+        let pixels = status.picture.rgba();
+        let (w, h) = status.picture.size();
+        image::save_buffer(&out, &pixels, w, h, image::ColorType::Rgba8)
+            .map_err(|e| format!("Cannot write {}: {e}", out.display()))?;
+        Ok(out.display().to_string())
     }
 
     // lets go of everything about the old file
@@ -178,6 +223,8 @@ impl Previews {
         self.live = true;
         if self.viewer.status().path != Path::new(&file.path) {
             self.viewer.open(Path::new(&file.path));
+            self.viewer.set_mode(self.mode);
+            self.viewer.set_grid(self.grid);
             self.due = None;
         }
         Some(&self.viewer)
@@ -565,9 +612,9 @@ fn model(s: &State, p: &Previews, file: &Arc<File>, large: bool) -> El {
         .hover_group()
         .child(thumb(s, file))
         .child(surface);
-    let note = match status.state {
+    let note = match &status.state {
         viewer::State::Loading if mine => Some("Loading".to_owned()),
-        viewer::State::Failed(reason) if mine => Some(reason),
+        viewer::State::Failed(reason) if mine => Some(reason.clone()),
         _ => None,
     };
     if let Some(note) = note {
@@ -576,6 +623,81 @@ fn model(s: &State, p: &Previews, file: &Arc<File>, large: bool) -> El {
         view = view.child(along_bottom(
             pill("Drag to turn".into()).group_opacity(0.0, 1.0),
         ));
+    }
+    if mine && status.state == viewer::State::Ready {
+        let mut bar = row().gap(theme::GAP_TIGHT);
+        for (mode, key, label) in [
+            (0u8, "view-textured", "Textured"),
+            (1, "view-clay", "Clay"),
+            (2, "view-uv", "UV"),
+            (3, "view-wire", "Wireframe"),
+        ] {
+            let mut b = button(key, label).h(theme::CHIP_H).px(theme::CHIP_PAD);
+            if p.mode == mode {
+                b = b.fill(theme::text());
+            }
+            bar = bar.child(b.on_press(move |s: &mut State| {
+                if let Some(p) = &mut s.previews {
+                    p.set_mode(mode);
+                }
+            }));
+        }
+        let mut g = button("view-grid", "Grid")
+            .h(theme::CHIP_H)
+            .px(theme::CHIP_PAD);
+        if p.grid {
+            g = g.fill(theme::text());
+        }
+        bar = bar.child(g.on_press(|s: &mut State| {
+            if let Some(p) = &mut s.previews {
+                p.toggle_grid();
+            }
+        }));
+        let mut st = button("view-stats", "Stats")
+            .h(theme::CHIP_H)
+            .px(theme::CHIP_PAD);
+        if p.stats {
+            st = st.fill(theme::text());
+        }
+        let file = file.clone();
+        bar = bar
+            .child(st.on_press(|s: &mut State| {
+                if let Some(p) = &mut s.previews {
+                    p.toggle_stats();
+                }
+            }))
+            .child(
+                button("view-screenshot", "Screenshot")
+                    .h(theme::CHIP_H)
+                    .px(theme::CHIP_PAD)
+                    .on_press(move |s: &mut State| {
+                        let Some(p) = s.previews.as_ref() else { return };
+                        match p.save_screenshot(s.data_dir.as_deref(), &file) {
+                            Ok(path) => s.error = Some(format!("Screenshot saved to {path}")),
+                            Err(e) => s.error = Some(e),
+                        }
+                    }),
+            );
+        view = view.child(
+            row()
+                .pin(Some(theme::GAP), Some(theme::GAP), None, None)
+                .child(bar),
+        );
+        if p.stats {
+            let words: String = status
+                .stats
+                .iter()
+                .map(|(name, value)| format!("{value} {name}"))
+                .collect::<Vec<_>>()
+                .join("  ·  ");
+            if !words.is_empty() {
+                view = view.child(
+                    row()
+                        .pin(None, None, Some(theme::GAP), Some(theme::GAP))
+                        .child(pill(words)),
+                );
+            }
+        }
     }
     if !large {
         let file = file.clone();

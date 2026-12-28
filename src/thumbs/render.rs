@@ -20,6 +20,10 @@ pub struct View {
     pub samples: u32,
     /// size by the sphere around the model, so it does not change while orbiting
     pub steady: bool,
+    /// 0 textured, 1 clay, 2 uv checker, 3 wireframe
+    pub mode: u32,
+    /// a floor grid and the three axes under the model
+    pub grid: bool,
 }
 
 impl Default for View {
@@ -31,6 +35,8 @@ impl Default for View {
             pan: [0.0; 2],
             samples: 2,
             steady: false,
+            mode: 0,
+            grid: false,
         }
     }
 }
@@ -165,6 +171,54 @@ pub fn render_on(mesh: &Mesh, view: &View, width: u32, height: u32, threads: usi
         }
     });
 
+    if view.mode == 3 {
+        let mut out = vec![0u8; width as usize * height as usize * 4];
+        let (wi, hi) = (width as i32, height as i32);
+        for p in out.chunks_mut(4) {
+            p[3] = 255;
+        }
+        let mut line = |a: [f32; 2], b: [f32; 2], color: [u8; 4]| {
+            let (mut x0, mut y0) = (a[0].round() as i32, a[1].round() as i32);
+            let (x1, y1) = (b[0].round() as i32, b[1].round() as i32);
+            let dx = (x1 - x0).abs();
+            let sx = if x0 < x1 { 1 } else { -1 };
+            let dy = -(y1 - y0).abs();
+            let sy = if y0 < y1 { 1 } else { -1 };
+            let mut err = dx + dy;
+            loop {
+                if x0 >= 0 && y0 >= 0 && x0 < wi && y0 < hi {
+                    let at = ((y0 * wi + x0) * 4) as usize;
+                    out[at..at + 4].copy_from_slice(&color);
+                }
+                if x0 == x1 && y0 == y1 {
+                    break;
+                }
+                let e2 = 2 * err;
+                if e2 >= dy {
+                    err += dy;
+                    x0 += sx;
+                }
+                if e2 <= dx {
+                    err += dx;
+                    y0 += sy;
+                }
+            }
+        };
+        for triangle in &mesh.triangles {
+            let c = triangle.positions.map(|i| points[i as usize]);
+            if c.iter().all(|p| p[2] > 0.0) {
+                for k in 0..3 {
+                    line(
+                        [c[k][0], c[k][1]],
+                        [c[(k + 1) % 3][0], c[(k + 1) % 3][1]],
+                        [230, 230, 230, 255],
+                    );
+                }
+            }
+        }
+        return RgbaImage::from_raw(width, height, out)
+            .unwrap_or_else(|| RgbaImage::new(width, height));
+    }
     // more bands than threads, as the model is rarely spread evenly
     let bands = if threads == 1 { 1 } else { threads * 4 };
     let rows = (height as usize).div_ceil(bands);
@@ -223,7 +277,7 @@ pub fn render_on(mesh: &Mesh, view: &View, width: u32, height: u32, threads: usi
             for list in &lists {
                 for &i in &list[band] {
                     let triangle = &mesh.triangles[i as usize];
-                    draw(mesh, &camera, &points, triangle, &mut target);
+                    draw(mesh, &camera, &points, triangle, &mut target, view.mode);
                 }
             }
             resolve(&target, samples, &table, out);
@@ -235,7 +289,144 @@ pub fn render_on(mesh: &Mesh, view: &View, width: u32, height: u32, threads: usi
         }
         work();
     });
-    RgbaImage::from_raw(width, height, pixels).unwrap()
+    let mut picture = RgbaImage::from_raw(width, height, pixels).unwrap();
+    if view.grid && view.mode != 3 {
+        draw_grid(mesh, &camera, view, &points, width, height, &mut picture);
+    }
+    picture
+}
+
+/// a floor grid under the model and a coloured axis from the origin
+fn draw_grid(
+    mesh: &Mesh,
+    camera: &Camera,
+    view: &View,
+    _points: &[[f32; 3]],
+    width: u32,
+    height: u32,
+    picture: &mut RgbaImage,
+) {
+    let (wi, hi) = (width as i32, height as i32);
+    let samples = view.samples.clamp(1, 4) as usize;
+    let (wide, high) = (width as usize * samples, height as usize * samples);
+    // the same fit as render_on uses, worked out from the model bounds
+    let mut low = [f32::MAX; 2];
+    let mut top = [f32::MIN; 2];
+    let corners: Vec<[f32; 3]> = {
+        let c = mesh.center;
+        let r = mesh.radius;
+        let mut out = Vec::new();
+        for &x in &[-r, r] {
+            for &y in &[-r, r] {
+                for &z in &[-r, r] {
+                    out.push([c[0] + x, c[1] + y, c[2] + z]);
+                }
+            }
+        }
+        out
+    };
+    let pts: Vec<[f32; 3]> = corners.iter().map(|&p| camera.project(p)).collect();
+    for p in &pts {
+        if p[2] > 0.0 {
+            for a in 0..2 {
+                low[a] = low[a].min(p[a]);
+                top[a] = top[a].max(p[a]);
+            }
+        }
+    }
+    let scale = (FILL * wide as f32 / (top[0] - low[0]).max(1e-6))
+        .min(FILL * high as f32 / (top[1] - low[1]).max(1e-6))
+        * view.zoom;
+    let middle = [(low[0] + top[0]) * 0.5, (low[1] + top[1]) * 0.5];
+    let origin = [
+        wide as f32 * (0.5 + view.pan[0]),
+        high as f32 * (0.5 + view.pan[1]),
+    ];
+    let project = |p: [f32; 3]| -> Option<[f32; 2]> {
+        let c = camera.project(p);
+        if c[2] <= 0.0 {
+            return None;
+        }
+        Some([
+            (origin[0] + (c[0] - middle[0]) * scale) / samples as f32,
+            (origin[1] - (c[1] - middle[1]) * scale) / samples as f32,
+        ])
+    };
+    let floor = mesh.center[1] - mesh.radius;
+    let reach = mesh.radius * 1.5;
+    let steps = 8;
+    let mut line = |a: [f32; 2], b: [f32; 2], color: [u8; 4]| {
+        let (mut x0, mut y0) = (a[0].round() as i32, a[1].round() as i32);
+        let (x1, y1) = (b[0].round() as i32, b[1].round() as i32);
+        let dx = (x1 - x0).abs();
+        let sx = if x0 < x1 { 1 } else { -1 };
+        let dy = -(y1 - y0).abs();
+        let sy = if y0 < y1 { 1 } else { -1 };
+        let mut err = dx + dy;
+        let mut guard = 0;
+        loop {
+            guard += 1;
+            if guard > 4000 {
+                break;
+            }
+            if x0 >= 0 && y0 >= 0 && x0 < wi && y0 < hi {
+                let p = picture.get_pixel_mut(x0 as u32, y0 as u32);
+                if p.0[3] == 0 {
+                    *p = image::Rgba(color);
+                }
+            }
+            if x0 == x1 && y0 == y1 {
+                break;
+            }
+            let e2 = 2 * err;
+            if e2 >= dy {
+                err += dy;
+                x0 += sx;
+            }
+            if e2 <= dx {
+                err += dx;
+                y0 += sy;
+            }
+        }
+    };
+    let grid_color = [64, 64, 64, 255];
+    for i in 0..=steps {
+        let t = -reach + 2.0 * reach * i as f32 / steps as f32;
+        for (a, b) in [
+            (
+                [mesh.center[0] + t, floor, mesh.center[2] - reach],
+                [mesh.center[0] + t, floor, mesh.center[2] + reach],
+            ),
+            (
+                [mesh.center[0] - reach, floor, mesh.center[2] + t],
+                [mesh.center[0] + reach, floor, mesh.center[2] + t],
+            ),
+        ] {
+            if let (Some(pa), Some(pb)) = (project(a), project(b)) {
+                line(pa, pb, grid_color);
+            }
+        }
+    }
+    // the three axes from the middle of the floor
+    let o = [mesh.center[0], floor, mesh.center[2]];
+    for (end, color) in [
+        (
+            [mesh.center[0] + reach * 0.5, floor, mesh.center[2]],
+            [220, 70, 70, 255],
+        ),
+        (
+            [mesh.center[0], floor + reach * 0.5, mesh.center[2]],
+            [90, 200, 90, 255],
+        ),
+        (
+            [mesh.center[0], floor, mesh.center[2] + reach * 0.5],
+            [80, 120, 240, 255],
+        ),
+    ] {
+        if let (Some(pa), Some(pb)) = (project(o), project(end)) {
+            line(pa, pb, color);
+        }
+    }
 }
 
 /// averages the samples of a band into its rows of the picture
@@ -294,6 +485,7 @@ fn draw(
     points: &[[f32; 3]],
     triangle: &Triangle,
     target: &mut Target,
+    mode: u32,
 ) {
     let [a, b, c] = triangle.positions.map(|i| points[i as usize]);
     let Some([first_x, last_x, first_y, last_y]) =
@@ -375,7 +567,15 @@ fn draw(
                 })
             };
             let mut albedo = material.color;
-            if let Some(texture) = texture {
+            if mode == 1 {
+                albedo = [0.62, 0.60, 0.58];
+            } else if mode == 2 {
+                let check = |k: usize| {
+                    let v = q[0] * uvs[0][k] + q[1] * uvs[1][k] + q[2] * uvs[2][k];
+                    ((v * 8.0).floor() as i32 & 1) as f32
+                };
+                albedo = [0.35 + 0.55 * check(0), 0.35 + 0.55 * check(1), 0.45];
+            } else if let Some(texture) = texture {
                 let spot: [f32; 2] = std::array::from_fn(|k| {
                     (q[0] * uvs[0][k] + q[1] * uvs[1][k] + q[2] * uvs[2][k]).rem_euclid(1.0)
                 });

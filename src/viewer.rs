@@ -61,6 +61,8 @@ pub struct Status {
     pub state: State,
     /// always the same handle. new frames repaint it without the view running again
     pub picture: Pixels,
+    /// what the model holds: triangles, vertices, materials and textures
+    pub stats: Vec<(String, u32)>,
 }
 
 struct Shared {
@@ -79,6 +81,8 @@ enum Message {
     Zoom(f32),
     Reset,
     Preset(f32, f32),
+    Mode(u8),
+    Grid(bool),
     /// from the child with this number
     Reply(u32, Reply),
     Gone(u32),
@@ -86,7 +90,7 @@ enum Message {
 }
 
 enum Reply {
-    Ready,
+    Ready(Vec<(String, u32)>),
     Failed(String),
     Frame(u32, u32, Vec<u8>),
 }
@@ -103,6 +107,7 @@ impl Viewer {
                 path: PathBuf::new(),
                 state: State::Closed,
                 picture: Pixels::new(),
+                stats: Vec::new(),
             },
             model: 0,
             changed: false,
@@ -123,6 +128,8 @@ impl Viewer {
             dirty: false,
             rough: false,
             quality: 1.0,
+            mode: 0,
+            grid: false,
             closed: None,
         };
         thread::spawn(move || manager.run(inbox));
@@ -166,6 +173,14 @@ impl Viewer {
 
     pub fn preset(&self, yaw: f32, pitch: f32) {
         self.send(Message::Preset(yaw, pitch));
+    }
+
+    pub fn set_mode(&self, mode: u8) {
+        self.send(Message::Mode(mode));
+    }
+
+    pub fn set_grid(&self, on: bool) {
+        self.send(Message::Grid(on));
     }
 
     pub fn status(&self) -> Status {
@@ -282,6 +297,8 @@ struct Manager {
     /// of the full size, for moving frames
     quality: f32,
     closed: Option<Instant>,
+    mode: u8,
+    grid: bool,
 }
 
 impl Manager {
@@ -356,6 +373,14 @@ impl Manager {
                 self.camera.pitch = pitch;
                 self.touch();
             }
+            Message::Mode(mode) => {
+                self.mode = mode;
+                self.touch();
+            }
+            Message::Grid(on) => {
+                self.grid = on;
+                self.touch();
+            }
             Message::Reply(number, reply) => {
                 if self.child.as_ref().is_some_and(|c| c.number == number) {
                     self.reply(reply);
@@ -407,7 +432,8 @@ impl Manager {
 
     fn reply(&mut self, reply: Reply) {
         match (reply, &self.work) {
-            (Reply::Ready, Work::Loading(_)) => {
+            (Reply::Ready(stats), Work::Loading(_)) => {
+                lock(&self.shared).status.stats = stats;
                 self.work = Work::Idle;
                 self.dirty = false;
                 self.rough = true;
@@ -471,7 +497,8 @@ impl Manager {
             pan: [x, y],
         } = self.camera;
         if self.tell(&format!(
-            "draw {w} {h} {samples} {yaw} {pitch} {zoom} {x} {y}"
+            "draw {w} {h} {samples} {yaw} {pitch} {zoom} {x} {y} {} {}",
+            self.mode as u32, self.grid as u8
         )) {
             self.work = Work::Drawing {
                 since: Instant::now(),
@@ -557,6 +584,16 @@ fn spawn(exe: &Path, number: u32, messages: Sender<Message>) -> io::Result<Runni
     })
 }
 
+fn parse_stats(payload: &[u8]) -> Vec<(String, u32)> {
+    String::from_utf8_lossy(payload)
+        .split_whitespace()
+        .filter_map(|pair| {
+            let (name, value) = pair.split_once('=')?;
+            Some((name.replace('_', " "), value.parse().ok()?))
+        })
+        .collect()
+}
+
 fn read(from: &mut ChildStdout) -> io::Result<Reply> {
     let mut head = [0; 5];
     from.read_exact(&mut head)?;
@@ -571,7 +608,7 @@ fn read(from: &mut ChildStdout) -> io::Result<Reply> {
     from.read_exact(&mut payload)?;
     let [w @ .., a, b, c, d] = size;
     Ok(match kind {
-        READY => Reply::Ready,
+        READY => Reply::Ready(parse_stats(&payload)),
         FRAME => Reply::Frame(
             u32::from_le_bytes(w),
             u32::from_le_bytes([a, b, c, d]),
@@ -624,8 +661,20 @@ fn answer(input: impl BufRead, mut out: impl Write) {
                 drop(model.take());
                 match mesh::load(Path::new(rest)) {
                     Ok(mesh) => {
+                        let textures = mesh
+                            .materials
+                            .iter()
+                            .filter(|m| m.texture.is_some())
+                            .count();
+                        let stats = format!(
+                            "triangles={} vertices={} materials={} textures={}",
+                            mesh.triangles.len(),
+                            mesh.positions.len(),
+                            mesh.materials.len().saturating_sub(1),
+                            textures
+                        );
                         model = Some(mesh);
-                        send(&mut out, READY, &[])
+                        send(&mut out, READY, &[stats.as_bytes()])
                     }
                     Err(reason) => send(&mut out, FAILED, &[reason.as_bytes()]),
                 }
@@ -670,6 +719,8 @@ fn view(numbers: &str) -> Option<(u32, u32, render::View)> {
         zoom: next()?,
         pan: [next()?, next()?],
         steady: true,
+        mode: next()? as u32,
+        grid: next()? != 0.0,
     };
     Some((w, h, view))
 }
@@ -701,7 +752,7 @@ mod tests {
         let file = std::env::temp_dir().join(format!("yoink-view-{}.obj", std::process::id()));
         std::fs::write(&file, "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").unwrap();
         let input = format!(
-            "draw 4 4 1 0 0 1 0 0\nload no such.obj\nload {}\ndraw 6 4 2 35 24 1 0 0\nunload\n",
+            "draw 4 4 1 0 0 1 0 0 0 0\nload no such.obj\nload {}\ndraw 6 4 2 35 24 1 0 0 0 0\nunload\n",
             file.display()
         );
         let mut out = Vec::new();
