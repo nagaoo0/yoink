@@ -13,6 +13,7 @@ pub mod render;
 mod substance;
 #[cfg(test)]
 mod tests_parts;
+mod video;
 pub mod worker;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -71,6 +72,7 @@ fn maker_of(path: &str) -> Option<Maker> {
         "png" | "jpg" | "jpeg" | "tga" | "tif" | "tiff" | "exr" | "hdr" | "psd" | "psb" | "svg"
         | "bmp" | "gif" | "webp" | "dds" => picture::thumbnail,
         "wav" | "mp3" | "ogg" | "aif" | "aiff" | "flac" | "m4a" | "aac" => audio::thumbnail,
+        "mp4" | "mov" | "avi" | "mkv" | "webm" | "wmv" | "m4v" => video::thumbnail,
         "fbx" | "obj" | "gltf" | "glb" | "stl" | "ply" | "dae" => mesh::thumbnail,
         "blend" | "blend1" => blend::thumbnail,
         "uasset" | "umap" => unreal::preview,

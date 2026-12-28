@@ -40,10 +40,11 @@ Every file in your folders is listed and can be searched. Thumbnails and preview
 | spsm, spmsk, sppr, spp, sbs, sbsar | yes, when a picture is saved in or beside the file | the thumbnail, larger |
 | hip, hiplc, hipnc, hda, hdalc, hdanc, otl | digital assets with an icon | the thumbnail, larger |
 | geo, bgeo, bgeo.sc | yes | the thumbnail, larger |
+| MP4, MOV, AVI, MKV, WEBM, WMV, M4V | yes, first frame through the Windows shell | the thumbnail, larger |
 
 Some variants of a format may not be read. Scene files such as `.hip` have no stored picture, so they show no thumbnail. A Substance project without a saved picture is drawn from the model it carries.
 
-Files are grouped for filtering as models, textures, audio, video, work files, engine files, materials, documents, archives, code and other. Video and most work files (for example Maya, Max, Houdini scenes, Cinema 4D) are listed, without a thumbnail.
+Files are grouped for filtering as models, textures, audio, video, work files, engine files, materials, documents, archives, code and other. Video files get a first-frame thumbnail when Windows can read the codec. Most work files (for example Maya, Max, Houdini scenes, Cinema 4D) are listed, without a thumbnail.
 
 ## Build and run
 
@@ -137,7 +138,7 @@ The index, settings, AI tagging settings and thumbnail cache are in `%LOCALAPPDA
 
 - Windows only.
 - Search looks at paths and tags, not at what is inside the files.
-- No thumbnails or previews for video.
+- Video files get a first-frame thumbnail only; no playback preview, and some codecs need a Windows extension to be read.
 - Cooked or encrypted Unreal packages cannot be read.
 - Tested on a library of about 47,000 files. Much larger libraries have not been tried.
 - Early version. There is no installer.
