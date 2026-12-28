@@ -65,6 +65,8 @@ pub struct Previews {
     mode: u8,
     grid: bool,
     stats: bool,
+    /// how saving a screenshot went, until another file is shown
+    said: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -76,7 +78,7 @@ enum Media {
 }
 
 fn media(file: &File) -> Media {
-    if yoink::lfs::stand_in(Path::new(&file.path)).is_some() {
+    if yoink::lfs::stand_in(Path::new(&file.path), file.size).is_some() {
         return Media::Other;
     }
     match extension(file.name()).as_str() {
@@ -136,6 +138,7 @@ impl Previews {
             mode: 0,
             grid: false,
             stats: false,
+            said: None,
         }
     }
 
@@ -186,6 +189,7 @@ impl Previews {
         self.drop_picture();
         self.live = false;
         self.zoomed = None;
+        self.said = None;
         let rest = if self.large.is_some() { 0.0 } else { REST };
         self.due = subject
             .as_ref()
@@ -615,10 +619,10 @@ fn model(s: &State, p: &Previews, file: &Arc<File>, large: bool) -> El {
     let note = match &status.state {
         viewer::State::Loading if mine => Some("Loading".to_owned()),
         viewer::State::Failed(reason) if mine => Some(reason.clone()),
-        _ => None,
+        _ => p.said.clone(),
     };
     if let Some(note) = note {
-        view = view.child(along_bottom(pill(note)));
+        view = view.child(along_bottom(pill(note)).key(if large { "note" } else { "small-note" }));
     } else if !large {
         view = view.child(along_bottom(
             pill("Drag to turn".into()).group_opacity(0.0, 1.0),
@@ -673,11 +677,12 @@ fn model(s: &State, p: &Previews, file: &Arc<File>, large: bool) -> El {
             .child(
                 chip_button("view-screenshot", "Screenshot", false).on_press(
                     move |s: &mut State| {
-                        let Some(p) = s.previews.as_ref() else { return };
-                        match p.save_screenshot(s.data_dir.as_deref(), &file) {
-                            Ok(path) => s.error = Some(format!("Screenshot saved to {path}")),
-                            Err(e) => s.error = Some(e),
-                        }
+                        let Some(p) = &mut s.previews else { return };
+                        let saved = p.save_screenshot(s.data_dir.as_deref(), &file);
+                        p.said = Some(match saved {
+                            Ok(path) => format!("Screenshot saved to {path}"),
+                            Err(e) => e,
+                        });
                     },
                 ),
             );
@@ -694,9 +699,16 @@ fn model(s: &State, p: &Previews, file: &Arc<File>, large: bool) -> El {
                 .collect::<Vec<_>>()
                 .join("  ·  ");
             if !words.is_empty() {
+                // above the words along the lower edge
+                let up = if p.said.is_some() {
+                    theme::CHIP_H
+                } else {
+                    theme::GAP
+                };
                 view = view.child(
                     row()
-                        .pin(None, None, Some(theme::GAP), Some(theme::GAP))
+                        .key("stats")
+                        .pin(None, None, Some(theme::GAP), Some(up))
                         .child(pill(words)),
                 );
             }

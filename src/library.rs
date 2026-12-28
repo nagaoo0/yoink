@@ -821,6 +821,9 @@ pub struct Query {
     /// lowercase extensions without the dot that are left out of results and counts
     #[serde(skip)]
     pub hidden_extensions: Vec<String>,
+    /// files git ignores that are left out the same way
+    #[serde(skip)]
+    pub hidden: Arc<crate::repo::Hidden>,
     /// synonyms from the tag vocabulary and common alternate spellings
     #[serde(skip)]
     pub synonyms: Arc<Synonyms>,
@@ -1103,7 +1106,9 @@ impl Library {
                     continue;
                 }
                 let extension = file.extension();
-                if q.hidden_extensions.iter().any(|h| h == extension) {
+                if q.hidden_extensions.iter().any(|h| h == extension)
+                    || q.hidden.contains(&file.lower)
+                {
                     continue;
                 }
                 let typed = |e: &Extension| match e {

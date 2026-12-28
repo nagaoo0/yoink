@@ -119,6 +119,10 @@ impl App {
         }
     }
 
+    fn loaded_count(&mut self, count: usize) {
+        self.until(|a| a.library.files.len() == count);
+    }
+
     /// file names in result order
     fn names(&self, text: &str) -> Vec<String> {
         self.search(Query {
@@ -1026,4 +1030,646 @@ fn removing_and_losing_one_source_leaves_the_others() {
     assert_eq!(sorted(&app, ""), ["one.png", "three.png", "two.png"]);
     assert!(app.lists.tags[0].files.contains(&two));
     app.stop();
+}
+
+/// an app over `files` with a data folder of its own, and the lib path as text
+fn sorting_app(test: &str, files: &[(&str, &str)]) -> (Temp, App, String) {
+    let temp = Temp::new(test, &[]);
+    for (file, content) in files {
+        temp.write(file, content);
+    }
+    let mut app = App::start(&temp);
+    app.add(&temp.path("lib"));
+    app.loaded_count(files.len());
+    let lib = text(temp.path("lib"));
+    (temp, app, lib)
+}
+
+fn log(temp: &Temp, moves: &[(&str, &str)]) {
+    let moves: Vec<_> = moves
+        .iter()
+        .map(|(from, to)| serde_json::json!({"from": from, "to": to}))
+        .collect();
+    let batch = serde_json::json!([{"id": 1, "time": 0, "moves": moves, "undone": false}]);
+    fs::create_dir_all(temp.path("data")).unwrap();
+    fs::write(temp.path("data").join("moves.json"), batch.to_string()).unwrap();
+}
+
+#[test]
+fn undo_finishes_a_batch_that_stopped_halfway() {
+    let (temp, app, lib) = sorting_app("halfway", &[("new/a.png", "a"), ("b.png", "b")]);
+    let at = |rel: &str| format!(r"{lib}\{rel}");
+    log(
+        &temp,
+        &[
+            (&at("a.png"), &at(r"new\a.png")),
+            (&at("b.png"), &at(r"new\b.png")),
+        ],
+    );
+    let answer = app.indexer.agent_handle().undo(Some(1)).unwrap();
+    assert_eq!(answer["restored"], 1);
+    assert!(temp.path("lib/a.png").is_file() && temp.path("lib/b.png").is_file());
+    app.stop();
+}
+
+#[test]
+fn undo_takes_back_a_change_of_capitals() {
+    let (_temp, app, lib) = sorting_app("capitals", &[("rock.png", "x")]);
+    let at = |name: &str| format!(r"{lib}\{name}");
+    let handle = app.indexer.agent_handle();
+    let moves = vec![(at("rock.png"), at("Rock.png"))];
+    let plan = handle.move_files(moves.clone(), None).unwrap();
+    let code = plan["code"].as_str().unwrap().to_owned();
+    handle.move_files(moves, Some(code)).unwrap();
+    handle.undo(Some(1)).unwrap();
+    let names: Vec<_> = fs::read_dir(&lib)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(names, ["rock.png"]);
+    app.stop();
+}
+
+#[test]
+fn a_move_log_that_cannot_be_read_stops_moving() {
+    let (temp, app, lib) = sorting_app("badlog", &[("a.png", "x")]);
+    fs::write(temp.path("data").join("moves.json"), "not json").unwrap();
+    let handle = app.indexer.agent_handle();
+    let moves = vec![(format!(r"{lib}\a.png"), format!(r"{lib}\b.png"))];
+    let plan = handle.move_files(moves.clone(), None).unwrap();
+    let code = plan["code"].as_str().unwrap().to_owned();
+    let error = handle.move_files(moves, Some(code)).unwrap_err();
+    assert!(error.contains("move log"), "{error}");
+    assert!(temp.path("lib/a.png").is_file());
+    assert_eq!(
+        fs::read_to_string(temp.path("data").join("moves.json")).unwrap(),
+        "not json"
+    );
+    app.stop();
+}
+
+#[test]
+fn moving_a_texture_away_from_a_model_that_stays_warns() {
+    let gltf = r#"{"asset":{"version":"2.0"},"images":[{"uri":"wood.png"}]}"#;
+    let (_temp, app, lib) = sorting_app("stays", &[("chair.gltf", gltf), ("wood.png", "x")]);
+    let moves = vec![(
+        format!(r"{lib}\wood.png"),
+        format!(r"{lib}\far\away\wood2.png"),
+    )];
+    let plan = app.indexer.agent_handle().move_files(moves, None).unwrap();
+    let lost = plan["lost_textures"].to_string();
+    assert!(lost.contains("chair.gltf would lose"), "{lost}");
+    app.stop();
+}
+
+#[test]
+fn a_folder_is_queued_as_one_row() {
+    let gltf = r#"{"asset":{"version":"2.0"},"images":[{"uri":"Kit/tex/wood.png"}]}"#;
+    let (temp, mut app, lib) = sorting_app(
+        "folder-queue",
+        &[
+            ("Kit/a.obj", "mtllib a.mtl\n"),
+            ("Kit/a.mtl", "map_Kd tex/wood.png\n"),
+            ("Kit/tex/wood.png", "12345"),
+            ("user.gltf", gltf),
+        ],
+    );
+    let at = |rel: &str| format!(r"{lib}\{rel}");
+    let handle = app.indexer.agent_handle();
+    let queue = |path: &str| handle.queue_delete(vec![path.to_owned()], "old".into(), false);
+
+    for refused in [lib.clone(), text(temp.0.clone())] {
+        let error = queue(&refused).unwrap_err();
+        assert!(error.contains("library folder"), "{error}");
+    }
+    let error = queue(&at(r"Kit\.git\config")).unwrap_err();
+    assert!(error.contains(".git"), "{error}");
+
+    queue(&at(r"Kit\tex\wood.png")).unwrap();
+    let answer = queue(&at("kit")).unwrap();
+    assert_eq!(answer["queued"], 1);
+    assert_eq!(answer["folders"][0]["files"], 3);
+    app.until(|a| a.lists.queued.len() == 1 && a.lists.queued[0].path.ends_with("Kit"));
+    let row = app.lists.queued[0].clone();
+    assert_eq!(row.path, at("Kit"));
+    assert_eq!(row.size, 13 + 20 + 5);
+    assert_eq!(row.used_by, [at("user.gltf")]);
+    let error = queue(&at(r"Kit\a.obj")).unwrap_err();
+    assert!(error.contains("already queued"), "{error}");
+
+    let moves = vec![(at("Kit"), at(r"Old\Kit"))];
+    let plan = handle.move_files(moves.clone(), None).unwrap();
+    let code = plan["code"].as_str().unwrap().to_owned();
+    handle.move_files(moves, Some(code)).unwrap();
+    app.until(|a| a.lists.queued[0].path == at(r"Old\Kit"));
+    handle.undo(Some(1)).unwrap();
+    app.until(|a| a.lists.queued[0].path == at("Kit"));
+    app.stop();
+
+    // the row outlives a restart and the folder leaving the disk
+    fs::remove_dir_all(temp.path("lib/Kit")).unwrap();
+    let mut app = App::start(&temp);
+    app.until(|a| a.lists.queued.len() == 1);
+    app.wait_for(&["user.gltf"]);
+    let handle = app.indexer.agent_handle();
+    handle
+        .queue_delete(vec![at("Kit")], String::new(), true)
+        .unwrap();
+    app.until(|a| a.lists.queued.is_empty());
+    app.stop();
+}
+
+fn run_move(app: &App, from: &str, to: &str) {
+    let handle = app.indexer.agent_handle();
+    let moves = vec![(from.to_owned(), to.to_owned())];
+    let plan = handle.move_files(moves.clone(), None).unwrap();
+    let code = plan["code"].as_str().unwrap().to_owned();
+    handle.move_files(moves, Some(code)).unwrap();
+}
+
+#[test]
+fn a_move_keeps_names_whose_lowercase_is_longer() {
+    let (_temp, mut app, lib) = sorting_app("dotted", &[("Dir/İİ.png", "x")]);
+    let old = format!(r"{lib}\Dir\İİ.png");
+    let handle = app.indexer.agent_handle();
+    handle.tag("kept", vec![old]).unwrap();
+    run_move(&app, &format!(r"{lib}\Dir"), &format!(r"{lib}\Other"));
+    let want = format!(r"{lib}\Other\İİ.png");
+    app.until(|a| a.lists.tags.iter().any(|t| t.files.contains(&want)));
+    app.stop();
+}
+
+#[test]
+fn a_move_onto_a_queued_path_keeps_one_row() {
+    let (temp, mut app, lib) = sorting_app(
+        "one-row",
+        &[("a.png", "a"), ("b.png", "bb"), ("c.png", "c")],
+    );
+    let at = |name: &str| format!(r"{lib}\{name}");
+    let handle = app.indexer.agent_handle();
+    let queue = |name: &str| handle.queue_delete(vec![at(name)], "old".into(), false);
+    queue("a.png").unwrap();
+    queue("b.png").unwrap();
+    fs::remove_file(temp.path("lib/b.png")).unwrap();
+    app.wait_for(&["a.png", "c.png"]);
+    run_move(&app, &at("a.png"), &at("b.png"));
+    // saving the lists fails while two rows share a path
+    queue("c.png").unwrap();
+    app.until(|a| a.lists.queued.len() == 2);
+    assert_eq!(app.lists.queued[0].size, 1);
+    assert!(app.errors.is_empty(), "{:?}", app.errors);
+    app.stop();
+}
+
+#[test]
+fn copying_in_uses_the_folder_as_spelled_on_disk() {
+    let (temp, mut app, lib) = sorting_app("spelling", &[("Props/old.png", "x")]);
+    fs::write(temp.0.join("new.png"), "y").unwrap();
+    let source = text(temp.0.join("new.png"));
+    let handle = app.indexer.agent_handle();
+    let outside = format!(r"{lib}\..\elsewhere");
+    let error = handle.copy_into(vec![source.clone()], outside).unwrap_err();
+    assert!(error.contains("not inside"), "{error}");
+    assert!(!temp.path("elsewhere").exists());
+
+    handle
+        .copy_into(vec![source], format!(r"{lib}\x\..\props"))
+        .unwrap();
+    app.until(|a| a.library.files.iter().any(|f| f.name() == "new.png"));
+    // the watcher and the scan of the folder both report it
+    while app
+        .updates
+        .recv_timeout(Duration::from_secs(2))
+        .is_ok_and(|u| {
+            if let Update::Library(library) = u {
+                app.library = library;
+            }
+            true
+        })
+    {}
+    let mut paths: Vec<_> = app.library.files.iter().map(|f| f.path.clone()).collect();
+    paths.sort();
+    assert_eq!(
+        paths,
+        [
+            format!(r"{lib}\Props\new.png"),
+            format!(r"{lib}\Props\old.png")
+        ]
+    );
+    app.stop();
+}
+
+#[test]
+fn a_move_takes_the_disk_spelling_of_folders() {
+    let (temp, mut app, lib) =
+        sorting_app("capital-folders", &[("Props/a.png", "x"), ("b.png", "y")]);
+    app.indexer
+        .agent_handle()
+        .tag("kept", vec![format!(r"{lib}\b.png")])
+        .unwrap();
+    run_move(
+        &app,
+        &format!(r"{lib}\B.PNG"),
+        &format!(r"{lib}\props\b.png"),
+    );
+    // the tag only follows if the index took the spelling the disk has
+    let want = format!(r"{lib}\Props\b.png");
+    app.until(|a| a.lists.tags.iter().any(|t| t.files.contains(&want)));
+    // a change of capitals alone still works, asked for through the wrong spelling
+    run_move(
+        &app,
+        &format!(r"{lib}\props\a.png"),
+        &format!(r"{lib}\PROPS\A.png"),
+    );
+    let want = format!(r"{lib}\Props\A.png");
+    app.until(|a| a.library.files.iter().any(|f| f.path == want));
+    drop(temp);
+}
+
+#[test]
+fn a_stop_between_a_move_and_its_save_is_made_up_at_the_next_start() {
+    let (temp, app, lib) = sorting_app("stopped", &[("a.png", "x")]);
+    let (old, new) = (format!(r"{lib}\a.png"), format!(r"{lib}\sorted\a.png"));
+    app.indexer
+        .agent_handle()
+        .tag("kept", vec![old.clone()])
+        .unwrap();
+    { app }.stop();
+    log(&temp, &[(&old, &new)]);
+    fs::create_dir_all(temp.path("lib/sorted")).unwrap();
+    fs::rename(&old, &new).unwrap();
+    let mut app = App::start(&temp);
+    app.until(|a| a.lists.tags.iter().any(|t| t.files.contains(&new)));
+    app.stop();
+}
+
+#[test]
+fn an_older_move_is_not_undone_under_a_newer_one() {
+    let (temp, mut app, lib) = sorting_app("order", &[("A/x.png", "x"), ("A/y.png", "y")]);
+    let at = |rel: &str| format!(r"{lib}\{rel}");
+    run_move(&app, &at("A"), &at("B"));
+    let moved = at(r"B\x.png");
+    app.until(|a| a.library.files.iter().any(|f| f.path == moved));
+    run_move(&app, &moved, &at(r"C\x.png"));
+    let handle = app.indexer.agent_handle();
+    let error = handle.undo(Some(1)).unwrap_err();
+    assert!(error.contains("Undo number 2 first"), "{error}");
+    assert!(temp.path("lib/B/y.png").is_file());
+    handle.undo(Some(2)).unwrap();
+    handle.undo(Some(1)).unwrap();
+    assert!(temp.path("lib/A/x.png").is_file());
+    app.stop();
+}
+
+fn junction(link: &Path, to: &Path) {
+    let made = std::process::Command::new("cmd")
+        .args(["/c", "mklink", "/J"])
+        .args([link, to])
+        .output()
+        .unwrap();
+    assert!(made.status.success());
+}
+
+#[test]
+fn links_that_leave_the_library_and_git_folders_are_not_written_to() {
+    let (temp, app, lib) = sorting_app("junction", &[("a.png", "x")]);
+    fs::create_dir_all(temp.path("lib/repo/.git")).unwrap();
+    let outside = temp.0.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    junction(&temp.path("lib/away"), &outside);
+    junction(&temp.path("lib/hidden"), &temp.path("lib/repo/.git"));
+    let at = |rel: &str| format!(r"{lib}\{rel}");
+    let handle = app.indexer.agent_handle();
+    let plan = handle
+        .move_files(vec![(at("a.png"), at(r"away\a.png"))], None)
+        .unwrap();
+    assert!(plan["problems"].to_string().contains("leaves the library"));
+    let copy = |to: String| handle.copy_into(vec![at("a.png")], to);
+    assert!(copy(at("away")).unwrap_err().contains("leaves the library"));
+    assert!(copy(at(r"repo\.git")).unwrap_err().contains(".git"));
+    assert!(copy(at("hidden")).unwrap_err().contains(".git"));
+    assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+    // the links go first, so that cleaning up cannot follow them
+    fs::remove_dir(temp.path("lib/away")).unwrap();
+    fs::remove_dir(temp.path("lib/hidden")).unwrap();
+    app.stop();
+}
+
+#[test]
+fn an_unreal_project_is_not_taken_apart() {
+    let (_temp, app, lib) = sorting_app(
+        "project",
+        &[("Game/Game.uproject", "{}"), ("Game/Config/a.ini", "a")],
+    );
+    let at = |rel: &str| format!(r"{lib}\{rel}");
+    let handle = app.indexer.agent_handle();
+    for part in [r"Game\Game.uproject", r"Game\Config"] {
+        let moves = vec![(at(part), at("elsewhere"))];
+        let plan = handle.move_files(moves, None).unwrap();
+        assert!(
+            plan["problems"].to_string().contains("Unreal project"),
+            "{plan}"
+        );
+    }
+    let whole = handle
+        .move_files(vec![(at("Game"), at(r"Projects\Game"))], None)
+        .unwrap();
+    assert_eq!(whole["ready"], true, "{whole}");
+    app.stop();
+}
+
+#[test]
+fn a_move_sent_again_says_it_was_already_made() {
+    let (temp, app, lib) = sorting_app("again", &[("a.png", "x"), ("b.png", "y")]);
+    let at = |rel: &str| format!(r"{lib}\{rel}");
+    let handle = app.indexer.agent_handle();
+    // a move to a new place, and one that only changes capitals
+    for (from, to) in [("a.png", r"sorted\a.png"), ("b.png", "B.png")] {
+        let moves = vec![(at(from), at(to))];
+        let plan = handle.move_files(moves.clone(), None).unwrap();
+        let code = Some(plan["code"].as_str().unwrap().to_owned());
+        let done = handle.move_files(moves.clone(), code.clone()).unwrap();
+        let error = handle.move_files(moves, code).unwrap_err();
+        let undo = format!("number {}", done["undo_id"]);
+        assert!(
+            error.contains("already made") && error.contains(&undo),
+            "{error}"
+        );
+        assert!(temp.path("lib").join(to).is_file());
+    }
+    handle.undo(Some(2)).unwrap();
+    handle.undo(Some(1)).unwrap();
+    assert!(temp.path("lib/a.png").is_file());
+    app.stop();
+}
+
+#[test]
+fn a_stuck_older_undo_does_not_hide_a_newer_stop() {
+    let (temp, app, lib) = sorting_app("stuck", &[("a.png", "a"), ("b.png", "b")]);
+    let at = |rel: &str| format!(r"{lib}\{rel}");
+    app.indexer
+        .agent_handle()
+        .tag("kept", vec![at("b.png")])
+        .unwrap();
+    { app }.stop();
+    let batch = |id: i64, from: String, to: String, undoing: bool| {
+        serde_json::json!({"id": id, "time": 0, "moves": [{"from": from, "to": to}],
+            "undone": false, "undoing": undoing})
+    };
+    let batches = [
+        batch(1, at("gone.png"), at("a.png"), true),
+        batch(2, at("b.png"), at(r"sorted\b.png"), false),
+    ];
+    fs::create_dir_all(temp.path("data")).unwrap();
+    fs::write(
+        temp.path("data").join("moves.json"),
+        serde_json::json!(batches).to_string(),
+    )
+    .unwrap();
+    fs::create_dir_all(temp.path("lib/sorted")).unwrap();
+    fs::rename(at("b.png"), at(r"sorted\b.png")).unwrap();
+    let mut app = App::start(&temp);
+    app.until(|a| {
+        a.lists
+            .tags
+            .iter()
+            .any(|t| t.files.contains(&at(r"sorted\b.png")))
+    });
+    app.stop();
+}
+
+#[test]
+fn an_undo_that_fails_is_not_left_marked_as_started() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let (temp, app, lib) = sorting_app("locked", &[("a.png", "a"), ("b.png", "b")]);
+    let at = |rel: &str| format!(r"{lib}\{rel}");
+    let moves = ["a.png", "b.png"].map(|f| (at(f), at(&format!(r"sorted\{f}"))));
+    run_move_all(&app, moves.to_vec());
+    // nothing else may touch it, so it cannot be renamed
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(at(r"sorted\b.png"))
+        .unwrap();
+    assert!(app.indexer.agent_handle().undo(Some(1)).is_err());
+    drop(held);
+    let log = fs::read_to_string(temp.path("data").join("moves.json")).unwrap();
+    let log: serde_json::Value = serde_json::from_str(&log).unwrap();
+    assert_eq!(log[0]["undoing"], false, "{log}");
+    assert!(temp.path("lib/sorted/a.png").is_file());
+    app.indexer.agent_handle().undo(Some(1)).unwrap();
+    assert!(temp.path("lib/a.png").is_file() && temp.path("lib/b.png").is_file());
+    { app }.stop();
+}
+
+fn run_move_all(app: &App, moves: Vec<(String, String)>) {
+    let handle = app.indexer.agent_handle();
+    let plan = handle.move_files(moves.clone(), None).unwrap();
+    let code = plan["code"].as_str().unwrap().to_owned();
+    handle.move_files(moves, Some(code)).unwrap();
+}
+
+fn refused(app: &App, from: &str, to: &str, why: &str) {
+    let moves = vec![(from.to_owned(), to.to_owned())];
+    let plan = app.indexer.agent_handle().move_files(moves, None).unwrap();
+    assert!(
+        plan["problems"].to_string().contains(why),
+        "{from} -> {to}: {plan}"
+    );
+}
+
+#[test]
+fn a_git_folder_is_protected_under_any_name() {
+    let (temp, app, lib) = sorting_app("gitnames", &[("a.png", "x"), ("A/b.png", "x")]);
+    temp.write("repo/.git/config", "x");
+    junction(&temp.path("lib/hidden"), &temp.path("lib/repo/.git"));
+    junction(&temp.path("lib/shortcut"), &temp.path("lib/A"));
+    let at = |rel: &str| format!(r"{lib}\{rel}");
+    let short = at(r"repo\GIT~1\config");
+    assert!(
+        PathBuf::from(&short).is_file(),
+        "no short names on this drive"
+    );
+    let stream = at(r"repo\.git::$INDEX_ALLOCATION");
+    for from in [short.clone(), at(r"hidden\config")] {
+        refused(&app, &from, &at("elsewhere"), ".git");
+    }
+    refused(&app, &stream, &at("elsewhere"), "not a usable path");
+    for to in [
+        at(r"repo\GIT~1\a.png"),
+        at(r"hidden\a.png"),
+        at(r"hidden\new\a.png"),
+    ] {
+        refused(&app, &at("a.png"), &to, ".git");
+    }
+    refused(
+        &app,
+        &at("a.png"),
+        &format!(r"{stream}\a.png"),
+        "not a usable path",
+    );
+    refused(&app, &at("shortcut"), &at("elsewhere"), "link or junction");
+    let handle = app.indexer.agent_handle();
+    for path in [short, at("hidden"), at(r"hidden\config"), at(r"repo\GIT~1")] {
+        let error = handle
+            .queue_delete(vec![path.clone()], "old".into(), false)
+            .unwrap_err();
+        assert!(error.contains(".git"), "{path}: {error}");
+    }
+    assert!(
+        handle
+            .queue_delete(vec![stream], "old".into(), false)
+            .is_err()
+    );
+    fs::remove_dir(temp.path("lib/hidden")).unwrap();
+    fs::remove_dir(temp.path("lib/shortcut")).unwrap();
+    app.stop();
+}
+
+#[test]
+fn the_inside_of_a_project_is_left_where_it_is() {
+    let (temp, app, lib) = sorting_app(
+        "inside",
+        &[
+            ("Game/Game.uproject", "{}"),
+            ("Game/Config/a.ini", "a"),
+            ("Game/Source/Game/x.cpp", "a"),
+            ("Game/Plugins/P/p.txt", "a"),
+            ("Game/Notes/n.txt", "a"),
+        ],
+    );
+    let at = |rel: &str| format!(r"{lib}\{rel}");
+    let short = at(r"Game\GAME~1.UPR");
+    assert!(
+        temp.path("lib/Game/GAME~1.UPR").is_file(),
+        "no short names on this drive"
+    );
+    for part in [
+        r"Game\Config\a.ini",
+        r"Game\Source\Game",
+        r"Game\Source\Game\x.cpp",
+        r"Game\Plugins\P",
+    ] {
+        refused(&app, &at(part), &at("elsewhere"), "Unreal project");
+    }
+    refused(&app, &short, &at("elsewhere.uproject"), "Unreal project");
+    let moves = vec![(at(r"Game\Notes\n.txt"), at("n.txt"))];
+    let plan = app.indexer.agent_handle().move_files(moves, None).unwrap();
+    assert_eq!(plan["problems"].as_array().unwrap().len(), 0, "{plan}");
+    app.stop();
+}
+
+#[test]
+fn undo_without_a_number_only_says_which_move_is_last() {
+    let (temp, app, lib) = sorting_app("ask", &[("a.png", "a"), ("b.png", "b")]);
+    let at = |rel: &str| format!(r"{lib}\{rel}");
+    let handle = app.indexer.agent_handle();
+    run_move(&app, &at("a.png"), &at(r"new\a.png"));
+    run_move(&app, &at("b.png"), &at(r"new\b.png"));
+    for _ in 0..2 {
+        let error = handle.undo(None).unwrap_err();
+        for part in [
+            "nothing was changed",
+            "number 2",
+            "1 entry",
+            "b.png",
+            "--id 2",
+        ] {
+            assert!(error.contains(part), "{part}: {error}");
+        }
+    }
+    assert!(temp.path("lib/new/a.png").is_file() && temp.path("lib/new/b.png").is_file());
+    handle.undo(Some(2)).unwrap();
+    assert!(temp.path("lib/b.png").is_file());
+    app.stop();
+}
+
+#[test]
+fn a_failed_second_try_keeps_the_mark_of_the_first() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let (temp, app, lib) = sorting_app("marked", &[("sorted/b.png", "b")]);
+    let at = |rel: &str| format!(r"{lib}\{rel}");
+    let batch = serde_json::json!([{"id": 1, "time": 0, "undone": false, "undoing": true,
+        "moves": [{"from": at("b.png"), "to": at(r"sorted\b.png")}]}]);
+    fs::create_dir_all(temp.path("data")).unwrap();
+    fs::write(temp.path("data").join("moves.json"), batch.to_string()).unwrap();
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(at(r"sorted\b.png"))
+        .unwrap();
+    assert!(app.indexer.agent_handle().undo(Some(1)).is_err());
+    drop(held);
+    let log = fs::read_to_string(temp.path("data").join("moves.json")).unwrap();
+    let log: serde_json::Value = serde_json::from_str(&log).unwrap();
+    assert_eq!(log[0]["undoing"], true, "{log}");
+    app.stop();
+}
+
+#[test]
+fn a_file_is_only_named_by_its_real_path() {
+    let (temp, app, lib) = sorting_app(
+        "realpath",
+        &[
+            ("A/longname-file.png", "x"),
+            ("G/G.uproject", "{}"),
+            ("G/Content/T/z.uasset", "x"),
+            ("B/b.png", "x"),
+        ],
+    );
+    junction(&temp.path("lib/ln"), &temp.path("lib/G/Content"));
+    let at = |rel: &str| format!(r"{lib}\{rel}");
+    let short = at(r"A\LONGNA~1.PNG");
+    assert!(
+        PathBuf::from(&short).is_file(),
+        "no short names on this drive"
+    );
+    let handle = app.indexer.agent_handle();
+    for (given, real) in [
+        (short, at(r"A\longname-file.png")),
+        (at(r"ln\T"), at(r"G\Content\T")),
+        (at(r"ln\T\z.uasset"), at(r"G\Content\T\z.uasset")),
+    ] {
+        refused(&app, &given, &at("elsewhere"), "another name for");
+        let queued = handle
+            .queue_delete(vec![given.clone()], "old".into(), false)
+            .unwrap_err();
+        let copied = handle.copy_into(vec![given.clone()], at("B")).unwrap_err();
+        for error in [queued, copied] {
+            assert!(
+                error.contains("another name for") && error.contains(&real),
+                "{given}: {error}"
+            );
+        }
+    }
+    refused(&app, &at(r"B\b.png"), &at(r"ln\b.png"), "another name for");
+    // only the capitals differ
+    let moves = vec![(at(r"b\B.PNG"), at(r"a\c.png"))];
+    let plan = handle.move_files(moves, None).unwrap();
+    assert_eq!(plan["problems"].as_array().unwrap().len(), 0, "{plan}");
+    fs::remove_dir(temp.path("lib/ln")).unwrap();
+    app.stop();
+}
+
+#[test]
+fn a_library_behind_a_junction_keeps_working() {
+    let temp = Temp::new("behind", &[]);
+    fs::create_dir_all(temp.path("real/lib/A")).unwrap();
+    fs::create_dir_all(temp.path("real/lib/B")).unwrap();
+    fs::write(temp.path("real/lib/A/a.png"), "x").unwrap();
+    fs::write(temp.path("real/lib/A/b.png"), "x").unwrap();
+    junction(&temp.path("via"), &temp.path("real"));
+    let mut app = App::start(&temp);
+    app.add(&temp.path("via/lib"));
+    app.loaded_count(2);
+    let at = |rel: &str| format!(r"{}\{rel}", text(temp.path("via/lib")));
+    let handle = app.indexer.agent_handle();
+    handle.copy_into(vec![at(r"A\a.png")], at("B")).unwrap();
+    handle
+        .queue_delete(vec![at(r"A\b.png")], "old".into(), false)
+        .unwrap();
+    run_move(&app, &at(r"A\a.png"), &at(r"A\c.png"));
+    assert!(temp.path("real/lib/A/c.png").is_file() && temp.path("real/lib/B/a.png").is_file());
+    app.stop();
+    fs::remove_dir(temp.path("via")).unwrap();
 }

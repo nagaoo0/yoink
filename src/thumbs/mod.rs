@@ -54,6 +54,8 @@ pub fn set_max_makers(n: usize) {
 const STATUS_EVERY: Duration = Duration::from_millis(300);
 /// how often a maker without work looks whether something can be let go
 const IDLE: Duration = Duration::from_secs(20);
+/// how long a blender that would not start is left alone
+const BLENDER_RETRY: Duration = Duration::from_secs(600);
 /// how long the makers keep still after the last scroll or key
 const HOLD: Duration = Duration::from_millis(250);
 
@@ -131,7 +133,8 @@ pub fn has_maker(path: &str) -> bool {
 
 /// makes a thumbnail in this process; the app does it through `worker`
 pub fn make(path: &Path) -> Result<RgbaImage, String> {
-    if crate::lfs::stand_in(path).is_some() {
+    let size = path.metadata().map_or(0, |m| m.len());
+    if crate::lfs::stand_in(path, size).is_some() {
         return Err("not downloaded from Git LFS yet".into());
     }
     let maker = maker_of(&path.to_string_lossy());
@@ -579,6 +582,7 @@ fn blender_maker(shared: &Shared) {
     let mut worker = Worker::new(shared.exe.clone(), TIMEOUT).background();
     let folder = shared.data_dir.join("blender");
     let mut blender = None;
+    let mut broken: Option<(Instant, String)> = None;
     work(
         shared,
         |inner| &mut inner.blender,
@@ -589,6 +593,11 @@ fn blender_maker(shared: &Shared) {
                 worker.stop();
                 return None;
             };
+            if let Some((since, reason)) = &broken
+                && since.elapsed() < BLENDER_RETRY
+            {
+                return Some(Answer::Unavailable(reason.clone()));
+            }
             if blender.is_none() {
                 // looked for each time, it may have been installed meanwhile
                 blender = crate::export::blenders()
@@ -596,13 +605,19 @@ fn blender_maker(shared: &Shared) {
                     .next()
                     .map(|exe| Blender::new(exe, &folder));
             }
-            let Some(blender) = &mut blender else {
+            let Some(found) = &mut blender else {
                 return Some(Answer::Unavailable("needs Blender for a preview".into()));
             };
-            Some(match blender.convert(Path::new(path)) {
+            Some(match found.convert(Path::new(path)) {
                 Ok(model) => worker.make(&model.to_string_lossy()),
                 Err(Failure::File(reason)) => Answer::Failed(reason),
                 Err(Failure::Unavailable(reason)) => Answer::Unavailable(reason),
+                Err(Failure::Start(reason)) => {
+                    // forgotten, so that the next try looks for one again
+                    blender = None;
+                    broken = Some((Instant::now(), reason.clone()));
+                    Answer::Unavailable(reason)
+                }
             })
         },
     );

@@ -137,6 +137,10 @@ impl State {
     }
 
     pub fn reset_app_settings(&mut self) {
+        // also closes the listener
+        if self.settings.agents_on {
+            self.toggle_agents_setting();
+        }
         self.settings = crate::settings::Settings::default();
         yoink::scan::set_ignored(Vec::new());
         yoink::thumbs::set_max_makers(0);

@@ -216,6 +216,9 @@ fn show_names_lists_and_preview() {
     );
     assert_eq!(lists["tags"][0]["name"], "stone");
     assert_eq!(lists["collections"][0]["name"], "Rocks");
+    assert_eq!(lists["collections"][0]["file_count"], 1);
+    assert_eq!(lists["tags"][0]["file_count"], 2);
+    assert!(lists["tags"][0]["files"].is_null());
     assert!(lists["file_count"].as_u64().unwrap() >= 5);
 
     let out = fixture.base.join("preview.png");

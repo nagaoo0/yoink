@@ -1,7 +1,8 @@
+use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
 
 use rune::{DragItem, Key, Latest, Mods, TextEdit, Tx, Waker};
 use rune_kit::{TreeModel, natural_cmp};
@@ -41,6 +42,9 @@ pub const CHIPS: [(&str, &[Kind]); 7] = [
         ],
     ),
 ];
+
+/// the selection's mark, the library and the number of repos
+type PointersKey = ((usize, u64), usize, usize);
 
 /// sidebar sections, in order
 pub const SECTIONS: [&str; 4] = ["Favourites", "Folders", "Collections", "Tags"];
@@ -121,13 +125,19 @@ pub struct State {
     pub previews: Option<Previews>,
     pub background: Background,
     pub queued_open: bool,
+    /// the queue row waiting for its second press, as it was at the first
+    pub armed_delete: Option<crate::queued::Armed>,
     /// height of the preview at the top of the details panel, changed by dragging its edge
     pub preview_h: f32,
     pub git: crate::git::Git,
     /// show only files git reports with this state
     pub git_filter: Option<crate::git::Change>,
+    /// whether a selection holds lfs pointers, with what that was worked out for
+    pub pointers: Cell<Option<(PointersKey, bool)>>,
     agent: Option<crate::agent::AgentLink>,
-    updates: Option<Receiver<Update>>,
+    updates: Option<Receiver<(Update, Option<TreeModel<String>>)>>,
+    /// made off the ui thread for the newest library
+    next_tree: Option<TreeModel<String>>,
     // wakes the window when a background check, like the AI connection test, has news
     pub(crate) waker: Option<Waker>,
 }
@@ -181,11 +191,14 @@ impl Default for State {
             previews: None,
             background: Background::default(),
             queued_open: false,
+            armed_delete: None,
             preview_h: theme::PREVIEW_H,
             git: crate::git::Git::default(),
             git_filter: None,
+            pointers: Cell::default(),
             agent: None,
             updates: None,
+            next_tree: None,
             waker: None,
         }
     }
@@ -221,8 +234,16 @@ impl State {
             self.thumbs = Some(Thumbs::start(&data_dir, exe.clone(), move || wake()));
             self.previews = Some(Previews::new(exe, waker.clone()));
         }
+        let last = Mutex::new(Arc::new(Library::default()));
         self.indexer = Some(Indexer::start(data_dir, move |update| {
-            if tx.send(update).is_ok() {
+            let mut tree = None;
+            if let Update::Library(lib) = &update {
+                let mut last = last.lock().unwrap();
+                // takes a second or more with hundreds of thousands of folders
+                tree = folders_differ(&last, lib).then(|| folder_tree(lib));
+                *last = lib.clone();
+            }
+            if tx.send((update, tree)).is_ok() {
                 waker();
             }
         }));
@@ -235,6 +256,8 @@ impl State {
         let (Some(indexer), Some(dir)) = (&self.indexer, &self.data_dir) else {
             return;
         };
+        // the old link removes agent.json when dropped, so it goes first
+        self.agent = None;
         match crate::agent::AgentLink::start(dir, indexer.agent_handle()) {
             Ok(link) => self.agent = Some(link),
             Err(e) => {
@@ -256,28 +279,38 @@ impl State {
     }
 
     pub fn poll(&mut self, tx: &mut Tx) -> bool {
-        let updates: Vec<Update> = self.updates.iter().flat_map(|rx| rx.try_iter()).collect();
+        let mut updates = Vec::new();
+        for (update, tree) in self.updates.iter().flat_map(|rx| rx.try_iter()) {
+            updates.push(update);
+            self.next_tree = tree.or(self.next_tree.take());
+        }
         let mut changed = !updates.is_empty() | self.poll_export();
         // only the newest library counts, taking each one in would be wasted work
         let newest = updates
             .iter()
             .rposition(|u| matches!(u, Update::Library(_)));
-        let library_changed = newest.is_some();
         for (i, update) in updates.into_iter().enumerate() {
             if !matches!(update, Update::Library(_)) || Some(i) == newest {
                 self.apply(update);
             }
         }
-        let git_changed = self.git.poll();
-        changed |= git_changed;
-        if git_changed && self.git_filter.is_some() {
-            self.search();
+        if self.git.poll() {
+            changed = true;
+            if self.git.rehide(&self.settings.show_ignored) || self.git_filter.is_some() {
+                self.search();
+            }
         }
-        if library_changed && !self.git.repos.is_empty() {
-            self.git.refresh();
+        if let Some(done) = self.git.downloaded() {
+            changed = true;
+            if let Err(e) = done {
+                self.error = Some(e);
+            }
         }
-        self.git
-            .sync(&self.lib.roots, self.settings.git_allow_custom);
+        self.git.sync(
+            &self.lib.roots,
+            &self.lib.offline,
+            self.settings.git_allow_custom,
+        );
         if let Some(hits) = self.search.take() {
             self.show(hits);
             if std::mem::take(&mut self.scroll_top) && !self.background.hidden() {
@@ -351,14 +384,21 @@ impl State {
     }
 
     fn set_library(&mut self, lib: Arc<Library>) {
-        let folders_changed = lib.dirs != self.lib.dirs || lib.roots != self.lib.roots;
+        let folders_changed = folders_differ(&self.lib, &lib);
         self.lib = lib;
         self.loaded = true;
         if let Some(thumbs) = &self.thumbs {
             thumbs.set_library(self.lib.clone());
         }
         if folders_changed {
-            self.tree = folder_tree(&self.tree, &self.lib);
+            let mut tree = self
+                .next_tree
+                .take()
+                .unwrap_or_else(|| folder_tree(&self.lib));
+            keep_open(&self.tree, &mut tree, &self.lib);
+            let old = std::mem::replace(&mut self.tree, tree);
+            // freeing a large one is slow too
+            std::thread::spawn(move || drop(old));
             match &self.place {
                 Place::Folder(f) if self.tree.contains(f) => self.tree.select(f),
                 Place::Folder(_) => self.set_place(Place::All),
@@ -434,6 +474,7 @@ impl State {
             }
             q.tags = self.lists.tags.clone();
             q.hidden_extensions = self.settings.hidden_extensions.clone();
+            q.hidden = self.git.hidden.clone();
             q.sort = self.browse.sort;
             q.show_code |= self.show_code;
             q.synonyms = self.synonyms.clone();
@@ -458,6 +499,7 @@ impl State {
             sort: self.browse.sort,
             extensions: self.views.extensions.on.clone(),
             hidden_extensions: self.settings.hidden_extensions.clone(),
+            hidden: self.git.hidden.clone(),
             synonyms: self.synonyms.clone(),
         }
     }
@@ -528,6 +570,7 @@ impl State {
                 tags: Vec::new(),
                 only: None,
                 hidden_extensions: Vec::new(),
+                hidden: Default::default(),
                 sort: Default::default(),
                 ..query
             }),
@@ -537,6 +580,43 @@ impl State {
 
     pub fn toggle_git_filter(&mut self, change: crate::git::Change) {
         self.git_filter = (self.git_filter != Some(change)).then_some(change);
+        self.query_changed();
+    }
+
+    /// only these are ever read from disk while drawing: small, and in a repo git could check
+    fn maybe_pointer(&self, file: &File) -> bool {
+        let repo = |path| self.git.info(path).map(|(repo, _)| repo);
+        file.size <= 1024 && !file.missing && repo(&file.path).is_some_and(|r| r.status.is_ok())
+    }
+
+    /// the real size of a file that git lfs has not downloaded yet
+    pub fn pointer(&self, file: &File) -> Option<u64> {
+        let maybe = self.maybe_pointer(file);
+        maybe.then(|| yoink::lfs::stand_in(file.path.as_ref(), file.size))?
+    }
+
+    /// the selected files that could be lfs pointers
+    pub fn small_in_repos(&self) -> impl Iterator<Item = &Arc<File>> {
+        self.selection.iter().filter(|f| self.maybe_pointer(f))
+    }
+
+    pub fn download_selected(&mut self) {
+        let files = self.small_in_repos().map(|f| PathBuf::from(&f.path));
+        let files = files.collect();
+        self.git.download(files, self.settings.git_allow_custom);
+    }
+
+    /// whether the files a repo ignores are listed
+    pub fn toggle_ignored(&mut self, repo: &str) {
+        let shown = &mut self.settings.show_ignored;
+        match shown.iter().position(|r| r == repo) {
+            Some(i) => {
+                shown.remove(i);
+            }
+            None => shown.push(repo.to_owned()),
+        }
+        self.save_settings();
+        self.git.rehide(&self.settings.show_ignored);
         self.query_changed();
     }
 
@@ -771,7 +851,12 @@ impl State {
     }
 }
 
-fn folder_tree(old: &TreeModel<String>, lib: &Library) -> TreeModel<String> {
+fn folders_differ(a: &Library, b: &Library) -> bool {
+    a.dirs != b.dirs || a.roots != b.roots
+}
+
+/// every folder, all closed
+fn folder_tree(lib: &Library) -> TreeModel<String> {
     let order = |a: &&String, b: &&String| natural_cmp(folder_name(a), folder_name(b));
     let depth = |p: &str| p.matches('\\').count();
     let mut roots: Vec<&String> = lib.roots.iter().collect();
@@ -789,18 +874,21 @@ fn folder_tree(old: &TreeModel<String>, lib: &Library) -> TreeModel<String> {
             tree.insert(Some(&parent), dir.as_str(), folder_name(dir).to_owned());
         }
     }
-    // several sources start closed, so that a new one is not lost below the others
-    let added = lib.roots.len() > 1 && lib.roots.iter().any(|r| !old.contains(r));
-    for id in roots.iter().copied().chain(&lib.dirs) {
-        let root = lib.roots.contains(id);
-        let open = if old.contains(id) && !(added && root) {
-            old.is_expanded(id)
-        } else {
-            root && lib.roots.len() == 1
-        };
-        tree.set_expanded(id, open);
-    }
     tree
+}
+
+/// opens in the new tree what was open in the old one
+fn keep_open(old: &TreeModel<String>, tree: &mut TreeModel<String>, lib: &Library) {
+    for dir in lib.dirs.iter().filter(|d| old.is_expanded(d)) {
+        tree.set_expanded(dir, true);
+    }
+    // several sources start closed, so that a new one is not lost below the others
+    let added = lib.roots.iter().any(|r| !old.contains(r));
+    if added {
+        for root in &lib.roots {
+            tree.set_expanded(root, lib.roots.len() == 1);
+        }
+    }
 }
 
 pub fn folder_name(path: &str) -> &str {

@@ -101,7 +101,7 @@ pub struct EmptyParams {}
 pub struct CopyParams {
     /// full paths of the files to copy
     pub files: Vec<String>,
-    /// folder to copy into; it must be outside the library
+    /// folder to copy into, outside the library, or inside it with Yoink running and changes allowed
     pub to: String,
 }
 
@@ -161,7 +161,7 @@ pub struct MoveParams {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct UndoParams {
-    /// number of the move to undo; without it the last one is undone
+    /// number of the move to undo; without it nothing changes and the last move is named
     #[serde(default)]
     pub id: Option<i64>,
 }
@@ -259,8 +259,8 @@ impl YoinkServer {
         ]))
     }
 
-    /// Library folders with their subfolders and file counts, collections and tags.
-    /// Works whether or not Yoink is running.
+    /// Library folders with their subfolders and file counts, and the names of collections and
+    /// tags with how many files each holds. Use search to get the files of one. Works whether or not Yoink is running.
     #[tool]
     fn lists(&self, Parameters(_): Parameters<EmptyParams>) -> Result<String, String> {
         let snapshot = self.snapshot()?;
@@ -268,9 +268,10 @@ impl YoinkServer {
         Ok(serde_json::to_string(&result).unwrap_or_default())
     }
 
-    /// Copies files and the textures they name into a folder outside the library, keeping their
-    /// places so models still find their textures. Never replaces a file that is already there.
-    /// Works whether or not Yoink is running.
+    /// Copies files and the textures they name into a folder, keeping their places so models
+    /// still find their textures. Never replaces a file that is already there. A folder outside
+    /// the library works whether or not Yoink is running; one inside it needs Yoink running with
+    /// 'Let coding agents make changes' on.
     #[tool]
     fn copy(&self, Parameters(params): Parameters<CopyParams>) -> Result<String, String> {
         let snapshot = self.snapshot()?;
@@ -355,7 +356,8 @@ impl YoinkServer {
     /// Renames or moves files and whole folders inside the library, on one drive, and makes new
     /// folders as needed. Tags, collections and links follow. Without a code this is a trial run:
     /// nothing changes and it returns a plan with a code, name clashes and models that would lose
-    /// a texture. Send the same list again with that code to make the moves. Never replaces a
+    /// a texture. Only models near the moved files are checked, for up to 15 seconds, so a model
+    /// elsewhere that names one by its full path is not noticed. Send the same list again with that code to make the moves. Never replaces a
     /// file. Needs Yoink running with 'Let coding agents make changes' on.
     #[tool(name = "move")]
     fn move_files(&self, Parameters(params): Parameters<MoveParams>) -> Result<String, String> {
@@ -364,9 +366,10 @@ impl YoinkServer {
         Ok(serde_json::to_string_pretty(&answer).unwrap_or_default())
     }
 
-    /// Puts back everything a move changed, the last move or the one with this number. Fails
-    /// without changing anything when a file has been moved again since. Needs Yoink running with
-    /// 'Let coding agents make changes' on.
+    /// Puts back everything the move with this number changed. Without a number it changes
+    /// nothing and answers with the number of the last move. Fails without changing anything when
+    /// a file has been moved again since. Needs Yoink running with 'Let coding agents make
+    /// changes' on.
     #[tool]
     fn undo(&self, Parameters(params): Parameters<UndoParams>) -> Result<String, String> {
         let answer = tools::undo(&self.data_dir, params.id)?;
@@ -389,10 +392,11 @@ impl YoinkServer {
         Ok(serde_json::to_string(&found).unwrap_or_default())
     }
 
-    /// Downloads Git LFS stand-in files from their server so they become the real files.
+    /// Downloads Git LFS stand-in files from their server so they become the real files. Needs
+    /// Yoink running with 'Let coding agents make changes' on.
     #[tool]
     fn download(&self, Parameters(params): Parameters<DownloadParams>) -> Result<String, String> {
-        let done = tools::download_lfs(&params.files)?;
+        let done = tools::download_lfs(&self.data_dir, &params.files)?;
         Ok(
             serde_json::to_string_pretty(&serde_json::json!({"downloaded": done}))
                 .unwrap_or_default(),
@@ -401,8 +405,9 @@ impl YoinkServer {
 
     /// Suggests files or folders for deletion, with a reason, or takes a suggestion back. Nothing
     /// is deleted: they go into the 'Queued for deletion' list in Yoink, where only the person at
-    /// the window can Delete (to the Recycle Bin) or Keep them. Needs Yoink running with 'Let
-    /// coding agents make changes' on.
+    /// the window can Delete (to the Recycle Bin) or Keep them. 'Used by' lists only models near
+    /// the file, checked for up to 15 seconds, so a model elsewhere that names it by its full path
+    /// is not noticed. Needs Yoink running with 'Let coding agents make changes' on.
     #[tool(name = "queue-delete")]
     fn queue_delete(
         &self,
@@ -421,7 +426,10 @@ impl ServerHandler for YoinkServer {
             "Yoink is a desktop asset browser. Use search to find assets, show for details and \
              linked files, preview to look at a thumbnail, and lists for folders, collections and \
              tags. Every file path is an absolute path on this PC. These read actions work whether \
-             or not Yoink is running.",
+             or not Yoink is running. Do not open library files directly, since other programs can \
+             write beside them: use copy or send. Changes need Yoink running with 'Let coding \
+             agents make changes' on. move is a trial run until you send its code back. \
+             queue-delete only suggests; the person at the window decides.",
         )
     }
 }

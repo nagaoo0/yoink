@@ -18,7 +18,7 @@ It is written in Rust, with the user interface built on [Rune](https://github.co
 - Drag files out to other programs.
 - Copy files to a folder, open them in a program you add, or send them to Blender or to a running Unreal Editor. These use temporary copies and stay on your PC. For Unreal, Python remote execution has to be enabled in the editor.
 - Read Unreal packages (.uasset, .umap): the thumbnail saved in the package, its class and engine version, and the packages it needs.
-- Show the git repositories in your folders with their branch, mark files that are changed, new or in conflict, and filter by those marks. Git LFS files that are not downloaded yet are marked too. Needs Git installed.
+- Show the git repositories in your folders with their branch, mark files that are changed, new or in conflict, and filter by those marks. Git LFS files that are not downloaded yet are marked too, and can be downloaded. Files that git ignores are left out, with a switch for each repository to show them. Needs Git installed.
 - Closing the window keeps Yoink in the tray. It goes on making thumbnails at low priority; pause or resume from the tray menu.
 - A short logo intro plays at start. It can be turned off in the About panel.
 
@@ -87,7 +87,7 @@ yoink-cli copy "D:\Library\Props\barrel.fbx" --to D:\MyGame\Import
 
 Add `--json` to any command for output a script can read. `yoink-cli mcp` runs the same actions as an MCP server over stdio for coding agents: `search`, `show`, `preview`, `lists`, `copy`, `send`, `tag`, `untag`, `collect`, `link`, `unlink`, `move` and `undo`.
 
-Changing tags, collections and links, moving files, and copying into the library needs Yoink running with "Let coding agents make changes" turned on in the About panel, which opens a listener on this PC only. `move` first gives a trial run with how many files would move, name clashes and models that would lose a texture, and only moves after the same list is sent again with its code; `undo` puts a move back. Agents cannot delete files, and nothing ever replaces an existing file. `queue-delete` only adds suggestions to the "Queued for deletion" list in Yoink, where the person at the window chooses Delete (to the Windows Recycle Bin) or Keep.
+Changing tags, collections and links, moving files, and copying into the library needs Yoink running with "Let coding agents make changes" turned on in the About panel, which opens a listener on this PC only. `move` first gives a trial run with how many files would move, name clashes and models that would lose a texture, and only moves after the same list is sent again with its code; `undo --id N` puts move number N back, and without a number it only says which move was last. Agents cannot delete files, and nothing ever replaces an existing file. `queue-delete` only adds suggestions to the "Queued for deletion" list in Yoink, where the person at the window chooses Delete, which asks once more and uses the Windows Recycle Bin, or Keep.
 
 `yoink-cli export` writes the whole library as JSON Lines, one object per file on disk with its path, folder, type, size and existing tags; add `--links` to include the files each one is linked to (this reads model, work and engine files, so it takes longer). It works with Yoink closed.
 
@@ -95,7 +95,7 @@ Changing tags, collections and links, moving files, and copying into the library
 
 ![Yoink local AI tagging settings and tag plan preview](assets/readme-ai-tagging.png)
 
-`scripts/tag_library.py` (Python 3.10 or newer, standard library only) tags a library in two ways: **automatic rules** that need no model and read the file name, folder structure, type, extension and linked or missing files, and an optional local model served by [Ollama](https://ollama.com) or [LM Studio](https://lmstudio.ai). It then applies the reviewed plan in batches through `yoink-cli`. There is no API key and no per-file cost; only each file's path, folder, type and the names of its linked files are sent to a model, and a preview picture only when a vision model is set.
+`scripts/tag_library.py` (Python 3.10 or newer, standard library only) tags a library in two ways: **automatic rules** that need no model and read the file name, folder structure, type, extension and linked or missing files, and an optional local model served by [Ollama](https://ollama.com) or [LM Studio](https://lmstudio.ai). It then applies the reviewed plan in batches through `yoink-cli`. There is no API key and no per-file cost; a model is sent each file's path inside the library, folder, type and size, the name of its library folder, the names of its linked and missing files and, when tagged files are included, its existing tags, plus a preview picture only when a vision model is set.
 
 The server, the model, the rules, the automatic rules and the vocabulary are set in Yoink's **Settings** window (top bar):
 
@@ -127,9 +127,9 @@ The first runs only write `tag_plan.jsonl` so you can read what would be tagged;
 
 Yoink reads your files to index them and to make thumbnails. It never edits what is inside them, except when a Git LFS file is downloaded, and it only moves, renames or deletes files when you allow it:
 
-- Coding agents can move or rename files only while "Let coding agents make changes" is on. `undo` puts a move back.
-- Files queued for deletion stay where they are until you choose Delete, which sends them to the Windows Recycle Bin.
-- Downloading a Git LFS file through `yoink-cli` replaces its small stand-in with the real file. Coding agents can do this through the MCP server too, even while that setting is off.
+- Coding agents can move or rename files only while "Let coding agents make changes" is on. `undo` with the number of a move puts it back.
+- Files queued for deletion stay where they are until you choose Delete and confirm it, which sends them to the Windows Recycle Bin. A file the Recycle Bin cannot take is left alone.
+- Downloading a Git LFS file, with the Download button in the details panel, replaces its small stand-in with the real file. Coding agents can do this too, but only while that setting is on.
 - "Copy to folder" writes copies to a folder you choose, outside the folders Yoink lists.
 - Sending to Blender or Unreal uses temporary copies.
 - "Open in" and drag and drop hand your original files to another program. What that program does with them is up to it.

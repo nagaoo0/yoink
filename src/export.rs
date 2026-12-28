@@ -127,9 +127,8 @@ fn versions_in(foundation: &Path) -> Vec<PathBuf> {
 /// which it only reads
 const CACHED: &[&str] = &["abc", "usd", "usda", "usdc", "usdz"];
 
-/// the command for an import of copies of the files. `before` and `after` are extra switches
-/// on either side of the script
-fn stage_blender_job(files: &[PathBuf]) -> Result<(PathBuf, PathBuf, PathBuf, PathBuf), String> {
+/// copies of the files, and a temp folder with the script and the list it imports
+fn stage_blender_job(files: &[PathBuf]) -> Result<(Stage, PathBuf), String> {
     let (known, unknown): (Vec<PathBuf>, Vec<PathBuf>) = files
         .iter()
         .cloned()
@@ -148,41 +147,65 @@ fn stage_blender_job(files: &[PathBuf]) -> Result<(PathBuf, PathBuf, PathBuf, Pa
     // those it cannot take go by name only, so that Blender can list them
     list.extend(unknown.iter().map(|f| (name_of(f), None)));
     let folder = temp_folder()?;
-    let script = folder.join("import.py");
-    let job = folder.join("job.json");
-    fs::write(&script, BLENDER_SCRIPT)
-        .and_then(|()| fs::write(&job, json!(list).to_string()))
+    fs::write(folder.join("import.py"), BLENDER_SCRIPT)
+        .and_then(|()| fs::write(folder.join("job.json"), json!(list).to_string()))
         .map_err(|e| format!("Cannot write to the temp folder: {e}"))?;
-    Ok((stage.root().to_path_buf(), folder, script, job))
+    Ok((stage, folder))
 }
 
+/// the command for an import of copies of the files. `before` and `after` are extra switches
+/// on either side of the script
 fn blender_command(
     exe: &Path,
     before: &[&str],
     after: &[&str],
     files: &[PathBuf],
 ) -> Result<Command, String> {
-    let (_, _, script, job) = stage_blender_job(files)?;
+    let (_, folder) = stage_blender_job(files)?;
     let mut command = Command::new(exe);
     command
         .args(before)
         .arg("--disable-autoexec")
         .arg("--python")
-        .arg(script)
+        .arg(folder.join("import.py"))
         .args(after)
         .arg("--")
-        .arg(job);
+        .arg(folder.join("job.json"));
     Ok(command)
 }
 
 const BLENDER_BRIDGE: &str = include_str!("export_blender_bridge.py");
 
-/// true while any Blender window is open
+/// the processes that have a window on screen
+fn with_windows() -> HashSet<u32> {
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, TRUE};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowThreadProcessId, IsWindowVisible,
+    };
+    unsafe extern "system" fn add(window: HWND, found: LPARAM) -> windows_sys::core::BOOL {
+        // SAFETY: `found` is the set below, which outlives the call to EnumWindows
+        unsafe {
+            if IsWindowVisible(window) != 0 {
+                let mut process = 0;
+                GetWindowThreadProcessId(window, &mut process);
+                (*(found as *mut HashSet<u32>)).insert(process);
+            }
+        }
+        TRUE
+    }
+    let mut found = HashSet::new();
+    // SAFETY: the callback only gets the pointer passed here
+    unsafe { EnumWindows(Some(add), &raw mut found as LPARAM) };
+    found
+}
+
+/// true while any Blender window is open. the hidden one that draws thumbnails has none
 fn blender_running() -> bool {
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
         TH32CS_SNAPPROCESS,
     };
+    let shown = with_windows();
     // SAFETY: the snapshot handle is closed below, the entry is plain data
     unsafe {
         let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -196,7 +219,8 @@ fn blender_running() -> bool {
             loop {
                 let name = String::from_utf16_lossy(&entry.szExeFile);
                 let name = name.trim_end_matches('\0');
-                if name.eq_ignore_ascii_case("blender.exe") {
+                if name.eq_ignore_ascii_case("blender.exe") && shown.contains(&entry.th32ProcessID)
+                {
                     found = true;
                     break;
                 }
@@ -260,7 +284,8 @@ fn send_to_open_blender(job: &Path) -> bool {
     let started = Instant::now();
     let mut accepted = false;
     while started.elapsed() < Duration::from_secs(3) {
-        if ack.exists() {
+        // a quick import is over and its folder gone between two looks
+        if ack.exists() || !folder.exists() {
             accepted = true;
             break;
         }
@@ -286,20 +311,21 @@ pub fn send_to_blender(files: &[PathBuf]) -> Result<String, String> {
     if known < files.len() {
         message += &format!(", {} not supported", files.len() - known);
     }
+    // before looking, so that someone who always has Blender open gets it too
+    install_blender_bridge();
     if blender_running() {
-        let (stage_root, script, _, job) = stage_blender_job(files)?;
-        if send_to_open_blender(&job) {
-            let _ = fs::remove_dir_all(&stage_root);
-            let _ = fs::remove_dir_all(script.parent().unwrap_or(Path::new("")));
+        let (stage, folder) = stage_blender_job(files)?;
+        let accepted = send_to_open_blender(&folder.join("job.json"));
+        let _ = fs::remove_dir_all(&folder);
+        // once accepted Blender may still be reading the copies, a later export removes them
+        if accepted {
             return Ok(message.replacen("sent to", "sent to the open", 1));
         }
-        let _ = fs::remove_dir_all(&stage_root);
-        let _ = fs::remove_dir_all(script.parent().unwrap_or(Path::new("")));
+        stage.remove();
         return Err(
             "Blender is open, but Yoink's bridge is not loaded in it yet. Restart Blender once (the bridge is now installed) and try again.".into(),
         );
     }
-    install_blender_bridge();
     let exe = blenders()
         .into_iter()
         .next()
@@ -914,6 +940,7 @@ fn copy_tree(folder: &Path, files: &[PathBuf]) -> Result<String, String> {
     let stage = Stage::make(files)?;
     let (mut copied, mut skipped) = (0usize, 0usize);
     let mut failed = Vec::new();
+    let mut big = Vec::new();
     for (source, staged) in stage.entries() {
         let relative = staged
             .strip_prefix(stage.root())
@@ -941,40 +968,29 @@ fn copy_tree(folder: &Path, files: &[PathBuf]) -> Result<String, String> {
             }
         })();
         match done {
-            Ok(true) => copied += 1,
+            Ok(true) => {
+                copied += 1;
+                if fs::metadata(&target).is_ok_and(|m| m.len() > 50 * 1024 * 1024) {
+                    big.push(target);
+                }
+            }
             Ok(false) => skipped += 1,
             Err(e) => failed.push(format!("{} ({e})", name_of(source))),
         }
     }
     stage.remove();
     let mut message = format!("{} copied to {}", files_text(copied), name_of(folder));
-    if let Some(repo) = files.iter().find_map(|f| {
-        let mut at = f.parent()?;
-        loop {
-            if at.join(".git").exists() {
-                return Some(at.to_path_buf());
-            }
-            at = at.parent()?;
-        }
-    }) {
-        let lfs = ["\\.gitattributes", "gitattributes"]
-            .iter()
-            .filter_map(|name| fs::read_to_string(repo.join(name)).ok())
-            .any(|text| text.to_lowercase().contains("filter=lfs"));
-        if !lfs {
-            let big: Vec<String> = files
-                .iter()
-                .filter(|f| fs::metadata(f).is_ok_and(|m| m.len() > 50 * 1024 * 1024))
-                .map(|f| name_of(f))
-                .collect();
-            if !big.is_empty() {
-                message += &format!(
-                    ". Warning: {} over 50 MB and no Git LFS rule was found in this repo: {}",
-                    files_text(big.len()),
-                    big.join(", ")
-                );
-            }
-        }
+    if !big.is_empty()
+        && let Some(repo) = crate::repo::repo_above(folder)
+        && let Ok(bare) = crate::repo::not_lfs(&repo, &big)
+        && !bare.is_empty()
+    {
+        let names: Vec<String> = bare.iter().map(|f| name_of(f)).collect();
+        message += &format!(
+            ". Warning: {} over 50 MB and no Git LFS rule was found in this repo: {}",
+            files_text(names.len()),
+            names.join(", ")
+        );
     }
     if skipped > 0 {
         message += &format!(", {skipped} already there and left alone");

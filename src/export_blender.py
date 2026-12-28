@@ -8,6 +8,8 @@ import bpy
 
 IMAGES = {"png", "jpg", "jpeg", "tga", "bmp", "tif", "tiff", "exr", "hdr", "webp", "dds", "psd"}
 SOUNDS = {"wav", "mp3", "ogg", "flac", "aif", "aiff"}
+# the bridge in an open Blender runs this under another name
+fresh = __name__ != "__yoink_job__"
 
 
 def import_model(path, kind):
@@ -26,7 +28,12 @@ def import_model(path, kind):
         bpy.ops.wm.ply_import(filepath=path)
     elif kind in ("usd", "usda", "usdc", "usdz"):
         # packed, never copied to a folder beside the source
-        bpy.ops.wm.usd_import(filepath=path, import_textures_mode="IMPORT_PACK")
+        options = {"import_textures_mode": "IMPORT_PACK"}
+        # a dome light would rewrite the world of the open scene
+        known = bpy.ops.wm.usd_import.get_rna_type().properties
+        if not fresh and "create_world_material" in known:
+            options["create_world_material"] = False
+        bpy.ops.wm.usd_import(filepath=path, **options)
     elif kind == "abc":
         bpy.ops.wm.alembic_import(filepath=path, as_background_job=False)
     else:
@@ -48,11 +55,14 @@ def add_image(path):
     bpy.context.scene.collection.objects.link(empty)
 
 
-def add_sound(path, channel):
+def add_sound(path):
     scene = bpy.context.scene
     editor = scene.sequence_editor_create()
     strips = editor.strips if hasattr(editor, "strips") else editor.sequences
+    channel = 1 + max((s.channel for s in strips), default=0)
     strip = strips.new_sound(os.path.basename(path), path, channel, scene.frame_start)
+    if not fresh:
+        return
     end = strip.right_handle if hasattr(strip, "right_handle") else strip.frame_final_end
     scene.frame_end = max(scene.frame_end, int(end))
     # since 5.0 the sequencer shows the scene the workspace names
@@ -88,11 +98,31 @@ def remove_default_cube():
         bpy.data.objects.remove(cube)
 
 
-# the files imported are copies that do not stay, so the scene must hold what it needs
-def keep():
-    if bpy.data.libraries:
-        bpy.ops.object.make_local(type="ALL")
-    for image in bpy.data.images:
+# like make_local over the whole scene, but only for what these libraries brought in
+def make_local(libraries):
+    copies = {}
+    changed = True
+    while changed:
+        changed = False
+        for item in [i for library in libraries for i in library.users_id]:
+            if item in copies:
+                # user_remap skips linked users, so again as more of them turn local
+                item.user_remap(copies[item])
+                continue
+            # does nothing while only linked data uses it, a later pass gets it
+            local = item.make_local()
+            if local and not local.library:
+                changed = True
+                if local != item:
+                    copies[item] = local
+    bpy.data.batch_remove(list(copies))
+
+
+# the files imported are copies that do not stay, so the scene must hold what it needs.
+# what was there before the import is the user's and stays as it is
+def keep(libraries, images, sounds):
+    make_local(set(bpy.data.libraries) - libraries)
+    for image in set(bpy.data.images) - images:
         if image.source in {"FILE", "TILED"} and not image.packed_file:
             try:
                 image.pack()
@@ -102,19 +132,25 @@ def keep():
             # where "unpack" would write: beside the saved scene
             name = os.path.basename(bpy.path.abspath(image.filepath)) or image.name
             image.filepath_raw = "//textures/" + name
-    for sound in bpy.data.sounds:
+    for sound in set(bpy.data.sounds) - sounds:
         if not sound.packed_file:
             sound.pack()
 
 
 def run(files):
-    remove_default_cube()
+    if fresh:
+        remove_default_cube()
     failed = []
-    sounds = 0
+    libraries = set(bpy.data.libraries)
+    images = set(bpy.data.images)
+    sounds = set(bpy.data.sounds)
+    scene = bpy.context.scene
+    render = scene.render
     for path, original in files:
         kind = os.path.splitext(path)[1][1:].lower()
         before = set(bpy.data.objects)
         caches = set(bpy.data.cache_files)
+        timing = scene.frame_start, scene.frame_end, scene.frame_current, render.fps, render.fps_base
         try:
             if os.path.basename(path) == path:
                 raise ValueError("Blender cannot import this type")
@@ -125,8 +161,7 @@ def run(files):
             elif kind in IMAGES:
                 add_image(path)
             elif kind in SOUNDS:
-                sounds += 1
-                add_sound(path, sounds)
+                add_sound(path)
             else:
                 import_model(path, kind)
                 if set(bpy.data.objects) == before:
@@ -134,6 +169,10 @@ def run(files):
         except Exception as error:
             lines = str(error).strip().splitlines() or [type(error).__name__]
             failed.append((path, lines[-1]))
+        # importers take these from the file, an open Blender keeps the user's
+        if not fresh:
+            scene.frame_start, scene.frame_end, scene.frame_current = timing[:3]
+            render.fps, render.fps_base = timing[3:]
         # animation is read from the file as long as the scene lives: the original stays
         if original:
             for cache in set(bpy.data.cache_files) - caches:
@@ -141,7 +180,7 @@ def run(files):
                     cache.filepath = original
         new = sorted(o.name for o in set(bpy.data.objects) - before)
         print("yoink:", os.path.basename(path), "->", new, flush=True)
-    keep()
+    keep(libraries, images, sounds)
     return failed
 
 
@@ -170,8 +209,11 @@ def show(failed):
     if bpy.app.background:
         return
     YOINK_OT_failed.lines = lines
-    if getattr(bpy.types, "YOINK_OT_failed", None) is None:
-        bpy.utils.register_class(YOINK_OT_failed)
+    # an open Blender may still have the one of an earlier import
+    old = getattr(bpy.types, "YOINK_OT_failed", None)
+    if old:
+        bpy.utils.unregister_class(old)
+    bpy.utils.register_class(YOINK_OT_failed)
 
     # the window is not ready while the startup script runs
     def popup():
@@ -184,8 +226,17 @@ def show(failed):
 job = sys.argv[sys.argv.index("--") + 1]
 with open(job, encoding="utf-8") as handle:
     files = json.load(handle)
-# the folder holds this script and the job, made for this one start
-shutil.rmtree(os.path.dirname(job), ignore_errors=True)
-failed = run(files)
+# the folder holds this script and the job, made for this one start.
+# the bridge removes its own, after Yoink has seen it
+if fresh:
+    shutil.rmtree(os.path.dirname(job), ignore_errors=True)
+if fresh:
+    failed = run(files)
+else:
+    # a timer has no window of its own, and importers refuse to run without one
+    with bpy.context.temp_override(window=bpy.context.window_manager.windows[0]):
+        failed = run(files)
+        # one step, so that ctrl z takes the import back
+        bpy.ops.ed.undo_push(message="Yoink import")
 if failed:
     show(failed)

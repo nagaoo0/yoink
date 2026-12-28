@@ -300,3 +300,33 @@ fn a_drag_turns_the_thumbnail_into_the_live_view() {
     app.run(0.1);
     assert_eq!(live(&app), (false, false));
 }
+
+#[test]
+fn a_screenshot_says_so_on_the_preview_until_the_next_file() {
+    let mut app = app();
+    app.rt.state.data_dir = Some(files().clone());
+    app.click("c.obj");
+    let live = |app: &App| app.rt.state.previews.as_ref().unwrap().live_view();
+    app.until("the model", |app| live(app).1);
+    app.click("Full screen");
+    app.run(0.3);
+    app.until("the large view", |app| {
+        app.rt.presented("view-screenshot").is_some()
+    });
+    app.click("Stats");
+    app.until("the picture", |app| {
+        app.click("Screenshot");
+        app.run(0.1);
+        files().join("screenshots").join("c.png").exists()
+    });
+    let note = app.rt.presented("note").unwrap().0;
+    let stats = app.rt.presented("stats").unwrap().0;
+    assert!(stats[1] + stats[3] <= note[1], "{stats:?} {note:?}");
+    assert_eq!(app.rt.state.error, None);
+    app.press(Key::Right);
+    app.run(0.1);
+    app.press(Key::Left);
+    app.until("the model again", |app| live(app).1);
+    app.run(0.1);
+    assert!(app.rt.presented("note").is_none());
+}

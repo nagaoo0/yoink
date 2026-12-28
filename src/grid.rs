@@ -1,5 +1,3 @@
-use std::path::Path;
-
 use rune::{Color, DragItem, El, Key, KeyEvent, ScrollSpec, Tx, col, icon, row, text};
 use rune_kit::glyphs::WARNING;
 use yoink::library::File;
@@ -269,7 +267,7 @@ fn tile(s: &State, i: usize, width: f32, height: f32, scale: f32) -> El {
             .center_y()
             .child(icon(&WARNING, theme::ICON_SMALL).color(theme::danger()))
             .child(text("Missing").font(theme::CAPTION).color(theme::danger()))
-    } else if let Some(real) = yoink::lfs::stand_in(Path::new(&file.path)) {
+    } else if let Some(real) = s.pointer(file) {
         facts
             .child(
                 text("Not downloaded".to_owned())

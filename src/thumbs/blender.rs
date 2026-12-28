@@ -47,8 +47,10 @@ const FILE_PERSISTENT_ACLS: u32 = 8;
 pub enum Failure {
     /// about this file, worth remembering
     File(String),
-    /// blender could not start or was not usable, says nothing about the file
+    /// blender could not be used this time, says nothing about the file
     Unavailable(String),
+    /// blender did not get as far as ready
+    Start(String),
 }
 
 pub struct Blender {
@@ -251,7 +253,7 @@ fn prepare(folder: &Path, script: &str) -> io::Result<()> {
 }
 
 fn start(exe: &Path, folder: &Path, script: &str) -> Result<Session, Failure> {
-    let failed = |e: io::Error| Failure::Unavailable(format!("Blender did not start: {e}"));
+    let failed = |e: io::Error| Failure::Start(format!("Blender did not start: {e}"));
     prepare(folder, script).map_err(failed)?;
 
     // no file name can contain it by chance
@@ -285,7 +287,7 @@ fn start(exe: &Path, folder: &Path, script: &str) -> Result<Session, Failure> {
         _ => {
             let _ = session.child.kill();
             let _ = session.child.wait();
-            Err(Failure::Unavailable("Blender could not be started".into()))
+            Err(Failure::Start("Blender could not be started".into()))
         }
     }
 }
@@ -459,16 +461,14 @@ mod tests {
         let folder = folder("missing");
         let file = folder.join("a.abc");
         fs::write(&file, "x").unwrap();
-        for (exe, path) in [
-            ("no-such-blender.exe", &file),
-            ("cmd.exe", &folder.join("gone.abc")),
-        ] {
-            let result = Blender::new(exe.into(), &folder).convert(path);
-            assert!(matches!(result, Err(Failure::Unavailable(_))), "{result:?}");
-        }
-        // a program that is not blender
-        let result = Blender::new("hostname.exe".into(), &folder).convert(&file);
+        // a missing file is noticed before anything is started
+        let result = Blender::new("cmd.exe".into(), &folder).convert(&folder.join("gone.abc"));
         assert!(matches!(result, Err(Failure::Unavailable(_))), "{result:?}");
+        // no program, and a program that is not blender
+        for exe in ["no-such-blender.exe", "hostname.exe"] {
+            let result = Blender::new(exe.into(), &folder).convert(&file);
+            assert!(matches!(result, Err(Failure::Start(_))), "{result:?}");
+        }
         fs::remove_dir_all(folder).unwrap();
     }
 

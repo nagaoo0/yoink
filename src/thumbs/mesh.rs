@@ -215,6 +215,23 @@ pub(super) fn is_collision(name: &str) -> bool {
         .any(|p| name.starts_with(p))
 }
 
+/// whether windows would go to another computer for this path
+pub(super) fn is_network(path: &str) -> bool {
+    let path = path.replace('\\', "/");
+    path.starts_with("//") || path.starts_with("/??/")
+}
+
+/// a name inside a model must not lead to a server, but a model that already
+/// sits on a share may still read from that share
+fn may_open(path: &str, model: &str) -> bool {
+    let share = |path: &str| {
+        let path = path.replace('\\', "/").to_lowercase();
+        let parts = if path.starts_with("//?/unc/") { 6 } else { 4 };
+        path.split('/').take(parts).collect::<Vec<_>>().join("/")
+    };
+    !is_network(path) || share(path) == share(model)
+}
+
 pub(super) struct Textures {
     folder: PathBuf,
     loaded: HashMap<PathBuf, Option<Arc<RgbaImage>>>,
@@ -243,7 +260,7 @@ impl Textures {
     fn locate(&self, name: &str) -> Option<PathBuf> {
         let name = name.replace('\\', "/");
         // a network path can hang for longer than the whole file may take
-        if name.is_empty() || name.starts_with("//") {
+        if name.is_empty() || is_network(&name) {
             return None;
         }
         let direct = self.folder.join(&name);
@@ -332,7 +349,14 @@ pub(super) fn normalize(v: [f32; 3]) -> [f32; 3] {
 
 fn load_ufbx(path: &Path) -> Result<Mesh, String> {
     let name = path.to_str().ok_or("the file name cannot be opened")?;
+    let beside = |file: &str, _: &ufbx::OpenFileInfo| {
+        let file = may_open(file, name).then(|| std::fs::File::open(file).ok())?;
+        file.map(ufbx::Stream::File)
+    };
     let options = ufbx::LoadOpts {
+        // the model was chosen by the user, only the files it names are checked
+        open_main_file_with_default: true,
+        open_file_cb: ufbx::OpenFileCb::Ref(&beside),
         ignore_animation: true,
         // for the .mtl beside an obj
         load_external_files: true,
@@ -496,7 +520,13 @@ fn load_gltf(path: &Path) -> Result<Mesh, String> {
     let fetch = |uri: &str| -> Option<Vec<u8>> {
         match uri.strip_prefix("data:") {
             Some(data) => base64(data.split_once(";base64,")?.1),
-            None => std::fs::read(folder.join(percent_decode(uri))).ok(),
+            None => {
+                let name = percent_decode(uri);
+                if is_network(&name) {
+                    return None;
+                }
+                std::fs::read(folder.join(name)).ok()
+            }
         }
     };
     let mut buffers = Vec::new();
@@ -1034,6 +1064,41 @@ pub(super) mod tests {
             text += &format!("f {} {} {} {}\n", f[0] + 1, f[1] + 1, f[2] + 1, f[3] + 1);
         }
         check("cube.obj", text.as_bytes());
+    }
+
+    #[test]
+    fn a_material_file_beside_it_is_read() {
+        let mtl = format!("yoink-{}-beside.mtl", std::process::id());
+        let path = std::env::temp_dir().join(&mtl);
+        std::fs::write(&path, "newmtl red\nKd 0.5 0 0\n").unwrap();
+        let mut text = format!("mtllib {mtl}\nusemtl red\n");
+        for p in CORNERS {
+            text += &format!("v {}\n", words(p));
+        }
+        for f in FACES {
+            text += &format!("f {} {} {} {}\n", f[0] + 1, f[1] + 1, f[2] + 1, f[3] + 1);
+        }
+        let mesh = check("beside.obj", text.as_bytes());
+        std::fs::remove_file(path).unwrap();
+        assert!(mesh.materials.iter().any(|m| m.color == [0.5, 0.0, 0.0]));
+    }
+
+    #[test]
+    fn names_do_not_lead_to_other_computers() {
+        for name in [
+            "//host/share/a",
+            r"\\host\share\a",
+            r"/\host\a",
+            r"\??\UNC\host\a",
+        ] {
+            assert!(is_network(name), "{name}");
+            assert!(!may_open(name, r"C:\models\a.obj"), "{name}");
+            assert!(!may_open(name, r"\\nas\lib\a.obj"), "{name}");
+        }
+        assert!(may_open(r"C:\models\a.mtl", r"C:\models\a.obj"));
+        assert!(may_open(r"\\NAS\lib\tex\a.mtl", r"\\nas\lib\sub\a.obj"));
+        assert!(!may_open(r"\\nas\other\a.mtl", r"\\nas\lib\a.obj"));
+        assert!(!may_open(r"\\?\UNC\host\x\a", r"\\?\UNC\nas\lib\a.obj"));
     }
 
     #[test]

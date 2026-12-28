@@ -73,7 +73,7 @@ fn usage() -> String {
        link PATH_A PATH_B\n\
        unlink PATH_A PATH_B\n\
        move FROM TO [FROM TO...] [--code CODE]\n\
-       undo [--id N]\n\
+       undo [--id N]   (without --id it only says which move is last)\n\
        queue-delete PATH... --reason TEXT [--remove]\n\
        download PATH...\n\
        duplicates [--min-size BYTES] [--limit N]\n\
@@ -569,7 +569,7 @@ fn download(args: &[String], json_out: bool) -> Result<(), String> {
             "download needs at least one Git LFS file path",
         ));
     }
-    let done = tools::download_lfs(&flags.words)?;
+    let done = tools::download_lfs(&yoink::indexer::data_dir(), &flags.words)?;
     if json_out {
         println!(
             "{}",
@@ -603,12 +603,12 @@ fn queue_delete(args: &[String], json_out: bool) -> Result<(), String> {
     }
     if flags.has("remove") {
         println!(
-            "Took {} file(s) out of the deletion queue.",
+            "Took {} item(s) out of the deletion queue.",
             answer["removed"]
         );
     } else {
         println!(
-            "Queued {} file(s) for deletion. Open Yoink to review and delete or keep them.",
+            "Queued {} item(s) for deletion. Open Yoink to review and delete or keep them.",
             answer["queued"]
         );
     }
@@ -699,14 +699,14 @@ fn lists(args: &[String], json_out: bool) -> Result<(), String> {
         println!("  (none)");
     }
     for c in &info.collections {
-        println!("  {} ({} files, id {})", c.name, c.files.len(), c.id);
+        println!("  {} ({} files, id {})", c.name, c.file_count, c.id);
     }
     println!("Tags:");
     if info.tags.is_empty() {
         println!("  (none)");
     }
     for t in &info.tags {
-        println!("  {} ({} files)", t.name, t.files.len());
+        println!("  {} ({} files)", t.name, t.file_count);
     }
     Ok(())
 }

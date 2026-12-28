@@ -128,26 +128,28 @@ fn one(s: &State, body: El, file: &Arc<File>) -> El {
     }
     if let Some((repo, change)) = s.git.info(&file.path) {
         facts = facts.child(fact("Repository", value(repo.name.clone())));
-        facts = facts.child(fact("Branch", value(repo.branch.clone())));
-        let state = match change {
-            Some(change) => Some(change.words().to_owned()),
-            None if !repo.checked => repo.message.clone().or(Some("Not checked".into())),
-            None => None,
+        let state = match &repo.status {
+            Ok(status) => {
+                let branch = status.branch.as_deref().unwrap_or("detached");
+                facts = facts.child(fact("Branch", value(branch.to_owned())));
+                change.map(|c| c.words().to_owned())
+            }
+            Err(why) => Some(format!("Not checked: {why}")),
         };
         if let Some(state) = state {
             facts = facts.child(fact("Git", value(state)));
         }
     }
-    let mut facts = facts;
-    if let Some(real) = yoink::lfs::stand_in(std::path::Path::new(&file.path)) {
+    let pointer = s.pointer(file);
+    if let Some(real) = pointer {
         facts = facts.child(fact(
             "Git LFS",
-            value(format!(
-                "Not downloaded ({})",
-                crate::format::size_label(real)
-            )),
+            value(format!("Not downloaded ({})", size_label(real))),
         ));
     }
+    let download = pointer
+        .is_some()
+        .then(|| download_button(s).on_press(State::download_selected));
     body.child(
         row()
             .w_full()
@@ -168,6 +170,7 @@ fn one(s: &State, body: El, file: &Arc<File>) -> El {
             .child(title(file.name().to_owned()))
             .child(format),
     )
+    .children(download)
     .child(export_button(s))
     .children(unreal_info::export_note(s))
     .child(
@@ -187,6 +190,30 @@ fn one(s: &State, body: El, file: &Arc<File>) -> El {
             .child(fact("Folder", mono))
             .key(format!("facts-{}", file.path)),
     )
+}
+
+fn download_button(s: &State) -> El {
+    let busy = s.git.downloading();
+    let label = if busy { "Downloading" } else { "Download" };
+    filled_button("download", label).disabled(busy)
+}
+
+/// whether some of a selection is still to download. remembered, so that a large
+/// one is not read from disk on every draw
+fn any_pointer(s: &State) -> bool {
+    let key = (
+        s.selection.mark(),
+        Arc::as_ptr(&s.lib) as usize,
+        s.git.repos.len(),
+    );
+    if let Some((of, any)) = s.pointers.get()
+        && of == key
+    {
+        return any;
+    }
+    let any = s.small_in_repos().take(500).any(|f| s.pointer(f).is_some());
+    s.pointers.set(Some((key, any)));
+    any
 }
 
 fn several(s: &State, body: El) -> El {
@@ -224,6 +251,7 @@ fn several(s: &State, body: El) -> El {
             (theme::PREVIEW_MIN, theme::PREVIEW_MAX),
         ))
         .child(title(format!("{n} files selected")))
+        .children(any_pointer(s).then(|| download_button(s).on_press(State::download_selected)))
         .child(export_button(s))
         .children(unreal_info::export_note(s))
         .child(row().w_full().child(copy_button("Copy paths").grow(1.0)))

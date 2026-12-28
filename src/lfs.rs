@@ -4,10 +4,10 @@ use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
-/// the real size of the file when this is a Git LFS pointer, otherwise None
-pub fn stand_in(path: &Path) -> Option<u64> {
-    let meta = std::fs::metadata(path).ok()?;
-    if !meta.is_file() || meta.len() > 1024 {
+/// the real size of the file when this is a Git LFS pointer, otherwise None.
+/// `size` is the size on disk, so that large files are never opened
+pub fn stand_in(path: &Path, size: u64) -> Option<u64> {
+    if size > 1024 {
         return None;
     }
     let mut bytes = Vec::new();
@@ -30,7 +30,7 @@ pub fn stand_in(path: &Path) -> Option<u64> {
                 line.strip_prefix("size ")
                     .and_then(|n| n.trim().parse::<u64>().ok())
             })
-            .unwrap_or(meta.len()),
+            .unwrap_or(size),
     )
 }
 
@@ -51,10 +51,12 @@ size 600000000
 ",
         )
         .unwrap();
-        assert_eq!(stand_in(&pointer), Some(600_000_000));
+        assert_eq!(stand_in(&pointer, 100), Some(600_000_000));
+        // too large to be a pointer, so it isn't even read
+        assert_eq!(stand_in(&pointer, 1025), None);
         let plain = dir.join("plain.fbx");
         std::fs::write(&plain, "hello").unwrap();
-        assert_eq!(stand_in(&plain), None);
+        assert_eq!(stand_in(&plain, 5), None);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

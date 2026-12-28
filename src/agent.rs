@@ -1,13 +1,13 @@
 //! a listener on this PC for yoink-cli and coding agents; only changes the lists, never files
 
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rune::{El, col, icon, text};
 use rune_kit::glyphs::CHECK;
@@ -71,24 +71,50 @@ impl Drop for AgentLink {
         self.stop.store(true, Ordering::Relaxed);
         // wakes nothing but makes sure the accept loop ends quickly
         let _ = TcpStream::connect(("127.0.0.1", self.port));
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+        // not joined: it may be waiting for a long job, and the window must not wait with it
+        drop(self.thread.take());
         let _ = fs::remove_file(&self.file);
     }
 }
 
-fn serve_one(mut stream: TcpStream, key: &str, handle: &AgentHandle) -> std::io::Result<()> {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-    let mut line = String::new();
-    {
-        let mut reader = BufReader::new(stream.try_clone()?);
-        reader.read_line(&mut line)?;
+/// room for very long move lists
+const MAX_REQUEST: u64 = 8 << 20;
+
+/// one line, cut off past the size limit. the time limit is for the whole of it, as
+/// only one caller is served at a time
+fn read_request(stream: &mut TcpStream) -> std::io::Result<Vec<u8>> {
+    let started = Instant::now();
+    let mut line = Vec::new();
+    let mut part = [0; 16 << 10];
+    while line.len() as u64 <= MAX_REQUEST {
+        let left = Duration::from_secs(10).saturating_sub(started.elapsed());
+        if left.is_zero() {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        stream.set_read_timeout(Some(left.min(Duration::from_secs(3))))?;
+        let room = (MAX_REQUEST + 1 - line.len() as u64).min(part.len() as u64) as usize;
+        let got = stream.read(&mut part[..room])?;
+        let end = part[..got].iter().position(|&b| b == b'\n');
+        line.extend_from_slice(&part[..end.unwrap_or(got)]);
+        if got == 0 || end.is_some() {
+            break;
+        }
     }
-    let reply = match serde_json::from_str::<Value>(&line) {
-        Ok(request) => answer(&request, key, handle),
-        Err(e) => json!({"ok": false, "error": format!("request is not valid JSON: {e}")}),
+    Ok(line)
+}
+
+fn serve_one(mut stream: TcpStream, key: &str, handle: &AgentHandle) -> std::io::Result<()> {
+    // windows hands the listener's non blocking mode on to the accepted socket
+    stream.set_nonblocking(false)?;
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let line = read_request(&mut stream)?;
+    let reply = if line.len() as u64 > MAX_REQUEST {
+        json!({"ok": false, "error": "the request is larger than 8 MB; split the list"})
+    } else {
+        match serde_json::from_slice::<Value>(&line) {
+            Ok(request) => answer(&request, key, handle),
+            Err(e) => json!({"ok": false, "error": format!("request is not valid JSON: {e}")}),
+        }
     };
     stream.write_all(serde_json::to_string(&reply).unwrap_or_default().as_bytes())?;
     stream.write_all(b"\n")?;
@@ -286,4 +312,60 @@ pub fn toggle(s: &State) -> El {
                 .color(theme::text()),
         )
         .on_press(State::toggle_agents_setting)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{BufRead, BufReader};
+
+    use yoink::indexer::Indexer;
+
+    use super::*;
+
+    #[test]
+    fn slow_callers_and_long_answers_get_through() {
+        let dir = std::env::temp_dir().join(format!("yoink-agent-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let indexer = Indexer::start(dir.clone(), |_| {});
+        let link = AgentLink::start(&dir, indexer.agent_handle()).unwrap();
+        let text = fs::read(&link.file).unwrap();
+        let agent: Value = serde_json::from_slice(&text).unwrap();
+        let ask = |action: String, before_sending: u64, before_reading: u64| {
+            let mut stream = TcpStream::connect(("127.0.0.1", link.port)).unwrap();
+            thread::sleep(Duration::from_millis(before_sending));
+            let request = json!({"key": agent["key"], "action": action});
+            stream.write_all(format!("{request}\n").as_bytes()).unwrap();
+            thread::sleep(Duration::from_millis(before_reading));
+            // one line, as the real callers read it
+            let mut answer = String::new();
+            BufReader::new(stream).read_line(&mut answer).unwrap();
+            answer
+        };
+        assert!(ask("ping".into(), 200, 0).contains("\"ok\":true"));
+        // the unknown name comes back in the answer
+        let long = ask("x".repeat(6 << 20), 0, 500);
+        assert!(
+            long.len() > 6 << 20 && long.ends_with('\n'),
+            "{}",
+            long.len()
+        );
+        // one byte over the limit, so that nothing is left unread
+        let mut stream = TcpStream::connect(("127.0.0.1", link.port)).unwrap();
+        stream.write_all(&vec![b'x'; (8 << 20) + 1]).unwrap();
+        let mut answer = String::new();
+        BufReader::new(stream).read_line(&mut answer).unwrap();
+        assert!(answer.contains("8 MB"), "{answer}");
+        // a byte now and then keeps no request open past the time limit
+        let mut stream = TcpStream::connect(("127.0.0.1", link.port)).unwrap();
+        let started = std::time::Instant::now();
+        let mut closed = false;
+        while !closed && started.elapsed() < Duration::from_secs(15) {
+            thread::sleep(Duration::from_secs(1));
+            closed = stream.write_all(b"x").is_err();
+        }
+        assert!(closed, "still open after 15 s");
+        drop(link);
+        drop(indexer);
+        let _ = fs::remove_dir_all(dir);
+    }
 }

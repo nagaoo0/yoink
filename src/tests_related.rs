@@ -159,7 +159,7 @@ fn linked_files_can_be_followed_linked_and_unlinked() {
     settle(rt);
 
     // a suggestion becomes a link, further down than the panel shows at first
-    rt.update(|_, tx| tx.scroll_to("details-scroll", 0.0, 10_000.0));
+    rt.update(|_, tx| tx.scroll_to_y("details-scroll", 10_000.0));
     settle(rt);
     click(rt, "Link");
     wait(rt, "link", |s| s.lists.links.of(&obj).any(|(_, on)| on));
@@ -187,6 +187,8 @@ fn linked_files_can_be_followed_linked_and_unlinked() {
     settle(rt);
     click(rt, "chair.obj");
     wait(rt, "cached", |s| !s.related.search.is_pending());
+    settle(rt);
+    rt.update(|_, tx| tx.scroll_to_y("details-scroll", 10_000.0));
     settle(rt);
     rt.click(&row(r"Other\lamp.fbx"));
     settle(rt);

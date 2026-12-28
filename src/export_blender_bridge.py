@@ -38,8 +38,12 @@ def _tick():
         job = request.get("job")
         if not script or not job or not os.path.isfile(script):
             continue
-        with open(os.path.join(folder, "ack"), "w", encoding="utf-8") as handle:
-            handle.write(str(os.getpid()))
+        try:
+            # "x" lets only one of several open Blenders claim the job
+            with open(os.path.join(folder, "ack"), "x", encoding="utf-8") as handle:
+                handle.write(str(os.getpid()))
+        except OSError:
+            continue
         old = sys.argv
         sys.argv = ["blender", "--", job]
         try:

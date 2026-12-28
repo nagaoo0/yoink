@@ -1,6 +1,5 @@
 //! settings for AI tagging, shared by the Settings window and scripts/tag_library.py
 
-use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
@@ -223,8 +222,7 @@ impl Tagging {
 
     /// what is saved, or the defaults when there is nothing readable yet
     pub fn load(data_dir: &Path) -> Tagging {
-        let text = fs::read(Self::file(data_dir)).unwrap_or_default();
-        serde_json::from_slice(&text).unwrap_or_default()
+        crate::jsonfile::load(&Self::file(data_dir))
     }
 
     /// the vocabulary as search reads it for synonyms and alternate spellings
@@ -233,9 +231,7 @@ impl Tagging {
     }
 
     pub fn save(&self, data_dir: &Path) -> io::Result<()> {
-        let new = data_dir.join("tagging.json.new");
-        fs::write(&new, serde_json::to_vec_pretty(self)?)?;
-        fs::rename(new, Self::file(data_dir))
+        crate::jsonfile::save(&Self::file(data_dir), self)
     }
 
     /// checks and tidies what was typed; the error is meant for the person at the window
@@ -452,6 +448,7 @@ fn dechunk(body: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn the_defaults_are_usable() {
@@ -598,6 +595,7 @@ mod tests {
 
         fs::write(Tagging::file(&dir), "{ broken").unwrap();
         assert!(Tagging::load(&dir) == Tagging::default());
+        assert!(dir.join("tagging.json.bad").exists());
         fs::remove_dir_all(dir).unwrap();
     }
 }

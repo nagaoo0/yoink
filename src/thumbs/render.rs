@@ -178,6 +178,10 @@ pub fn render_on(mesh: &Mesh, view: &View, width: u32, height: u32, threads: usi
             p[3] = 255;
         }
         let mut line = |a: [f32; 2], b: [f32; 2], color: [u8; 4]| {
+            // walking there pixel by pixel would never end. nan fails the test too
+            if !a.iter().chain(&b).all(|v| v.abs() <= 100_000.0) {
+                return;
+            }
             let (mut x0, mut y0) = (a[0].round() as i32, a[1].round() as i32);
             let (x1, y1) = (b[0].round() as i32, b[1].round() as i32);
             let dx = (x1 - x0).abs();
@@ -663,6 +667,20 @@ mod tests {
         mesh.radius = 1.2;
         mesh.fit = (0..mesh.positions.len() as u32).collect();
         mesh
+    }
+
+    #[test]
+    fn a_far_off_point_does_not_stall_the_wireframe() {
+        let mut mesh = ball();
+        mesh.positions[0] = [1e12, 0.0, 0.0];
+        let view = View {
+            mode: 3,
+            yaw: 0.0,
+            pitch: 0.0,
+            steady: true,
+            ..View::default()
+        };
+        render(&mesh, &view, 64, 64);
     }
 
     #[test]

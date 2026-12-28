@@ -1,7 +1,7 @@
 //! what the app remembers besides the index, in settings.json next to it
 
+use std::io;
 use std::path::{Path, PathBuf};
-use std::{fs, io};
 
 use serde::{Deserialize, Serialize};
 use yoink::export::Program;
@@ -37,6 +37,8 @@ pub struct Settings {
     pub max_delete_mb: u64,
     /// check repos whose git config names custom filters or drivers
     pub git_allow_custom: bool,
+    /// repos whose ignored files are listed like any other
+    pub show_ignored: Vec<String>,
     /// skip the intro and fades
     pub no_animations: bool,
 }
@@ -48,21 +50,18 @@ fn file(data_dir: &Path) -> PathBuf {
 impl Settings {
     /// the defaults if there are none yet or they can't be read
     pub fn load(data_dir: &Path) -> Settings {
-        let text = fs::read(file(data_dir)).unwrap_or_default();
-        serde_json::from_slice(&text).unwrap_or_default()
+        yoink::jsonfile::load(&file(data_dir))
     }
 
     pub fn save(&self, data_dir: &Path) -> io::Result<()> {
-        // written beside and then swapped in, so a crash can't leave half a file
-        let new = data_dir.join("settings.json.new");
-        fs::write(&new, serde_json::to_vec_pretty(self)?)?;
-        fs::rename(new, file(data_dir))
+        yoink::jsonfile::save(&file(data_dir), self)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn settings_come_back_and_damaged_ones_do_not_matter() {
@@ -76,8 +75,14 @@ mod tests {
         settings.save(&dir).unwrap();
         let back = Settings::load(&dir);
         assert!(back.highlight == Highlight::Blue && back.target == "Blender");
+        let text = fs::read(file(&dir)).unwrap();
+        fs::write(file(&dir), [b"\xef\xbb\xbf", &text[..]].concat()).unwrap();
+        assert!(Settings::load(&dir).highlight == Highlight::Blue);
         fs::write(file(&dir), "{ \"highlight\"").unwrap();
         assert!(Settings::load(&dir).highlight == Highlight::Green);
+        let kept = fs::read(dir.join("settings.json.bad")).unwrap();
+        assert_eq!(kept, b"{ \"highlight\"");
+        assert!(!file(&dir).exists());
         fs::remove_dir_all(dir).unwrap();
     }
 }

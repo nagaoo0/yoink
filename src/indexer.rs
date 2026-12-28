@@ -23,6 +23,8 @@ const BATCH: Duration = Duration::from_millis(200);
 const RECHECK: Duration = Duration::from_secs(2);
 /// how long quitting waits for the worker before leaving it to the OS
 const STOP_WAIT: Duration = Duration::from_secs(3);
+/// how long a move, undo, copy or queueing may take before its caller gives up
+pub const LONG_JOB: Duration = Duration::from_secs(600);
 
 pub enum Update {
     Library(Arc<Library>),
@@ -77,6 +79,7 @@ fn smart_query(q: &Query) -> Query {
         tagged: q.tagged.clone(),
         sort: Sort::default(),
         hidden_extensions: Vec::new(),
+        hidden: Default::default(),
         only: None,
         tags: Vec::new(),
         synonyms: Arc::default(),
@@ -137,7 +140,8 @@ enum Msg {
     Untag(String, Vec<String>),
     Link(String, String, bool),
     Rescan(String),
-    Agent(AgentCmd, Reply),
+    /// a job, its answer, and when the caller stops waiting for it
+    Agent(AgentCmd, Reply, Option<Instant>),
     Stop,
 }
 
@@ -183,12 +187,20 @@ pub struct AgentHandle {
 impl AgentHandle {
     fn ask(&self, cmd: AgentCmd) -> Result<serde_json::Value, String> {
         let (reply, answer) = mpsc::channel();
+        let wait = match cmd {
+            AgentCmd::Move { .. }
+            | AgentCmd::Undo { .. }
+            | AgentCmd::Copy { .. }
+            | AgentCmd::QueueDelete { .. } => LONG_JOB,
+            _ => Duration::from_secs(120),
+        };
         self.tx
-            .send(Msg::Agent(cmd, reply))
+            .send(Msg::Agent(cmd, reply, Some(Instant::now() + wait)))
             .map_err(|_| "Yoink is not running".to_owned())?;
-        answer
-            .recv_timeout(Duration::from_secs(120))
-            .map_err(|_| "Yoink did not answer in time".to_owned())?
+        answer.recv_timeout(wait).map_err(|_| {
+            "Yoink did not answer in time. The job may still finish: check before trying again"
+                .to_owned()
+        })?
     }
 
     pub fn tag(&self, name: &str, files: Vec<String>) -> Result<(), String> {
@@ -242,6 +254,121 @@ impl AgentHandle {
             remove,
         })
     }
+
+    /// takes rows out of the deletion queue without waiting, for the window.
+    /// a failed save is reported like any other
+    pub fn unqueue(&self, files: Vec<String>) {
+        let cmd = AgentCmd::QueueDelete {
+            files,
+            reason: String::new(),
+            remove: true,
+        };
+        let _ = self.tx.send(Msg::Agent(cmd, mpsc::channel().0, None));
+    }
+}
+
+/// per queued file or folder, the models outside it that name something in it
+fn used_by(
+    library: &Library,
+    targets: &[String],
+    check: &mut crate::moves::Check,
+) -> Vec<Vec<String>> {
+    let at: HashMap<String, usize> = targets
+        .iter()
+        .enumerate()
+        .map(|(i, path)| (path.to_lowercase(), i))
+        .collect();
+    // the targets that are this path or a folder above it
+    let covering = |path: &str| -> Vec<usize> {
+        let lower = path.to_lowercase();
+        lower
+            .match_indices('\\')
+            .map(|(end, _)| end)
+            .chain([lower.len()])
+            .filter_map(|end| at.get(&lower[..end]).copied())
+            .collect()
+    };
+    let names = crate::moves::names_of(
+        library
+            .files
+            .iter()
+            .filter(|f| !covering(&f.path).is_empty())
+            .map(|f| f.path.as_str()),
+    );
+    let mut users = vec![Vec::new(); targets.len()];
+    let sources: Vec<&str> = targets.iter().map(String::as_str).collect();
+    for file in crate::moves::nearby(library, &sources) {
+        let Some(stored) = check.stored(&file.path) else {
+            continue;
+        };
+        if !crate::moves::mentions(&stored, &names) {
+            continue;
+        }
+        let own = covering(&file.path);
+        let needed: BTreeSet<usize> = crate::links::find(library, file, &stored)
+            .iter()
+            .filter(|link| link.how == crate::links::How::Stored)
+            .flat_map(|link| covering(&link.file.path))
+            .filter(|i| !own.contains(i))
+            .collect();
+        for i in needed {
+            users[i].push(file.path.clone());
+        }
+    }
+    users.iter_mut().for_each(|u| u.sort_unstable());
+    users
+}
+
+/// `to` as the disk spells it, refused unless it is in a library folder
+fn spelled_inside(roots: &[String], to: &str) -> Result<String, String> {
+    let clean = crate::moves::clean_path(to).ok_or_else(|| format!("not a usable path: '{to}'"))?;
+    let spelled = crate::moves::disk_spelling(&clean, &mut HashMap::new());
+    let lower = spelled.to_lowercase();
+    if !roots.iter().any(|root| {
+        root.trim_end_matches('\\').to_lowercase() == lower
+            || crate::moves::below(&spelled, root).is_some()
+    }) {
+        return Err(format!("{spelled} is not inside a library folder"));
+    }
+    if !crate::moves::really_inside(&spelled, roots) {
+        return Err(format!(
+            "{spelled} is reached through a link that leaves the library"
+        ));
+    }
+    let real = crate::moves::real_folder(&spelled).unwrap_or_default();
+    if crate::moves::touches_git(&spelled) || crate::moves::touches_git(&real) {
+        return Err(format!("{spelled}: a .git folder is never written to"));
+    }
+    Ok(spelled)
+}
+
+/// renames the moved files of the index, the part of a move that needs no disk
+fn remap(files: &mut BTreeMap<String, Arc<File>>, map: &crate::moves::Moved) -> Changes {
+    let mut changes = Changes::default();
+    let moved: Vec<(String, String)> = files
+        .keys()
+        .filter_map(|old| Some((old.clone(), map.get(old)?)))
+        .filter(|(old, new)| old != new)
+        .collect();
+    // all taken out before any goes in, so that no new name hides an old one
+    let taken: Vec<(Arc<File>, String)> = moved
+        .into_iter()
+        .filter_map(|(old, new)| {
+            let file = files.remove(&old)?;
+            changes.remove.push(old);
+            Some((file, new))
+        })
+        .collect();
+    for (file, new) in taken {
+        let mut next = File::new(new.clone(), file.size, file.modified);
+        if let Some(class) = &file.class {
+            next.set_class(class.clone());
+        }
+        let next = Arc::new(next);
+        files.insert(new, next.clone());
+        changes.put.push(next);
+    }
+    changes
 }
 
 /// dropping it saves what was sent so far and stops the background threads
@@ -517,7 +644,11 @@ impl Worker {
                 Ok(Msg::Link(a, b, linked)) => {
                     let _ = self.set_link(&a, &b, linked);
                 }
-                Ok(Msg::Agent(cmd, reply)) => {
+                Ok(Msg::Agent(cmd, reply, until)) => {
+                    // nobody waits for it any more, and it was said to have failed
+                    if until.is_some_and(|at| at <= Instant::now()) {
+                        continue;
+                    }
                     let result = self.agent(cmd);
                     let _ = reply.send(result);
                 }
@@ -556,6 +687,7 @@ impl Worker {
                     .map(|f| (f.path.clone(), Arc::new(f)))
                     .collect();
                 self.store = Some(store);
+                self.finish_moves();
                 self.files.values().for_each(|f| self.ask_class(f));
             }
             Err(e) => self.error(format!(
@@ -705,105 +837,111 @@ impl Worker {
             return Err("queue-delete needs a reason".into());
         }
         let library = self.library_now();
-        let mut added = 0usize;
-        let mut already = 0usize;
+        let mut targets = Vec::new();
         let mut unknown = Vec::new();
         for raw in files {
             let Some(path) = crate::moves::clean_path(&raw) else {
                 unknown.push(raw);
                 continue;
             };
+            if crate::moves::touches_git(&path) || crate::moves::really_in_git(&path) {
+                return Err(format!("{path}: nothing in a .git folder is queued"));
+            }
+            crate::moves::real_name(&path, &self.roots)?;
             let lower = path.to_lowercase();
-            let below = format!("{lower}\\");
-            let targets: Vec<(String, u64, i64)> = library
+            if self
+                .roots
+                .iter()
+                .any(|r| r.to_lowercase() == lower || crate::moves::below(r, &path).is_some())
+            {
+                return Err(format!("{path} is a library folder or holds one"));
+            }
+            if let Some(file) = library
                 .files
                 .iter()
-                .filter(|f| {
-                    let p = f.path.to_lowercase();
-                    p == lower || p.starts_with(&below)
-                })
-                .map(|f| (f.path.clone(), f.size, f.modified))
-                .collect();
-            if targets.is_empty() {
+                .find(|f| f.path.to_lowercase() == lower)
+            {
+                targets.push((file.path.clone(), file.size, file.modified, false));
+            } else if let Some(dir) = library.dirs.iter().find(|d| d.to_lowercase() == lower) {
+                let (_, size, modified) = crate::moves::folder_total(&library, dir);
+                targets.push((dir.clone(), size, modified, true));
+            } else {
                 unknown.push(raw);
-                continue;
-            }
-            for (target, size, modified) in targets {
-                if self
-                    .lists
-                    .queued
-                    .iter()
-                    .any(|q| q.path.eq_ignore_ascii_case(&target))
-                {
-                    already += 1;
-                    continue;
-                }
-                let used_by = self.used_by(&library, &target);
-                self.lists.queued.push(Queued {
-                    path: target,
-                    reason: reason.to_owned(),
-                    size,
-                    modified,
-                    used_by,
-                });
-                added += 1;
             }
         }
-        if added == 0 {
+        let mut new: Vec<(String, bool)> = Vec::new();
+        let mut already = 0usize;
+        for (target, size, modified, folder) in targets {
+            if self.lists.queued.iter().any(|q| {
+                q.path.eq_ignore_ascii_case(&target)
+                    || crate::moves::below(&target, &q.path).is_some()
+            }) {
+                already += 1;
+                continue;
+            }
+            if folder {
+                // its rows go: the folder covers them
+                let outside = |path: &str| crate::moves::below(path, &target).is_none();
+                self.lists.queued.retain(|q| outside(&q.path));
+                new.retain(|(path, _)| outside(path));
+            }
+            self.lists.queued.push(Queued {
+                path: target.clone(),
+                reason: reason.to_owned(),
+                size,
+                modified,
+                used_by: Vec::new(),
+            });
+            new.push((target, folder));
+        }
+        if new.is_empty() {
             if !unknown.is_empty() {
                 return Err(format!("not in the Yoink index: {}", unknown.join(", ")));
             }
             return Err("all of those are already queued for deletion".into());
         }
+        let paths: Vec<String> = new.iter().map(|(path, _)| path.clone()).collect();
+        let mut check = crate::moves::Check::new();
+        for (path, users) in paths.iter().zip(used_by(&library, &paths, &mut check)) {
+            if let Some(q) = self.lists.queued.iter_mut().find(|q| q.path == *path) {
+                q.used_by = users;
+            }
+        }
         self.lists.queued.sort_by(|a, b| a.path.cmp(&b.path));
         self.save_moved()?;
+        let folders: Vec<serde_json::Value> = new
+            .iter()
+            .filter(|(_, folder)| *folder)
+            .map(|(path, _)| {
+                let (files, size, _) = crate::moves::folder_total(&library, path);
+                serde_json::json!({"path": path, "files": files, "size": size})
+            })
+            .collect();
         let mut answer = serde_json::json!({
             "ok": true,
-            "queued": added,
+            "queued": new.len(),
             "already_queued": already,
         });
+        if let Some(warning) = check.warning() {
+            answer["warning"] = serde_json::json!(warning);
+        }
+        if !folders.is_empty() {
+            answer["folders"] = serde_json::json!(folders);
+        }
         if !unknown.is_empty() {
             answer["not_found"] = serde_json::json!(unknown);
         }
         Ok(answer)
     }
 
-    fn used_by(&self, library: &Library, target: &str) -> Vec<String> {
-        let mut users = Vec::new();
-        for file in &library.files {
-            if !crate::moves::model_ext(&file.path) {
-                continue;
-            }
-            if file.path.eq_ignore_ascii_case(target) {
-                continue;
-            }
-            let stored = crate::links::stored(Path::new(&file.path));
-            if stored.is_empty() {
-                continue;
-            }
-            if crate::links::find(library, file, &stored)
-                .iter()
-                .any(|link| link.file.path.eq_ignore_ascii_case(target))
-            {
-                users.push(file.path.clone());
-            }
-        }
-        users
-    }
-
     fn agent_copy(&mut self, files: Vec<String>, to: String) -> Result<serde_json::Value, String> {
         let sources: Vec<PathBuf> = files.into_iter().map(PathBuf::from).collect();
-        let folder = PathBuf::from(&to);
-        let folder_text = to.replace('/', "\\").trim_end_matches('\\').to_owned();
-        let inside = self.roots.iter().any(|root| {
-            let root_text = root.replace('/', "\\");
-            folder_text.eq_ignore_ascii_case(&root_text)
-                || folder_text
-                    .to_lowercase()
-                    .starts_with(&prefix(&root_text).to_lowercase())
-        });
-        if !inside {
-            return Err(format!("{folder_text} is not inside a library folder"));
+        let folder_text = spelled_inside(&self.roots, &to)?;
+        let folder = PathBuf::from(&folder_text);
+        for path in sources.iter().filter_map(|s| s.to_str()) {
+            if let Some(path) = crate::moves::clean_path(path) {
+                crate::moves::real_name(&path, &self.roots)?;
+            }
         }
         let message = crate::export::copy_into_library(&folder, &sources)?;
         self.scan(PathBuf::from(folder_text));
@@ -824,6 +962,13 @@ impl Worker {
         let Some(code) = confirm else {
             return serde_json::to_value(&plan).map_err(|e| e.to_string());
         };
+        let mut log = crate::moves::load_log(&self.data_dir())?;
+        // the answer to the first time may have been lost
+        if let Some(id) = crate::moves::already_made(&log, &code, &raw) {
+            return Err(format!(
+                "these moves were already made, as move number {id}: nothing was changed. Undo number {id} puts them back"
+            ));
+        }
         if !plan.ready {
             let reasons: Vec<String> = plan.problems.iter().chain(&plan.clashes).cloned().collect();
             return Err(format!("the moves cannot be made: {}", reasons.join("; ")));
@@ -834,52 +979,72 @@ impl Worker {
                     .into(),
             );
         }
-        let log = crate::moves::load_log(&self.data_dir());
         let batch = crate::moves::next_batch(&log, plan.entries.clone());
-        let mut log = log;
         log.push(batch.clone());
         crate::moves::save_log(&self.data_dir(), &log)?;
-        let mut done: Vec<crate::moves::Entry> = Vec::new();
-        for entry in &plan.entries {
-            if let Err(e) = crate::moves::rename(&entry.from, &entry.to) {
-                for back in done.iter().rev() {
-                    let _ = crate::moves::rename(&back.to, &back.from);
-                }
-                // take back the log entry that did not happen
-                log.pop();
-                let _ = crate::moves::save_log(&self.data_dir(), &log);
-                return Err(e);
+        if let Err((e, all_back)) = crate::moves::carry_out(&plan.entries, crate::moves::rename) {
+            if !all_back {
+                return Err(format!(
+                    "{e}. Putting back what had already moved failed too; undo number {} finishes it",
+                    batch.id
+                ));
             }
-            done.push(entry.clone());
+            // take back the log entry that did not happen
+            log.pop();
+            let _ = crate::moves::save_log(&self.data_dir(), &log);
+            return Err(e);
         }
-        self.apply_agent_moves(&plan.entries);
+        if let Err(e) = self.apply_agent_moves(&plan.entries) {
+            return Err(format!(
+                "the files were moved, but {e}. Undo number {} still puts them back",
+                batch.id
+            ));
+        }
+        let mut warnings = plan.lost_textures;
+        warnings.extend(plan.warnings);
         Ok(serde_json::json!({
             "ok": true,
             "dry_run": false,
             "moved": plan.moving,
             "undo_id": batch.id,
             "entries": plan.entries,
-            "warnings": plan.lost_textures,
+            "warnings": warnings,
         }))
     }
 
     fn agent_undo(&mut self, id: Option<i64>) -> Result<serde_json::Value, String> {
-        let mut log = crate::moves::load_log(&self.data_dir());
-        let at = match id {
-            Some(id) => log.iter().rposition(|b| b.id == id),
-            None => log.iter().rposition(|b| !b.undone),
+        let mut log = crate::moves::load_log(&self.data_dir())?;
+        // without a number nothing changes: a resent request must not undo a second move
+        let Some(id) = id else {
+            let Some(last) = log.iter().rfind(|b| !b.undone) else {
+                return Err("there is nothing to undo".into());
+            };
+            let count = last.moves.len();
+            let entries = if count == 1 { "entry" } else { "entries" };
+            let example = last
+                .moves
+                .first()
+                .map(|e| format!(", for example {} -> {}", e.from, e.to))
+                .unwrap_or_default();
+            return Err(format!(
+                "nothing was changed. The last move is number {0} ({count} {entries}{example}). To undo it send undo --id {0}, over MCP id {0}",
+                last.id
+            ));
         };
-        let Some(at) = at else {
-            return Err(match id {
-                Some(id) => format!("no move number {id} in the log"),
-                None => "there is nothing to undo".into(),
-            });
+        let Some(at) = log.iter().rposition(|b| b.id == id) else {
+            return Err(format!("no move number {id} in the log"));
         };
         if log[at].undone {
             return Err(format!("move {} was already undone", log[at].id));
         }
+        if let Some(newer) = crate::moves::newer_on_top(&log, at) {
+            return Err(format!(
+                "cannot undo move {}: move {newer} came later and touches the same paths. Undo number {newer} first",
+                log[at].id
+            ));
+        }
         let back = crate::moves::reverse(&log[at].moves);
-        let problems = crate::moves::undo_problems(&back);
+        let (todo, problems) = crate::moves::undo_plan(&back);
         if !problems.is_empty() {
             return Err(format!(
                 "cannot undo move {}: {}",
@@ -887,71 +1052,94 @@ impl Worker {
                 problems.join("; ")
             ));
         }
-        let mut done: Vec<crate::moves::Entry> = Vec::new();
-        for entry in &back {
-            if let Err(e) = crate::moves::rename(&entry.from, &entry.to) {
-                for ahead in done.iter().rev() {
-                    let _ = crate::moves::rename(&ahead.to, &ahead.from);
-                }
-                return Err(e);
+        // noted first, so that a stop halfway is found at the next start
+        let started_before = std::mem::replace(&mut log[at].undoing, true);
+        crate::moves::save_log(&self.data_dir(), &log)?;
+        if let Err((e, all_back)) = crate::moves::carry_out(&todo, crate::moves::rename) {
+            if all_back && !started_before {
+                // nothing changed, so there is nothing to find at the next start
+                log[at].undoing = false;
+                let _ = crate::moves::save_log(&self.data_dir(), &log);
             }
-            done.push(entry.clone());
+            return Err(e);
         }
-        self.apply_agent_moves(&back);
+        if let Err(e) = self.apply_agent_moves(&back) {
+            return Err(format!(
+                "the files were put back, but {e}. Undo number {} again to bring the tags along",
+                log[at].id
+            ));
+        }
+        log[at].undoing = false;
         log[at].undone = true;
         crate::moves::save_log(&self.data_dir(), &log)?;
         Ok(serde_json::json!({
             "ok": true,
             "undo_id": log[at].id,
-            "restored": done.len(),
+            "restored": todo.len(),
             "entries": back,
         }))
     }
 
     /// moves the index and the lists along with files this app just moved on disk
-    fn apply_agent_moves(&mut self, entries: &[crate::moves::Entry]) {
-        let entries: Vec<(String, String)> = entries
-            .iter()
-            .map(|e| (e.from.to_lowercase(), e.to.clone()))
-            .collect();
-        let moved = |path: &str| -> Option<String> {
-            let lower = path.to_lowercase();
-            for (from, to) in &entries {
-                if lower == *from {
-                    return Some(to.clone());
-                }
-                let below = format!("{from}\\");
-                if let Some(rest) = lower.strip_prefix(&below) {
-                    let keep = &path[path.len() - rest.len() - 1..];
-                    return Some(format!("{to}{keep}"));
-                }
-            }
-            None
-        };
-        let mut changes = Changes::default();
-        let paths: Vec<String> = self.files.keys().cloned().collect();
-        for path in paths {
-            if let Some(new) = moved(&path)
-                && let Some(file) = self.files.get(&path).cloned()
-            {
-                let mut next = File::new(new.clone(), file.size, file.modified);
-                if let Some(class) = &file.class {
-                    next.set_class(class.clone());
-                }
-                let next = Arc::new(next);
-                self.drop_file(&path, &mut changes);
-                self.files.insert(new.clone(), next.clone());
-                changes.put.push(next);
-            }
-        }
+    fn apply_agent_moves(&mut self, entries: &[crate::moves::Entry]) -> Result<(), String> {
+        let map = crate::moves::Moved::new(entries);
+        let changes = remap(&mut self.files, &map);
+        let mut result = Ok(());
         if !changes.is_empty() {
             if let Some(Err(e)) = self.store.as_mut().map(|s| s.apply(&changes)) {
-                self.error(format!("Can't save the index: {e}"));
+                let e = format!("Can't save the index: {e}");
+                self.error(e.clone());
+                result = Err(e);
             }
             self.publish_library();
         }
-        if self.move_lists(|path| moved(path)) {
-            let _ = self.save_moved();
+        if self.move_lists(|path| map.get(path)) {
+            self.save_moved()?;
+        }
+        result
+    }
+
+    /// a stop between moving files and saving leaves the lists on the old paths.
+    /// that can only be the last move, or one whose undo had started
+    fn finish_moves(&mut self) {
+        let log = match crate::moves::load_log(&self.data_dir) {
+            Ok(log) => log,
+            Err(e) => return self.error(e),
+        };
+        for (i, batch) in log.iter().enumerate() {
+            if i + 1 == log.len() || (batch.undoing && !batch.undone) {
+                self.finish_move(batch);
+            }
+        }
+    }
+
+    /// carries the lists to where the disk says the files of one move are
+    fn finish_move(&mut self, batch: &crate::moves::Batch) {
+        let mut spellings = HashMap::new();
+        let entries: Vec<crate::moves::Entry> = batch
+            .moves
+            .iter()
+            .filter_map(|e| {
+                let (old, new) = (Path::new(&e.from).exists(), Path::new(&e.to).exists());
+                let back = || crate::moves::Entry {
+                    from: e.to.clone(),
+                    to: e.from.clone(),
+                };
+                match (old, new) {
+                    (false, true) => Some(e.clone()),
+                    (true, false) => Some(back()),
+                    // only the capitals differ, the disk says which way it went
+                    (true, true) if e.from.to_lowercase() == e.to.to_lowercase() => {
+                        let now = crate::moves::disk_spelling(&e.from, &mut spellings);
+                        Some(if now == e.to { e.clone() } else { back() })
+                    }
+                    _ => None,
+                }
+            })
+            .collect();
+        // paths nothing is kept under are left as they are
+        if let Err(e) = self.apply_agent_moves(&entries) {
+            self.error(e);
         }
     }
 
@@ -1203,12 +1391,21 @@ impl Worker {
             }
             changed = true;
         }
-        for queued in &mut self.lists.queued {
-            if let Some(new) = moved(&queued.path) {
-                queued.path = new;
+        let (mut queued, mut stayed) = (Vec::new(), Vec::new());
+        for mut row in std::mem::take(&mut self.lists.queued) {
+            if let Some(new) = moved(&row.path) {
+                row.path = new;
                 changed = true;
+                queued.push(row);
+            } else {
+                stayed.push(row);
             }
         }
+        // the path is the key in the index: a row that followed its file wins
+        queued.extend(stayed);
+        queued.sort_by(|a, b| a.path.cmp(&b.path));
+        queued.dedup_by(|a, b| a.path == b.path);
+        self.lists.queued = queued;
         changed
     }
 
@@ -1783,6 +1980,32 @@ mod tests {
         );
         assert_eq!(recased(r"d:\x\a.png", r"D:\"), r"D:\x\a.png");
         assert_eq!(recased(r"d:\x\a.png", r"D:\X"), r"D:\X\a.png");
+    }
+
+    #[test]
+    #[ignore = "a timing, run with --ignored --nocapture"]
+    fn five_thousand_moves_are_applied_to_a_million_files() {
+        let mut files: BTreeMap<String, Arc<File>> = (0..1_000_000)
+            .map(|i| {
+                let path = format!(r"D:\Lib\pack{:03}\tex_{i}.png", i / 10_000);
+                (path.clone(), Arc::new(File::new(path, 1, 1)))
+            })
+            .collect();
+        let entries: Vec<crate::moves::Entry> = files
+            .keys()
+            .step_by(200)
+            .map(|from| crate::moves::Entry {
+                from: from.clone(),
+                to: from.replace(r"\Lib\", r"\Lib\sorted\"),
+            })
+            .collect();
+        let clock = Instant::now();
+        let changes = remap(&mut files, &crate::moves::Moved::new(&entries));
+        println!(
+            "applied to the index without its save: {:?}",
+            clock.elapsed()
+        );
+        assert_eq!((changes.put.len(), files.len()), (5000, 1_000_000));
     }
 
     #[test]

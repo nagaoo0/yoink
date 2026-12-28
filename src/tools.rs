@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -241,6 +241,7 @@ pub fn search(snapshot: &Snapshot, request: &SearchRequest) -> Result<SearchResu
             descending: request.descending,
         },
         hidden_extensions: Vec::new(),
+        hidden: Default::default(),
         synonyms: synonyms.clone(),
     };
     let hits = library.search(&query);
@@ -534,13 +535,13 @@ pub struct FolderInfo {
 pub struct CollectionInfo {
     pub id: i64,
     pub name: String,
-    pub files: Vec<String>,
+    pub file_count: usize,
 }
 
 #[derive(Serialize)]
 pub struct TagInfo {
     pub name: String,
-    pub files: Vec<String>,
+    pub file_count: usize,
 }
 
 #[derive(Serialize)]
@@ -573,7 +574,7 @@ pub fn lists(snapshot: &Snapshot) -> ListsResult {
         .map(|c| CollectionInfo {
             id: c.id,
             name: c.name.clone(),
-            files: c.files.iter().cloned().collect(),
+            file_count: c.files.len(),
         })
         .collect();
     let tags = lists
@@ -581,7 +582,7 @@ pub fn lists(snapshot: &Snapshot) -> ListsResult {
         .iter()
         .map(|t| TagInfo {
             name: t.name.clone(),
-            files: t.files.iter().cloned().collect(),
+            file_count: t.files.len(),
         })
         .collect();
     ListsResult {
@@ -660,7 +661,8 @@ pub fn app_call(data_dir: &Path, request: serde_json::Value) -> Result<serde_jso
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3))
         .map_err(|_| APP_NEEDED.to_owned())?;
     stream
-        .set_read_timeout(Some(Duration::from_secs(25)))
+        // longer than the app itself waits, or a job that goes through looks failed
+        .set_read_timeout(Some(crate::indexer::LONG_JOB + Duration::from_secs(30)))
         .map_err(|e| format!("cannot talk to Yoink: {e}"))?;
     stream
         .set_write_timeout(Some(Duration::from_secs(3)))
@@ -675,9 +677,9 @@ pub fn app_call(data_dir: &Path, request: serde_json::Value) -> Result<serde_jso
         .and_then(|()| stream.flush())
         .map_err(|e| format!("cannot send to Yoink: {e}"))?;
     let mut reply = String::new();
-    BufReader::new(stream)
-        .read_line(&mut reply)
-        .map_err(|e| format!("Yoink did not answer: {e}"))?;
+    BufReader::new(stream).read_line(&mut reply).map_err(|e| {
+        format!("Yoink did not answer: {e}. The job may still finish: check before trying again")
+    })?;
     let answer: serde_json::Value = serde_json::from_str(&reply)
         .map_err(|_| "Yoink sent an answer that cannot be read".to_owned())?;
     if answer.get("ok").and_then(serde_json::Value::as_bool) == Some(true) {
@@ -772,59 +774,22 @@ pub fn queue_delete(
     )
 }
 
-/// fetches Git LFS files from their server, one include pattern per file
-pub fn download_lfs(files: &[String]) -> Result<Vec<String>, String> {
-    use std::os::windows::process::CommandExt;
+/// fetches Git LFS files from their server, for coding agents
+pub fn download_lfs(data_dir: &Path, files: &[String]) -> Result<Vec<String>, String> {
     if files.is_empty() {
         return Err("download needs at least one file path".into());
     }
-    let mut done = Vec::new();
-    for raw in files {
-        let path = std::path::PathBuf::from(raw);
-        if crate::lfs::stand_in(&path).is_none() {
-            return Err(format!("{raw} is not a Git LFS pointer"));
+    // it changes files, and only answers while agents may do that
+    app_call(data_dir, serde_json::json!({"action": "ping"}))?;
+    let paths: Vec<PathBuf> = files.iter().map(PathBuf::from).collect();
+    for path in &paths {
+        let size = path.metadata().map_or(0, |m| m.len());
+        if crate::lfs::stand_in(path, size).is_none() {
+            return Err(format!("{} is not a Git LFS pointer", path.display()));
         }
-        let Some(repo) = path
-            .ancestors()
-            .skip(1)
-            .find(|dir| dir.join(".git").exists())
-        else {
-            return Err(format!("{raw} is not inside a git repository"));
-        };
-        let relative = path
-            .strip_prefix(repo)
-            .map_err(|_| format!("{raw} is not inside its repository"))?
-            .to_string_lossy()
-            .replace('\\', "/");
-        let mut pattern = String::new();
-        for ch in relative.chars() {
-            if matches!(ch, '*' | '?' | '[') {
-                pattern.push('\\');
-            }
-            pattern.push(ch);
-        }
-        let output = std::process::Command::new("git")
-            .current_dir(repo)
-            .args([
-                "--no-optional-locks",
-                "lfs",
-                "pull",
-                &format!("--include={pattern}"),
-                "--exclude=*",
-            ])
-            .creation_flags(0x0800_0000)
-            .output()
-            .map_err(|e| format!("could not run git lfs: {e}"))?;
-        if !output.status.success() {
-            let err = String::from_utf8_lossy(&output.stderr);
-            return Err(format!("git lfs pull failed for {raw}: {}", err.trim()));
-        }
-        if crate::lfs::stand_in(&path).is_some() {
-            return Err(format!("git finished but {raw} is still a pointer"));
-        }
-        done.push(path.to_string_lossy().into_owned());
     }
-    Ok(done)
+    crate::repo::download_all(&paths, false)?;
+    Ok(files.to_vec())
 }
 
 pub fn undo(data_dir: &Path, id: Option<i64>) -> Result<serde_json::Value, String> {

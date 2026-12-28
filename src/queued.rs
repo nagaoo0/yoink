@@ -1,5 +1,7 @@
 //! the "Queued for deletion" list: agents suggest, only the person at the window deletes
 
+use std::path::Path;
+
 use rune::{El, ScrollSpec, col, icon, row, spacer, text};
 use rune_kit::glyphs::WARNING;
 use yoink::format::size_label;
@@ -14,23 +16,49 @@ fn file_name(path: &str) -> &str {
 
 fn used_line(used_by: &[String]) -> String {
     if used_by.is_empty() {
-        "Models using it: none found".into()
+        "Models nearby using it: none found".into()
     } else {
         let names: Vec<&str> = used_by.iter().map(|p| file_name(p)).collect();
-        format!("Models using it: {}", names.join(", "))
+        format!("Models nearby using it: {}", names.join(", "))
     }
 }
 
+/// path, queued rows, and (files, bytes, newest change) of the armed target
+pub type Armed = (String, Vec<String>, (usize, u64, i64));
+
+/// wide enough for either label, so that Cancel lands where Delete was
+const BUTTON_W: f32 = 116.0;
+
 impl State {
+    fn queued_paths(&self) -> Vec<String> {
+        self.lists.queued.iter().map(|q| q.path.clone()).collect()
+    }
+
+    /// what a first press saw: the path, the rows, and the size and date of the target
+    fn seen(&self, path: &str) -> Armed {
+        let total = self
+            .lib
+            .files
+            .binary_search_by(|f| f.path.as_str().cmp(path))
+            .ok()
+            .map(|at| (1, self.lib.files[at].size, self.lib.files[at].modified))
+            .unwrap_or_else(|| yoink::moves::folder_total(&self.lib, path));
+        (path.to_owned(), self.queued_paths(), total)
+    }
+
+    fn open_queued(&mut self) {
+        self.armed_delete = None;
+        self.queued_open = true;
+    }
+
+    fn close_queued(&mut self) {
+        self.armed_delete = None;
+        self.queued_open = false;
+    }
+
     pub fn keep_queued(&mut self, path: &str) {
         if let Some(indexer) = &self.indexer {
-            let answer =
-                indexer
-                    .agent_handle()
-                    .queue_delete(vec![path.to_owned()], String::new(), true);
-            if let Err(e) = answer {
-                self.error = Some(e);
-            }
+            indexer.agent_handle().unqueue(vec![path.to_owned()]);
         }
     }
 
@@ -39,12 +67,8 @@ impl State {
         if paths.is_empty() {
             return;
         }
-        if let Some(indexer) = &self.indexer
-            && let Err(e) = indexer
-                .agent_handle()
-                .queue_delete(paths, String::new(), true)
-        {
-            self.error = Some(e);
+        if let Some(indexer) = &self.indexer {
+            indexer.agent_handle().unqueue(paths);
         }
     }
 
@@ -57,17 +81,36 @@ impl State {
     }
 
     pub fn delete_queued(&mut self, path: &str) {
+        let folder = Path::new(path).is_dir();
+        // a library folder may have been added inside it since it was queued
+        if folder
+            && self
+                .lib
+                .roots
+                .iter()
+                .any(|r| r.eq_ignore_ascii_case(path) || yoink::moves::below(r, path).is_some())
+        {
+            self.error = Some(format!(
+                "{} is a library folder or holds one. It was left alone.",
+                file_name(path)
+            ));
+            return;
+        }
         if self.settings.max_delete_mb > 0 {
             let limit = self.settings.max_delete_mb.saturating_mul(1024 * 1024);
-            let size = self
+            let mut size = self
                 .lists
                 .queued
                 .iter()
                 .find(|q| q.path == path)
                 .map_or(0, |q| q.size);
+            if folder {
+                // all of it goes, also what has changed since and what Yoink does not list
+                size = size.max(yoink::recycle::disk_size(Path::new(path)).unwrap_or(u64::MAX));
+            }
             if size > limit {
                 self.error = Some(format!(
-                    "{} is larger than the {} MB delete limit in Settings. The file was left alone.",
+                    "{} is larger than the {} MB delete limit in Settings. It was left alone.",
                     file_name(path),
                     self.settings.max_delete_mb
                 ));
@@ -77,10 +120,7 @@ impl State {
         match yoink::recycle::delete_to_recycle_bin(path) {
             Ok(()) => self.keep_queued(path),
             Err(e) => {
-                self.error = Some(format!(
-                    "Could not delete {}: {e}. The file was left alone.",
-                    file_name(path)
-                ));
+                self.error = Some(format!("Could not delete {}: {e}.", file_name(path)));
             }
         }
     }
@@ -97,7 +137,7 @@ pub fn sidebar(s: &State) -> Option<El> {
         .w_full()
         .font(theme::SECTION)
         .color(theme::text_dim())
-        .on_press(|s: &mut State| s.queued_open = true);
+        .on_press(State::open_queued);
     let rows: Vec<El> = s
         .lists
         .queued
@@ -113,7 +153,7 @@ pub fn sidebar(s: &State) -> Option<El> {
                 .color(theme::text())
                 .truncate_middle()
                 .help_when_truncated(q.path.clone())
-                .on_press(|s: &mut State| s.queued_open = true)
+                .on_press(State::open_queued)
         })
         .collect();
     Some(
@@ -137,15 +177,31 @@ pub fn overlay(s: &State) -> Option<El> {
     }
     let mut list = col().w_full().gap(theme::GAP_WIDE);
     for (i, q) in s.lists.queued.iter().enumerate() {
-        let file = s
+        let mut file = s
             .lib
             .files
             .binary_search_by(|f| f.path.as_str().cmp(q.path.as_str()))
             .ok()
             .map(|at| s.lib.files[at].clone());
-        let changed = file
+        let folder = file.is_none() && Path::new(&q.path).is_dir();
+        let mut changed = file
             .as_ref()
             .is_some_and(|f| f.size != q.size || f.modified != q.modified);
+        let mut about = format!("{} · {}", size_label(q.size), q.path);
+        if folder {
+            let (count, size, newest) = yoink::moves::folder_total(&s.lib, &q.path);
+            changed = size != q.size || newest != q.modified;
+            about = format!("Folder, {count} files · {about}");
+            // the picture of its first file stands for the folder
+            let inside = format!("{}\\", q.path);
+            let first = s.lib.files.partition_point(|f| f.path < inside);
+            file = s
+                .lib
+                .files
+                .get(first)
+                .filter(|f| f.path.starts_with(&inside))
+                .cloned();
+        }
         let preview: El = match &file {
             Some(f) => thumbnail(s, f, theme::QUEUE_THUMB, false)
                 .w(theme::QUEUE_THUMB)
@@ -168,7 +224,7 @@ pub fn overlay(s: &State) -> Option<El> {
                     .help_when_truncated(q.path.clone()),
             )
             .child(
-                text(format!("{} · {}", size_label(q.size), q.path))
+                text(about)
                     .w_full()
                     .font(theme::CAPTION)
                     .color(theme::text_dim())
@@ -189,6 +245,15 @@ pub fn overlay(s: &State) -> Option<El> {
                     .color(theme::text_dim())
                     .wrap(),
             );
+        if folder {
+            details = details.child(
+                text("Delete recycles everything in this folder, including files Yoink doesn't list.")
+                    .w_full()
+                    .font(theme::CAPTION)
+                    .color(theme::text())
+                    .wrap(),
+            );
+        }
         if changed {
             details = details.child(
                 row()
@@ -202,7 +267,40 @@ pub fn overlay(s: &State) -> Option<El> {
                     ),
             );
         }
-        let (delete_path, keep_path) = (q.path.clone(), q.path.clone());
+        // armed for this path only, and only while the rows and the target stay as they were
+        let armed = s
+            .armed_delete
+            .as_ref()
+            .is_some_and(|armed| armed.0 == q.path && *armed == s.seen(&q.path));
+        let path = q.path.clone();
+        let first = if armed {
+            button(format!("queued-delete-{i}"), "Cancel")
+                .child(text("Cancel").font(theme::LABEL).color(theme::text()))
+                .on_press(|s: &mut State| s.armed_delete = None)
+        } else {
+            filled_button(format!("queued-delete-{i}"), "Delete").on_press(move |s: &mut State| {
+                s.armed_delete = Some(s.seen(&path));
+            })
+        };
+        let path = q.path.clone();
+        let second = if armed {
+            filled_button(format!("queued-real-{i}"), "Delete for real").on_press(
+                move |s: &mut State| {
+                    // looked at again, the index may have changed since this was drawn
+                    if s.armed_delete.take() == Some(s.seen(&path)) {
+                        s.delete_queued(&path);
+                    }
+                },
+            )
+        } else {
+            button(format!("queued-keep-{i}"), "Keep")
+                .child(text("Keep").font(theme::LABEL).color(theme::text()))
+                .on_press(move |s: &mut State| {
+                    // rows move up after this, nothing may stay armed under the mouse
+                    s.armed_delete = None;
+                    s.keep_queued(&path);
+                })
+        };
         list = list.child(
             row()
                 .w_full()
@@ -210,21 +308,15 @@ pub fn overlay(s: &State) -> Option<El> {
                 .items_start()
                 .child(preview)
                 .child(details)
-                .child(
-                    filled_button(format!("queued-delete-{i}"), "Delete")
-                        .on_press(move |s: &mut State| s.delete_queued(&delete_path)),
-                )
-                .child(
-                    button(format!("queued-keep-{i}"), "Keep")
-                        .on_press(move |s: &mut State| s.keep_queued(&keep_path)),
-                ),
+                .child(first.w(BUTTON_W))
+                .child(second.w(BUTTON_W)),
         );
     }
     let dialog = col()
         .key("queued-dialog")
         .role("dialog")
         .label("Queued for deletion")
-        .modal(true, |s: &mut State| s.queued_open = false)
+        .modal(true, State::close_queued)
         .w(theme::QUEUE_W)
         .padding(theme::GAP_WIDE)
         .gap(theme::GAP_WIDE)
@@ -242,12 +334,12 @@ pub fn overlay(s: &State) -> Option<El> {
                 )
                 .child(spacer())
                 .child(
-                    filled_button("queued-close", "Close").on_press(|s: &mut State| s.queued_open = false),
+                    filled_button("queued-close", "Close").on_press(State::close_queued),
                 ),
         )
         .child(
             text(
-                "Coding agents can only suggest files. Delete puts a file in the Windows Recycle Bin and leaves it alone if Windows cannot. Keep removes it from this list.",
+                "Coding agents can only suggest files and folders. Delete puts one in the Windows Recycle Bin and leaves it alone if Windows cannot. Keep removes it from this list.",
             )
             .w_full()
             .wrap()

@@ -157,7 +157,8 @@ fn a_move_is_tried_first_then_tags_follow_and_undo_puts_it_back() {
             && s.lib.files.iter().any(|f| f.path == sorted)
     });
 
-    let undone = yoink::tools::undo(&data, None).unwrap();
+    let last = yoink::moves::load_log(&data).unwrap().last().unwrap().id;
+    let undone = yoink::tools::undo(&data, Some(last)).unwrap();
     assert_eq!(undone["restored"], 2);
     assert!(PathBuf::from(&obj).is_file());
     assert!(!PathBuf::from(&sorted).exists());
@@ -249,6 +250,135 @@ fn queued_files_wait_for_the_user_and_keep_leaves_the_file_alone() {
         serde_json::json!({"action": "delete", "files": [wood]}),
     );
     assert!(refused.is_err());
+    drop(rt);
+    let _ = fs::remove_dir_all(base);
+}
+
+#[test]
+fn a_queued_folder_says_what_goes_and_keeps_to_the_size_limit() {
+    let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target/ui-test-queue-folder")
+        .join(std::process::id().to_string());
+    let _ = fs::remove_dir_all(&base);
+    let kit = base.join("assets").join("Kit");
+    fs::create_dir_all(&kit).unwrap();
+    fs::write(kit.join("a.png"), "x").unwrap();
+    // hidden files are not indexed, the delete takes them all the same
+    fs::write(kit.join("._big"), vec![0; 2 << 20]).unwrap();
+    let data = base.join("data");
+    fs::create_dir_all(&data).unwrap();
+    let root = base.join("assets").to_string_lossy().replace('/', "\\");
+
+    let mut state = State::default();
+    state.open(data.clone(), Arc::new(|| {}));
+    let mut rt = runtime(state);
+    wait(&mut rt, "load", |s| s.loaded);
+    rt.update(|s, _| s.add_folders(vec![PathBuf::from(&root)]));
+    wait(&mut rt, "scan", |s| s.hits.len() == 1);
+    rt.update(|s, _| s.toggle_agents_setting());
+    settle(&mut rt);
+    let folder = format!(r"{root}\Kit");
+    yoink::tools::queue_delete(&data, vec![folder.clone()], Some("old kit".into()), false).unwrap();
+    wait(&mut rt, "queued", |s| s.lists.queued.len() == 1);
+    settle(&mut rt);
+    rt.click("queued-heading");
+    settle(&mut rt);
+    assert!(shown(
+        &rt,
+        "text",
+        "Delete recycles everything in this folder, including files Yoink doesn't list."
+    ));
+    // a file added to the folder between the two presses
+    rt.click("queued-delete-0");
+    settle(&mut rt);
+    fs::write(PathBuf::from(&folder).join("new.png"), "x").unwrap();
+    wait(&mut rt, "new file", |s| {
+        s.lib.files.iter().any(|f| f.path.ends_with("new.png"))
+    });
+    settle(&mut rt);
+    assert!(rt.find("queued-real-0").is_none(), "still armed");
+
+    rt.update(|s, _| s.settings.max_delete_mb = 1);
+    rt.click("queued-delete-0");
+    settle(&mut rt);
+    rt.click("queued-real-0");
+    settle(&mut rt);
+    let error = rt.state.error.clone().unwrap_or_default();
+    assert!(error.contains("delete limit"), "{error}");
+    assert!(PathBuf::from(&folder).is_dir());
+    rt.click("queued-keep-0");
+    wait(&mut rt, "kept", |s| s.lists.queued.is_empty());
+    drop(rt);
+    let _ = fs::remove_dir_all(base);
+}
+
+#[test]
+fn a_double_click_on_delete_deletes_nothing() {
+    let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target/ui-test-double-click")
+        .join(std::process::id().to_string());
+    let _ = fs::remove_dir_all(&base);
+    let assets = base.join("assets");
+    fs::create_dir_all(&assets).unwrap();
+    fs::write(assets.join("a.png"), "x").unwrap();
+    fs::write(assets.join("b.png"), "x").unwrap();
+    let data = base.join("data");
+    fs::create_dir_all(&data).unwrap();
+    let root = assets.to_string_lossy().replace('/', "\\");
+
+    let mut state = State::default();
+    state.open(data.clone(), Arc::new(|| {}));
+    let mut rt = runtime(state);
+    wait(&mut rt, "load", |s| s.loaded);
+    rt.update(|s, _| s.add_folders(vec![PathBuf::from(&root)]));
+    wait(&mut rt, "scan", |s| s.hits.len() == 2);
+    rt.update(|s, _| s.toggle_agents_setting());
+    settle(&mut rt);
+    let queue = |name: &str| {
+        let file = format!(r"{root}\{name}");
+        yoink::tools::queue_delete(&data, vec![file], Some("old".into()), false).unwrap();
+    };
+    queue("b.png");
+    wait(&mut rt, "queued", |s| s.lists.queued.len() == 1);
+    settle(&mut rt);
+    rt.click("queued-heading");
+    settle(&mut rt);
+
+    let delete = rt.find("queued-delete-0").unwrap();
+    rt.click("queued-delete-0");
+    settle(&mut rt);
+    assert_eq!(rt.find("queued-delete-0").unwrap(), delete, "Cancel moved");
+    rt.click("queued-delete-0");
+    settle(&mut rt);
+    assert!(rt.state.armed_delete.is_none());
+
+    // a row that sorts first arrives between the two presses
+    rt.click("queued-delete-0");
+    settle(&mut rt);
+    queue("a.png");
+    wait(&mut rt, "second row", |s| s.lists.queued.len() == 2);
+    settle(&mut rt);
+    assert!(rt.find("queued-real-0").is_none() && rt.find("queued-real-1").is_none());
+    rt.click("queued-delete-0");
+    settle(&mut rt);
+    assert!(assets.join("a.png").is_file() && assets.join("b.png").is_file());
+    rt.click("queued-close");
+    settle(&mut rt);
+    assert!(rt.state.armed_delete.is_none());
+
+    // the file changes between the two presses, its row stays where it is
+    rt.click("queued-heading");
+    settle(&mut rt);
+    rt.click("queued-delete-0");
+    settle(&mut rt);
+    assert!(rt.find("queued-real-0").is_some());
+    let first = rt.state.lists.queued[0].path.clone();
+    fs::write(&first, "changed").unwrap();
+    wait(&mut rt, "change", |s| {
+        s.lib.files.iter().any(|f| f.path == first && f.size == 7)
+    });
+    settle(&mut rt);
+    assert!(rt.find("queued-real-0").is_none() && rt.find("queued-delete-0").is_some());
     drop(rt);
     let _ = fs::remove_dir_all(base);
 }

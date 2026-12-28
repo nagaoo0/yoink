@@ -1,62 +1,122 @@
-//! git repositories inside the library: finding them, their branch and which files changed
+//! git repositories inside the library: finding them, checking them after changes
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashSet};
 use std::fs;
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
+use notify::event::{EventKind, ModifyKind};
+use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use rune::{El, Waker, col, row, text};
+pub use yoink::repo::Change;
+use yoink::repo::{self, Hidden, Status, fold, is_repo, repo_above};
 
 use crate::state::{Place, State};
 use crate::theme;
 use crate::widgets::button;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Change {
-    Modified,
-    New,
-    Conflicted,
-}
-
-impl Change {
-    pub fn words(self) -> &'static str {
-        match self {
-            Change::Modified => "Changed",
-            Change::New => "New",
-            Change::Conflicted => "Conflicted",
-        }
-    }
-}
+/// git runs after this long without another change
+const QUIET: Duration = Duration::from_secs(1);
+/// or after this long at the latest, when something never stops writing
+const LONGEST: Duration = Duration::from_secs(10);
+/// how many `git status` run at once
+const AT_ONCE: usize = 4;
 
 #[derive(Clone)]
 pub struct Repo {
     pub path: String,
     pub name: String,
-    pub branch: String,
-    pub changed: usize,
-    pub checked: bool,
-    pub message: Option<String>,
-    /// lowercase file paths below this repo and what git says about them
-    pub files: HashMap<String, Change>,
+    /// lowercase folders ending in a backslash: the repo and where git keeps its data
+    prefix: String,
+    git_dir: String,
+    /// or why it was not checked
+    pub status: Result<Arc<Status>, String>,
 }
 
-struct Message {
-    repos: Vec<Repo>,
+impl Repo {
+    fn new(dir: &Path) -> Repo {
+        let path = dir.to_string_lossy().replace('/', "\\");
+        let name = dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.clone());
+        // submodules and worktrees have a file that points to the folder
+        let pointed = fs::read_to_string(dir.join(".git")).ok();
+        let git_dir = match pointed.as_deref().and_then(|t| t.strip_prefix("gitdir:")) {
+            // without "..", to compare with what the watcher reports
+            Some(to) => std::path::absolute(dir.join(to.trim())).unwrap_or_default(),
+            None => dir.join(".git"),
+        };
+        Repo {
+            path,
+            name,
+            prefix: repo::prefix(dir),
+            git_dir: repo::prefix(&git_dir),
+            status: Err(String::new()),
+        }
+    }
+}
+
+enum Msg {
+    Event(notify::Result<notify::Event>),
+    Stop,
+}
+
+/// what happened since the last check
+#[derive(Default)]
+struct Changes {
+    /// lowercase, as `fold` writes them
+    paths: HashSet<String>,
+    /// folders that appeared, which may hold repos
+    folders: BTreeSet<PathBuf>,
+    /// events were lost
+    all: bool,
+}
+
+impl Changes {
+    fn add(&mut self, event: notify::Result<notify::Event>) {
+        let event = match event {
+            Ok(event) if !event.need_rescan() => event,
+            _ => {
+                self.all = true;
+                return;
+            }
+        };
+        let appeared = matches!(
+            event.kind,
+            EventKind::Create(_) | EventKind::Modify(ModifyKind::Name(_))
+        );
+        let written = matches!(event.kind, EventKind::Modify(_)) && !appeared;
+        for path in event.paths {
+            // windows also reports a folder when something in it changes, often late
+            if written && path.is_dir() {
+                continue;
+            }
+            self.paths.insert(fold(&path));
+            // a new .git makes its folder a repo, whether it is a file or a folder
+            if path.file_name().is_some_and(|n| n == ".git") {
+                self.folders.extend(path.parent().map(Path::to_path_buf));
+            } else if appeared && path.is_dir() {
+                self.folders.insert(path);
+            }
+        }
+    }
 }
 
 #[derive(Default)]
 pub struct Git {
     pub repos: Vec<Repo>,
-    roots: Vec<String>,
-    rx: Option<Receiver<Message>>,
-    tx: Option<Sender<Message>>,
+    /// the ignored files left out of listings
+    pub hidden: Arc<Hidden>,
+    /// roots, offline roots and the allow setting the worker was started with
+    watching: Option<(Vec<String>, Vec<String>, bool)>,
+    rx: Option<Receiver<Vec<Repo>>>,
+    worker: Option<Sender<Msg>>,
+    download: Option<Receiver<Result<(), String>>>,
     waker: Option<Waker>,
-    started: bool,
-    refreshing: bool,
-    allow_custom: bool,
 }
 
 impl Git {
@@ -64,60 +124,88 @@ impl Git {
         self.waker = Some(waker);
     }
 
-    pub fn sync(&mut self, roots: &[String], allow_custom: bool) {
-        if roots == self.roots.as_slice() && self.started && allow_custom == self.allow_custom {
+    /// starts the worker again when what it watches has changed
+    pub fn sync(&mut self, roots: &[String], offline: &[String], allow_custom: bool) {
+        if let Some((r, o, a)) = &self.watching
+            && (r.as_slice(), o.as_slice(), *a) == (roots, offline, allow_custom)
+        {
             return;
         }
-        self.allow_custom = allow_custom;
-        self.roots = roots.to_vec();
-        self.started = true;
-        self.refreshing = false;
+        self.watching = Some((roots.to_vec(), offline.to_vec(), allow_custom));
+        if let Some(old) = self.worker.take() {
+            let _ = old.send(Msg::Stop);
+        }
+        let (events, inbox) = mpsc::channel();
+        // a new channel, so nothing more is taken from the old worker
         let (tx, rx) = mpsc::channel();
-        self.tx = Some(tx.clone());
+        self.worker = Some(events.clone());
         self.rx = Some(rx);
         let roots = roots.to_vec();
         let waker = self.waker.clone();
         thread::spawn(move || {
-            let repos = discover(&roots);
-            let repos = add_status_with(repos, allow_custom);
-            let _ = tx.send(Message { repos });
+            let send = |repos| {
+                let sent = tx.send(repos).is_ok();
+                if let Some(waker) = &waker {
+                    waker();
+                }
+                sent
+            };
+            work(&roots, allow_custom, events, inbox, send);
+        });
+    }
+
+    pub fn poll(&mut self) -> bool {
+        let newest = self.rx.as_ref().and_then(|rx| rx.try_iter().last());
+        let changed = newest.is_some();
+        if let Some(repos) = newest {
+            self.repos = repos;
+        }
+        changed
+    }
+
+    /// works out again what is left out, true when that is different
+    pub fn rehide(&mut self, shown: &[String]) -> bool {
+        let roots = self.watching.iter().flat_map(|w| &w.0);
+        let repos = self.repos.iter().map(|r| {
+            // a folder added on purpose is listed, also where git ignores all of it
+            let added = |s: &Status| roots.clone().any(|root| s.is_ignored(Path::new(root)));
+            let hides = |s: &&Arc<Status>| !shown.contains(&r.path) && !added(s);
+            let status = r.status.as_ref().ok().filter(hides);
+            (r.prefix.clone(), status.cloned())
+        });
+        let hidden = Hidden::new(repos.collect());
+        let changed = hidden != *self.hidden;
+        if changed {
+            self.hidden = Arc::new(hidden);
+        }
+        changed
+    }
+
+    /// fetches lfs files on a thread of its own, one request at a time
+    pub fn download(&mut self, files: Vec<PathBuf>, allow_custom: bool) {
+        if self.downloading() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.download = Some(rx);
+        let waker = self.waker.clone();
+        thread::spawn(move || {
+            let _ = tx.send(repo::download_all(&files, allow_custom));
             if let Some(waker) = waker {
                 waker();
             }
         });
     }
 
-    pub fn refresh(&mut self) {
-        // updates can arrive far faster than git status runs; one check at a time is enough
-        if self.refreshing {
-            return;
-        }
-        if let Some(tx) = &self.tx {
-            self.refreshing = true;
-            let roots = self.roots.clone();
-            let tx = tx.clone();
-            let waker = self.waker.clone();
-            let allow_custom = self.allow_custom;
-            thread::spawn(move || {
-                let repos = add_status_with(discover(&roots), allow_custom);
-                let _ = tx.send(Message { repos });
-                if let Some(waker) = waker {
-                    waker();
-                }
-            });
-        }
+    pub fn downloading(&self) -> bool {
+        self.download.is_some()
     }
 
-    pub fn poll(&mut self) -> bool {
-        let mut changed = false;
-        if let Some(rx) = &self.rx {
-            while let Ok(msg) = rx.try_recv() {
-                self.repos = msg.repos;
-                self.refreshing = false;
-                changed = true;
-            }
-        }
-        changed
+    /// how the download went, once
+    pub fn downloaded(&mut self) -> Option<Result<(), String>> {
+        let done = self.download.as_ref()?.try_recv().ok()?;
+        self.download = None;
+        Some(done)
     }
 
     pub fn change_for(&self, path: &str) -> Option<Change> {
@@ -126,112 +214,183 @@ impl Git {
 
     /// the repo a path is in, and what git says about the file
     pub fn info(&self, path: &str) -> Option<(&Repo, Option<Change>)> {
-        let lower = path.replace('/', "\\").to_lowercase();
+        let lower = fold(Path::new(path));
         let repo = self
             .repos
             .iter()
-            .filter(|r| lower.starts_with(&prefix(&r.path)))
-            .max_by_key(|r| r.path.len())?;
-        let change = repo.files.get(&lower).copied();
-        Some((repo, change))
+            .filter(|r| lower.starts_with(&r.prefix))
+            .max_by_key(|r| r.prefix.len())?;
+        let status = repo.status.as_ref().ok();
+        Some((repo, status.and_then(|s| s.mark(Path::new(path)))))
     }
 }
 
-fn prefix(path: &str) -> String {
-    format!("{}\\", path.trim_end_matches('\\').to_lowercase())
-}
-
-fn read_branch(repo: &Path) -> String {
-    let dotgit = repo.join(".git");
-    let gitdir: PathBuf = if dotgit.is_dir() {
-        dotgit
-    } else {
-        let Ok(text) = fs::read_to_string(&dotgit) else {
-            return "unknown".into();
-        };
-        let Some(rest) = text.trim().strip_prefix("gitdir:") else {
-            return "unknown".into();
-        };
-        let dir = PathBuf::from(rest.trim());
-        if dir.is_absolute() {
-            dir
-        } else {
-            repo.join(dir)
+/// checks everything once, then whatever changes, until told to stop
+fn work(
+    roots: &[String],
+    allow_custom: bool,
+    events: Sender<Msg>,
+    inbox: Receiver<Msg>,
+    send: impl Fn(Vec<Repo>) -> bool,
+) {
+    // watching first, so that nothing changed during the first check is missed
+    let _watchers = watch(roots, events);
+    let mut repos = discover(roots);
+    check(&mut repos, allow_custom, |_| true);
+    if !send(repos.clone()) {
+        return;
+    }
+    while let Ok(first) = inbox.recv() {
+        let mut changes = Changes::default();
+        let began = Instant::now();
+        let mut next = Ok(first);
+        while let Ok(msg) = next {
+            match msg {
+                Msg::Event(event) => changes.add(event),
+                Msg::Stop => return,
+            }
+            let left = LONGEST.saturating_sub(began.elapsed());
+            next = inbox.recv_timeout(QUIET.min(left));
         }
-    };
-    let Ok(head) = fs::read_to_string(gitdir.join("HEAD")) else {
-        return "unknown".into();
-    };
-    let head = head.trim();
-    if let Some(branch) = head.strip_prefix("ref: refs/heads/") {
-        branch.to_owned()
-    } else if head.len() >= 8 && head.chars().all(|c| c.is_ascii_hexdigit()) {
-        format!("detached at {}", &head[..7])
-    } else {
-        "unknown".into()
+        if changes.all {
+            repos = discover(roots);
+            check(&mut repos, allow_custom, |_| true);
+        } else {
+            let before = repos.len();
+            repos.retain(|r| is_repo(Path::new(&r.path)));
+            let dropped = before - repos.len();
+            let new = merge(&mut repos, roots, &changes.folders);
+            let mut dirty: HashSet<String> = changes
+                .paths
+                .iter()
+                .filter_map(|p| owner(&repos, p))
+                .map(|r| r.prefix.clone())
+                .collect();
+            dirty.extend(new);
+            if dirty.is_empty() && dropped == 0 {
+                continue;
+            }
+            check(&mut repos, allow_custom, |r| dirty.contains(&r.prefix));
+        }
+        if !send(repos.clone()) {
+            return;
+        }
     }
+}
+
+/// watches each root, or the whole of the repo it is inside
+fn watch(roots: &[String], events: Sender<Msg>) -> Vec<RecommendedWatcher> {
+    let tops: BTreeSet<PathBuf> = roots
+        .iter()
+        .map(|root| repo_above(Path::new(root)).unwrap_or_else(|| root.into()))
+        .collect();
+    let watch_one = |top: PathBuf| {
+        let events = events.clone();
+        let mut watcher =
+            notify::recommended_watcher(move |mut event: notify::Result<notify::Event>| {
+                if let Ok(event) = &mut event
+                    && !event.need_rescan()
+                {
+                    let kind = event.kind;
+                    event.paths.retain(|p| !noise(&fold(p), kind));
+                    if event.paths.is_empty() {
+                        return;
+                    }
+                }
+                let _ = events.send(Msg::Event(event));
+            })
+            .ok()?;
+        watcher.watch(&top, RecursiveMode::Recursive).ok()?;
+        Some(watcher)
+    };
+    tops.into_iter().filter_map(watch_one).collect()
+}
+
+/// changes that mean nothing, many of which a check causes itself
+fn noise(path: &str, kind: EventKind) -> bool {
+    let written = path.split_once("\\.git\\").is_some_and(|(_, inside)| {
+        inside.ends_with(".lock") || inside.split('\\').any(|p| p == "objects" || p == "lfs")
+    });
+    matches!(kind, EventKind::Access(_)) || written
+}
+
+/// the deepest repo a changed path belongs to
+fn owner<'a>(repos: &'a [Repo], path: &str) -> Option<&'a Repo> {
+    let depth = |r: &Repo| {
+        let folders = [&r.prefix, &r.git_dir].into_iter();
+        folders
+            .filter(|f| path.starts_with(*f))
+            .map(String::len)
+            .max()
+    };
+    let found = repos.iter().filter_map(|r| Some((depth(r)?, r)));
+    found.max_by_key(|f| f.0).map(|f| f.1)
 }
 
 /// every folder under the roots that holds a .git entry, plus a repo above a root
-pub fn discover(roots: &[String]) -> Vec<Repo> {
-    let mut found: Vec<Repo> = Vec::new();
-    let mut seen: HashMap<String, bool> = HashMap::new();
-    let mut add = |dir: &Path| {
-        let text = dir.to_string_lossy().replace('/', "\\");
-        let key = text.to_lowercase();
-        if seen.contains_key(&key) {
-            return;
-        }
-        let name = dir
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| text.clone());
-        let branch = read_branch(dir);
-        seen.insert(key, true);
-        found.push(Repo {
-            path: text,
-            name,
-            branch,
-            changed: 0,
-            checked: false,
-            message: None,
-            files: HashMap::new(),
-        });
-    };
+fn discover(roots: &[String]) -> Vec<Repo> {
+    let mut found = BTreeSet::new();
     for root in roots {
-        let root_path = PathBuf::from(root);
         // a library folder may sit inside a repo
-        for ancestor in root_path.ancestors().skip(1) {
-            if ancestor.join(".git").exists() {
-                add(ancestor);
-                break;
-            }
+        found.extend(repo_above(Path::new(root)));
+        walk(Path::new(root), &mut found);
+    }
+    let mut repos: Vec<Repo> = found.iter().map(|dir| Repo::new(dir)).collect();
+    repos.sort_by(|a, b| a.prefix.cmp(&b.prefix));
+    repos.dedup_by(|a, b| a.prefix == b.prefix);
+    repos
+}
+
+/// adds the repos in new folders, and says which they are
+fn merge(repos: &mut Vec<Repo>, roots: &[String], folders: &BTreeSet<PathBuf>) -> Vec<String> {
+    let mut found = BTreeSet::new();
+    let mut walked: Option<&PathBuf> = None;
+    for dir in folders {
+        // sorted, so what is inside a walked folder follows right after it
+        if walked.is_some_and(|w| dir.starts_with(w)) {
+            continue;
         }
-        let mut stack = vec![root_path];
-        while let Some(dir) = stack.pop() {
-            if dir.join(".git").exists() {
-                add(&dir);
+        let inside = roots.iter().find_map(|root| dir.strip_prefix(root).ok());
+        let skipped = |part: &std::ffi::OsStr| part == ".git" || skip_walk(&part.to_string_lossy());
+        if inside.is_some_and(|rest| !rest.iter().any(skipped)) {
+            walk(dir, &mut found);
+            walked = Some(dir);
+        }
+    }
+    let mut new = Vec::new();
+    for repo in found.iter().map(|dir| Repo::new(dir)) {
+        if !repos.iter().any(|r| r.prefix == repo.prefix) {
+            new.push(repo.prefix.clone());
+            repos.push(repo);
+        }
+    }
+    repos.sort_by(|a, b| a.prefix.cmp(&b.prefix));
+    new
+}
+
+fn walk(dir: &Path, found: &mut BTreeSet<PathBuf>) {
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        if is_repo(&dir) {
+            found.insert(dir.clone());
+        }
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.eq_ignore_ascii_case(".git") || skip_walk(&name) {
+                continue;
             }
-            let Ok(entries) = fs::read_dir(&dir) else {
+            let Ok(meta) = fs::symlink_metadata(entry.path()) else {
                 continue;
             };
-            for entry in entries.flatten() {
-                let name = entry.file_name();
-                let name = name.to_string_lossy();
-                if name.eq_ignore_ascii_case(".git") || crate::git::skip_walk(&name) {
-                    continue;
-                }
-                let Ok(meta) = fs::symlink_metadata(entry.path()) else {
-                    continue;
-                };
-                if meta.is_dir() && !meta.is_symlink() {
-                    stack.push(entry.path());
-                }
+            if meta.is_dir() && !meta.is_symlink() {
+                stack.push(entry.path());
             }
         }
     }
-    found.sort_by_key(|a| a.path.to_lowercase());
-    found
 }
 
 fn skip_walk(name: &str) -> bool {
@@ -241,158 +400,104 @@ fn skip_walk(name: &str) -> bool {
     )
 }
 
-/// runs git status in each repo; a configuration that would run another program is refused
-fn add_status_with(mut repos: Vec<Repo>, allow_custom: bool) -> Vec<Repo> {
-    for repo in &mut repos {
-        match status(repo, allow_custom) {
-            Ok((files, changed)) => {
-                repo.files = files;
-                repo.changed = changed;
-                repo.checked = true;
-            }
-            Err(e) => {
-                repo.message = Some(e);
-                repo.checked = false;
-            }
+/// runs git status in the wanted repos, a few at a time
+fn check(repos: &mut [Repo], allow_custom: bool, wanted: impl Fn(&Repo) -> bool) {
+    // held so that a worker just replaced can't add to the number running
+    static CHECKING: Mutex<()> = Mutex::new(());
+    let _one = CHECKING.lock();
+    let todo = Mutex::new(repos.iter_mut().filter(|r| wanted(r)).collect::<Vec<_>>());
+    thread::scope(|scope| {
+        for _ in 0..AT_ONCE {
+            scope.spawn(|| {
+                loop {
+                    // taken on its own line, so the lock is not held while git runs
+                    let next = todo.lock().unwrap().pop();
+                    let Some(repo) = next else {
+                        break;
+                    };
+                    repo.status = repo::status(Path::new(&repo.path), allow_custom)
+                        .map(Arc::new)
+                        .map_err(|e| e.to_string());
+                }
+            });
         }
-    }
-    repos
+    });
 }
 
-fn git_exe() -> String {
-    "git".into()
-}
-
-/// git is a console program: without this every call opens a terminal window
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-fn status(repo: &mut Repo, allow_custom: bool) -> Result<(HashMap<String, Change>, usize), String> {
-    let dir = Path::new(&repo.path);
-    // config that could run a program during status
-    let out = Command::new(git_exe())
-        .current_dir(dir)
-        .args(["config", "--local", "--name-only", "--list", "--includes"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map_err(|e| format!("Could not run git: {e}"))?;
-    if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned());
-    }
-    let config = String::from_utf8_lossy(&out.stdout);
-    for key in config.lines() {
-        let low = key.to_ascii_lowercase();
-        let risky = (low.starts_with("filter.") && !low.ends_with(".lfs"))
-            || low.starts_with("diff.")
-            || low.contains("fsmonitor")
-            || low.starts_with("credential.")
-            || low.starts_with("core.hookspath");
-        if !allow_custom
-            && risky
-            && low != "filter.lfs.clean"
-            && low != "filter.lfs.smudge"
-            && low != "filter.lfs.process"
-        {
-            return Err(format!(
-                "Not checked: this repo's git settings name a program ({key})"
-            ));
-        }
-    }
-    let out = Command::new(git_exe())
-        .current_dir(dir)
-        .args([
-            "--no-optional-locks",
-            "-c",
-            "core.fsmonitor=false",
-            "status",
-            "--porcelain=v2",
-            "--branch",
-            "--ignored",
-            "--ignore-submodules=all",
-            "-z",
-        ])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map_err(|e| format!("Could not run git: {e}"))?;
-    if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned());
-    }
-    let mut files: HashMap<String, Change> = HashMap::new();
-    let mut changed = 0usize;
-    let root = dir.to_string_lossy().replace('/', "\\");
-    for record in String::from_utf8_lossy(&out.stdout).split('\0') {
-        if let Some(branch) = record.strip_prefix("# branch.head ") {
-            if branch != "(detached)" {
-                repo.branch = branch.to_owned();
+fn repo_row(s: &State, repo: &Repo) -> El {
+    let mut help = repo.path.clone();
+    let mut label = repo.name.clone();
+    let mut facts = Vec::new();
+    let mut ignores = false;
+    match &repo.status {
+        Ok(status) => {
+            let branch = status.branch.as_deref().unwrap_or("detached");
+            label.push_str(&format!("  ({branch})"));
+            if status.changed > 0 {
+                facts.push(status.changed.to_string());
             }
-            continue;
+            if let Some((ahead, behind)) = status.ahead_behind.filter(|ab| *ab != (0, 0)) {
+                facts.push(format!("{ahead} ahead, {behind} behind"));
+            }
+            ignores = status.has_ignored();
         }
-        if record.is_empty() || record.starts_with('#') || record.starts_with('!') {
-            continue;
+        Err(why) => {
+            facts.push("Not checked".to_owned());
+            help = format!("{help}\n{why}");
         }
-        let (change, path) = if let Some(rest) = record.strip_prefix("1 ") {
-            let mut parts = rest.splitn(8, ' ');
-            let xy = parts.next().unwrap_or("").to_owned();
-            let path = parts.nth(6).unwrap_or("").to_owned();
-            let code = xy.chars().next().unwrap_or('.');
-            let change = match code {
-                'U' => Change::Conflicted,
-                '.' => Change::Modified,
-                _ => Change::Modified,
-            };
-            (change, path)
-        } else if let Some(rest) = record.strip_prefix("2 ") {
-            let mut parts = rest.splitn(9, ' ');
-            let xy = parts.next().unwrap_or("").to_owned();
-            let path = parts.nth(7).unwrap_or("").to_owned();
-            let code = xy.chars().next().unwrap_or('.');
-            (
-                if code == 'U' {
-                    Change::Conflicted
-                } else {
-                    Change::Modified
-                },
-                path,
-            )
-        } else if let Some(rest) = record.strip_prefix("u ") {
-            let path = rest.splitn(10, ' ').nth(9).unwrap_or("").to_owned();
-            (Change::Conflicted, path)
-        } else if let Some(rest) = record.strip_prefix("? ") {
-            (Change::New, rest.to_owned())
-        } else {
-            continue;
-        };
-        let full = format!("{root}\\{}", path.replace('/', "\\")).to_lowercase();
-        files.insert(full, change);
-        changed += 1;
     }
-    Ok((files, changed))
+    let path = repo.path.clone();
+    let open = button(format!("git-repo-{path}"), &label)
+        .h(theme::ROW_H)
+        .px(theme::GAP_TIGHT)
+        .w(0.0)
+        .grow(1.0)
+        .justify_start()
+        .help(help)
+        .child(
+            text(label.clone())
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .truncate_middle()
+                .font(theme::LABEL)
+                .color(theme::text()),
+        )
+        .children(
+            facts
+                .into_iter()
+                .map(|f| text(f).font(theme::CAPTION).color(theme::text_dim())),
+        )
+        .on_press(move |s: &mut State| s.set_place(Place::Folder(path.clone())));
+    let shown = s.settings.show_ignored.contains(&repo.path);
+    let toggle = ignores.then(|| {
+        let path = repo.path.clone();
+        button(format!("git-ignored-{path}"), "Show ignored files")
+            .role("checkbox")
+            .checked(shown)
+            .h(theme::ROW_H)
+            .px(theme::GAP_TIGHT)
+            .help("Show ignored files")
+            .fill(if shown {
+                theme::selected()
+            } else {
+                rune::Color::TRANSPARENT
+            })
+            .child(text("Ignored").font(theme::CAPTION).color(if shown {
+                theme::text()
+            } else {
+                theme::text_dim()
+            }))
+            .on_press(move |s: &mut State| s.toggle_ignored(&path))
+    });
+    row().w_full().child(open).children(toggle)
 }
 
 pub fn sidebar(s: &State) -> Option<El> {
     if s.git.repos.is_empty() {
         return None;
     }
-    let rows: Vec<El> = s
-        .git
-        .repos
-        .iter()
-        .map(|repo| {
-            let mut label = format!("{}  ({})", repo.name, repo.branch);
-            if repo.checked && repo.changed > 0 {
-                label.push_str(&format!("  {}", repo.changed));
-            }
-            let path = repo.path.clone();
-            button(format!("git-repo-{}", repo.path), &label)
-                .h(theme::ROW_H)
-                .px(theme::GAP_TIGHT)
-                .w_full()
-                .font(theme::LABEL)
-                .color(theme::text())
-                .truncate_middle()
-                .help_when_truncated(repo.path.clone())
-                .on_press(move |s: &mut State| s.set_place(Place::Folder(path.clone())))
-        })
-        .collect();
+    let rows: Vec<El> = s.git.repos.iter().map(|repo| repo_row(s, repo)).collect();
     Some(
         col()
             .key("git-repos")
@@ -424,54 +529,138 @@ pub fn sidebar(s: &State) -> Option<El> {
 
 #[cfg(test)]
 mod tests {
+    use std::process::Command;
+
+    use notify::event::{CreateKind, DataChange};
+
     use super::*;
 
     #[test]
-    fn finds_repos_their_branch_and_changed_files() {
+    fn finds_repos_and_checks_them() {
         let base = std::env::temp_dir().join(format!("yoink-git-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         let repo = base.join("Proj");
         fs::create_dir_all(&repo).unwrap();
-        let run = |args: &[&str]| {
-            let out = Command::new("git")
-                .current_dir(&repo)
-                .args(args)
-                .output()
-                .unwrap();
-            assert!(
-                out.status.success(),
-                "{}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-        };
-        run(&["init", "-q", "-b", "main"]);
-        run(&["config", "user.email", "test@example.com"]);
-        run(&["config", "user.name", "Test"]);
-        fs::write(repo.join("a.txt"), "one").unwrap();
-        run(&["add", "a.txt"]);
-        run(&["commit", "-q", "-m", "first"]);
-        fs::write(repo.join("a.txt"), "two").unwrap();
+        let out = Command::new("git")
+            .current_dir(&repo)
+            .args(["init", "-q", "-b", "main"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
         fs::write(repo.join("new.txt"), "new").unwrap();
 
         let root = base.to_string_lossy().into_owned();
-        let repos = discover(&[root]);
+        let mut repos = discover(std::slice::from_ref(&root));
         assert_eq!(repos.len(), 1);
-        assert_eq!(repos[0].branch, "main");
-        let repos = add_status_with(repos, false);
-        assert!(repos[0].checked, "{:?}", repos[0].message);
-        assert_eq!(repos[0].changed, 2);
-        let a = repo
-            .join("a.txt")
-            .to_string_lossy()
-            .replace('/', "\\")
-            .to_lowercase();
-        let new = repo
-            .join("new.txt")
-            .to_string_lossy()
-            .replace('/', "\\")
-            .to_lowercase();
-        assert_eq!(repos[0].files.get(&a), Some(&Change::Modified));
-        assert_eq!(repos[0].files.get(&new), Some(&Change::New));
+        check(&mut repos, false, |_| true);
+        let status = repos[0].status.as_ref().unwrap();
+        assert_eq!(status.branch.as_deref(), Some("main"));
+        assert_eq!(status.mark(&repo.join("new.txt")), Some(Change::New));
+
+        let sub = repo.join("sub");
+        fs::create_dir_all(sub.join(".git")).unwrap();
+        let new = merge(&mut repos, &[root], &BTreeSet::from([sub.clone()]));
+        assert_eq!(new, [repo::prefix(&sub)]);
+        let owns = |path: &Path| owner(&repos, &fold(path)).map(|r| r.name.as_str());
+        assert_eq!(owns(&repo.join("new.txt")), Some("Proj"));
+        assert_eq!(owns(&sub.join("a.txt")), Some("sub"));
+        assert_eq!(owns(&sub), Some("Proj"));
+        assert_eq!(owns(&base.join("loose.txt")), None);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_library_folder_that_git_ignores_is_still_listed() {
+        let base = std::env::temp_dir().join(format!("yoink-git-root-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let ignored = base.join("target").join("a.png");
+        fs::create_dir_all(ignored.parent().unwrap()).unwrap();
+        fs::write(&ignored, "x").unwrap();
+        fs::write(base.join(".gitignore"), "target/\n").unwrap();
+        let out = Command::new("git")
+            .current_dir(&base)
+            .args(["init", "-q"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        for (root, hidden) in [(base.clone(), true), (base.join("target"), false)] {
+            let roots = vec![root.to_string_lossy().into_owned()];
+            let mut repos = discover(&roots);
+            check(&mut repos, false, |_| true);
+            let mut git = Git {
+                repos,
+                watching: Some((roots, Vec::new(), false)),
+                ..Git::default()
+            };
+            git.rehide(&[]);
+            assert_eq!(git.hidden.contains(&fold(&ignored)), hidden);
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn the_window_leaves_ignored_files_out_and_offers_downloads() {
+        use crate::tests::{click, runtime, settle, wait};
+        let listed = |s: &State, name: &str| s.hits.iter().any(|f| f.name() == name);
+
+        let base = std::env::temp_dir().join(format!("yoink-git-ui-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let proj = base.join("Proj");
+        fs::create_dir_all(proj.join("Saved")).unwrap();
+        let out = Command::new("git")
+            .current_dir(&proj)
+            .args(["init", "-q", "-b", "main"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        fs::write(proj.join(".gitignore"), "Saved/\n").unwrap();
+        fs::write(proj.join("Saved").join("old.png"), "x").unwrap();
+        fs::write(
+            proj.join("rock.fbx"),
+            "version https://git-lfs.github.com/spec/v1\noid sha256:abc\nsize 600000000\n",
+        )
+        .unwrap();
+
+        let mut state = State::default();
+        state.open(base.join("data"), Arc::new(|| {}));
+        let mut rt = runtime(state);
+        wait(&mut rt, "load", |s| s.loaded);
+        rt.update(|s, _| s.add_folders(vec![proj.clone()]));
+        wait(&mut rt, "check", |s| {
+            listed(s, "rock.fbx") && !s.git.repos.is_empty() && !listed(s, "old.png")
+        });
+        rt.click_by_role("checkbox", "Show ignored files");
+        wait(&mut rt, "ignored files", |s| listed(s, "old.png"));
+
+        click(&mut rt, "rock.fbx");
+        settle(&mut rt);
+        assert!(rt.find("download").is_some());
+        click(&mut rt, "old.png");
+        settle(&mut rt);
+        assert!(rt.find("download").is_none());
+        drop(rt);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_check_does_not_set_off_the_next() {
+        let written = EventKind::Modify(ModifyKind::Data(DataChange::Any));
+        let made = EventKind::Create(CreateKind::Any);
+        for path in [
+            "c:\\a\\.git\\index.lock",
+            "c:\\a\\.git\\objects\\ab\\cd",
+            "c:\\a\\.git\\lfs\\tmp\\x",
+            "c:\\a\\.git\\modules\\b\\lfs\\tmp",
+        ] {
+            assert!(noise(path, made), "{path}");
+        }
+        assert!(!noise("c:\\a\\.git", made));
+        for path in [
+            "c:\\a\\.git\\index",
+            "c:\\a\\cargo.lock",
+            "c:\\a\\objects\\x.png",
+        ] {
+            assert!(!noise(path, written), "{path}");
+        }
     }
 }

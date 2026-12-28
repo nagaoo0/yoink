@@ -493,3 +493,45 @@ fn the_index_reads_classes_and_keeps_them() {
     assert_eq!(kept, want);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn a_pack_without_a_content_folder_is_not_split() {
+    let root = std::env::temp_dir().join(format!("yoink-pack-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let paths = ["Pack\\Mats\\M_Stone.uasset", "Pack\\Meshes\\SM.uasset"]
+        .map(|p| format!("{}\\{p}", root.display()));
+    for path in &paths {
+        std::fs::create_dir_all(Path::new(path).parent().unwrap()).unwrap();
+    }
+    std::fs::write(&paths[0], "x").unwrap();
+    // needs /Game/Mats/M_Stone
+    std::fs::write(&paths[1], package(522, 1009, &png())).unwrap();
+    let files = paths.iter().map(|p| Arc::new(File::new(p.clone(), 1, 1)));
+    let root = root.display().to_string();
+    let library = Library::new(vec![root.clone()], files.collect());
+    let plan = |from: &[&str]| {
+        let moves: Vec<_> = from
+            .iter()
+            .map(|f| (format!("{root}\\{f}"), format!("{root}\\Sorted\\{f}")))
+            .collect();
+        crate::moves::plan(&library, &moves)
+    };
+    for alone in ["Pack\\Meshes", "Pack\\Mats"] {
+        let problems = plan(&[alone]).problems.join("; ");
+        assert!(problems.contains("move them together"), "{problems}");
+        assert!(problems.contains("SM.uasset") && problems.contains("M_Stone.uasset"));
+    }
+    assert!(plan(&["Pack\\Meshes", "Pack\\Mats"]).ready);
+    assert!(plan(&["Pack"]).ready);
+    // both move, but no longer to the same place
+    let apart = [("Meshes", "A"), ("Mats", "B")].map(|(from, to)| {
+        (
+            format!("{root}\\Pack\\{from}"),
+            format!("{root}\\{to}\\{from}"),
+        )
+    });
+    let problems = crate::moves::plan(&library, &apart).problems.join("; ");
+    assert!(problems.contains("folder that holds both"), "{problems}");
+    assert!(problems.contains("SM.uasset") && problems.contains("M_Stone.uasset"));
+    std::fs::remove_dir_all(root).unwrap();
+}

@@ -67,6 +67,11 @@ impl Selection {
         self.kinds[kind as usize]
     }
 
+    /// the selected files, in no order
+    pub fn iter(&self) -> impl Iterator<Item = &Arc<File>> {
+        self.files.iter().map(|f| &f.0)
+    }
+
     /// a few of the selected files, in path order
     pub fn sample(&self, n: usize) -> Vec<&Arc<File>> {
         let mut files: Vec<_> = self.files.iter().take(n).map(|f| &f.0).collect();

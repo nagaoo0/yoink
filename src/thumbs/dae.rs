@@ -361,10 +361,11 @@ impl<'a, 'i> Scene<'a, 'i> {
                     .chunks_exact(stride)
                     .map(|row| {
                         streams.map(|stream| match stream {
-                            Some((offset, first, length)) if row[offset] < length => {
-                                first + row[offset]
-                            }
-                            _ => NONE,
+                            Some((offset, first, length)) => row
+                                .get(offset)
+                                .filter(|&&i| i < length)
+                                .map_or(NONE, |&i| first + i),
+                            None => NONE,
                         })
                     })
                     .collect();
@@ -477,7 +478,7 @@ impl<'a, 'i> Scene<'a, 'i> {
         let path = percent_decode(text);
         let path = path.strip_prefix("file://").unwrap_or(&path);
         // "/C:/folder" is how a windows path looks in an address
-        let drive = path.len() > 2 && path.starts_with('/') && &path[2..3] == ":";
+        let drive = path.len() > 2 && path.starts_with('/') && path.as_bytes()[2] == b':';
         Some(path[usize::from(drive)..].to_string())
     }
 }
@@ -549,5 +550,31 @@ mod tests {
             indices.join(" ")
         );
         check("cube.dae", text.as_bytes());
+    }
+
+    #[test]
+    fn odd_texture_names_and_offsets_do_not_panic() {
+        // "/aé" has no character boundary at 3, and the uv offset is past any stride
+        let row = |i| format!("{i}{} ", " 0".repeat(31));
+        let text = format!(
+            r##"<COLLADA>
+            <library_images><image id="i"><init_from>/a&#233;.png</init_from></image></library_images>
+            <library_effects><effect id="e"><diffuse><texture texture="i"/></diffuse></effect></library_effects>
+            <library_materials><material id="m"><instance_effect url="#e"/></material></library_materials>
+            <library_geometries><geometry id="g"><mesh>
+              <source id="p"><float_array>0 0 0 1 0 0 0 1 0</float_array></source>
+              <triangles material="m"><input semantic="POSITION" source="#p" offset="0"/>
+                <input semantic="TEXCOORD" source="#p" offset="99"/>
+                <p>{}</p>
+              </triangles>
+            </mesh></geometry></library_geometries>
+        </COLLADA>"##,
+            [0, 1, 2].map(row).concat()
+        );
+        let path = std::env::temp_dir().join(format!("yoink-{}-odd.dae", std::process::id()));
+        std::fs::write(&path, text).unwrap();
+        let mesh = super::load(&path);
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(mesh.unwrap().triangles.len(), 1);
     }
 }
