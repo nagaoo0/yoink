@@ -6,6 +6,7 @@ use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read, Write};
+use std::mem::size_of;
 use std::net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -128,12 +129,7 @@ const CACHED: &[&str] = &["abc", "usd", "usda", "usdc", "usdz"];
 
 /// the command for an import of copies of the files. `before` and `after` are extra switches
 /// on either side of the script
-fn blender_command(
-    exe: &Path,
-    before: &[&str],
-    after: &[&str],
-    files: &[PathBuf],
-) -> Result<Command, String> {
+fn stage_blender_job(files: &[PathBuf]) -> Result<(PathBuf, PathBuf, PathBuf, PathBuf), String> {
     let (known, unknown): (Vec<PathBuf>, Vec<PathBuf>) = files
         .iter()
         .cloned()
@@ -157,6 +153,16 @@ fn blender_command(
     fs::write(&script, BLENDER_SCRIPT)
         .and_then(|()| fs::write(&job, json!(list).to_string()))
         .map_err(|e| format!("Cannot write to the temp folder: {e}"))?;
+    Ok((stage.root().to_path_buf(), folder, script, job))
+}
+
+fn blender_command(
+    exe: &Path,
+    before: &[&str],
+    after: &[&str],
+    files: &[PathBuf],
+) -> Result<Command, String> {
+    let (_, _, script, job) = stage_blender_job(files)?;
     let mut command = Command::new(exe);
     command
         .args(before)
@@ -169,7 +175,104 @@ fn blender_command(
     Ok(command)
 }
 
-/// opens the newest Blender with copies of the files in a new scene, textures packed into it.
+const BLENDER_BRIDGE: &str = include_str!("export_blender_bridge.py");
+
+/// true while any Blender window is open
+fn blender_running() -> bool {
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+    // SAFETY: the snapshot handle is closed below, the entry is plain data
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snapshot.is_null() || snapshot == -1isize as _ {
+            return false;
+        }
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+        let mut found = false;
+        if Process32FirstW(snapshot, &mut entry) != 0 {
+            loop {
+                let name = String::from_utf16_lossy(&entry.szExeFile);
+                let name = name.trim_end_matches('\0');
+                if name.eq_ignore_ascii_case("blender.exe") {
+                    found = true;
+                    break;
+                }
+                if Process32NextW(snapshot, &mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+        windows_sys::Win32::Foundation::CloseHandle(snapshot);
+        found
+    }
+}
+
+/// puts the small startup script where each installed Blender looks at start
+fn install_blender_bridge() {
+    let Some(appdata) = std::env::var_os("APPDATA") else {
+        return;
+    };
+    let root = PathBuf::from(appdata)
+        .join("Blender Foundation")
+        .join("Blender");
+    let Ok(versions) = fs::read_dir(&root) else {
+        return;
+    };
+    for version in versions.flatten() {
+        if !version.path().is_dir() {
+            continue;
+        }
+        let dir = version.path().join("scripts").join("startup");
+        if fs::create_dir_all(&dir).is_ok() {
+            let _ = fs::write(dir.join("yoink_bridge.py"), BLENDER_BRIDGE);
+        }
+    }
+}
+
+/// hands the import job to a Blender that is already open; false when none picked it up
+fn send_to_open_blender(job: &Path) -> bool {
+    let bridge = std::env::temp_dir().join("yoink-blender-bridge");
+    let id = format!("{:x}", unique());
+    let folder = bridge.join(&id);
+    let script = folder.join("import.py");
+    let job_copy = folder.join("job.json");
+    let request = folder.join("request.json");
+    let _ = fs::create_dir_all(&bridge);
+    let copied = fs::create_dir_all(&folder)
+        .and_then(|()| fs::copy(job, &job_copy).map(|_| ()))
+        .and_then(|()| fs::write(&script, BLENDER_SCRIPT));
+    if copied.is_err() {
+        let _ = fs::remove_dir_all(&folder);
+        return false;
+    }
+    let body = json!({
+        "script": script.to_string_lossy(),
+        "job": job_copy.to_string_lossy(),
+    });
+    if fs::write(&request, body.to_string()).is_err() {
+        let _ = fs::remove_dir_all(&folder);
+        return false;
+    }
+    let ack = folder.join("ack");
+    let started = Instant::now();
+    let mut accepted = false;
+    while started.elapsed() < Duration::from_secs(3) {
+        if ack.exists() {
+            accepted = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if !accepted {
+        let _ = fs::remove_dir_all(&folder);
+    }
+    accepted
+}
+
+/// imports copies into the Blender that is already open, or opens the newest one when none is.
 /// files it cannot take are listed by Blender itself
 pub fn send_to_blender(files: &[PathBuf]) -> Result<String, String> {
     let known = files
@@ -179,6 +282,24 @@ pub fn send_to_blender(files: &[PathBuf]) -> Result<String, String> {
     if known == 0 {
         return Err("Blender cannot import any of the selected files".into());
     }
+    let mut message = format!("{} sent to Blender", files_text(known));
+    if known < files.len() {
+        message += &format!(", {} not supported", files.len() - known);
+    }
+    if blender_running() {
+        let (stage_root, script, _, job) = stage_blender_job(files)?;
+        if send_to_open_blender(&job) {
+            let _ = fs::remove_dir_all(&stage_root);
+            let _ = fs::remove_dir_all(script.parent().unwrap_or(Path::new("")));
+            return Ok(message.replacen("sent to", "sent to the open", 1));
+        }
+        let _ = fs::remove_dir_all(&stage_root);
+        let _ = fs::remove_dir_all(script.parent().unwrap_or(Path::new("")));
+        return Err(
+            "Blender is open, but Yoink's bridge is not loaded in it yet. Restart Blender once (the bridge is now installed) and try again.".into(),
+        );
+    }
+    install_blender_bridge();
     let exe = blenders()
         .into_iter()
         .next()
@@ -190,10 +311,6 @@ pub fn send_to_blender(files: &[PathBuf]) -> Result<String, String> {
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| format!("Blender did not start: {e}"))?;
-    let mut message = format!("{} sent to Blender", files_text(known));
-    if known < files.len() {
-        message += &format!(", {} not supported", files.len() - known);
-    }
     Ok(message)
 }
 

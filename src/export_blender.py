@@ -170,7 +170,8 @@ def show(failed):
     if bpy.app.background:
         return
     YOINK_OT_failed.lines = lines
-    bpy.utils.register_class(YOINK_OT_failed)
+    if getattr(bpy.types, "YOINK_OT_failed", None) is None:
+        bpy.utils.register_class(YOINK_OT_failed)
 
     # the window is not ready while the startup script runs
     def popup():
