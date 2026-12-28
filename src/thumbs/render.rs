@@ -207,12 +207,10 @@ pub fn render_on(mesh: &Mesh, view: &View, width: u32, height: u32, threads: usi
         for triangle in &mesh.triangles {
             let c = triangle.positions.map(|i| points[i as usize]);
             if c.iter().all(|p| p[2] > 0.0) {
+                // the points are in the super-sampled space, the picture is not
+                let px = |p: [f32; 3]| [p[0] / samples as f32, p[1] / samples as f32];
                 for k in 0..3 {
-                    line(
-                        [c[k][0], c[k][1]],
-                        [c[(k + 1) % 3][0], c[(k + 1) % 3][1]],
-                        [230, 230, 230, 255],
-                    );
+                    line(px(c[k]), px(c[(k + 1) % 3]), [230, 230, 230, 255]);
                 }
             }
         }

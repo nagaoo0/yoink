@@ -626,57 +626,60 @@ fn model(s: &State, p: &Previews, file: &Arc<File>, large: bool) -> El {
     }
     if mine && status.state == viewer::State::Ready {
         let mut bar = row().gap(theme::GAP_TIGHT);
+        let chip_button = |key: &str, label: &str, on: bool| {
+            button(key, label)
+                .h(theme::CHIP_H)
+                .px(theme::CHIP_PAD)
+                .fill(if on {
+                    theme::line_strong()
+                } else {
+                    theme::control()
+                })
+                .child(
+                    text(label.to_owned())
+                        .font(theme::LABEL)
+                        .color(theme::text()),
+                )
+        };
         for (mode, key, label) in [
             (0u8, "view-textured", "Textured"),
             (1, "view-clay", "Clay"),
             (2, "view-uv", "UV"),
             (3, "view-wire", "Wireframe"),
         ] {
-            let mut b = button(key, label).h(theme::CHIP_H).px(theme::CHIP_PAD);
-            if p.mode == mode {
-                b = b.fill(theme::text());
-            }
-            bar = bar.child(b.on_press(move |s: &mut State| {
+            let on = p.mode == mode;
+            bar = bar.child(chip_button(key, label, on).on_press(move |s: &mut State| {
                 if let Some(p) = &mut s.previews {
                     p.set_mode(mode);
                 }
             }));
         }
-        let mut g = button("view-grid", "Grid")
-            .h(theme::CHIP_H)
-            .px(theme::CHIP_PAD);
-        if p.grid {
-            g = g.fill(theme::text());
-        }
-        bar = bar.child(g.on_press(|s: &mut State| {
-            if let Some(p) = &mut s.previews {
-                p.toggle_grid();
-            }
-        }));
-        let mut st = button("view-stats", "Stats")
-            .h(theme::CHIP_H)
-            .px(theme::CHIP_PAD);
-        if p.stats {
-            st = st.fill(theme::text());
-        }
+        bar = bar.child(
+            chip_button("view-grid", "Grid", p.grid).on_press(|s: &mut State| {
+                if let Some(p) = &mut s.previews {
+                    p.toggle_grid();
+                }
+            }),
+        );
         let file = file.clone();
         bar = bar
-            .child(st.on_press(|s: &mut State| {
-                if let Some(p) = &mut s.previews {
-                    p.toggle_stats();
-                }
-            }))
             .child(
-                button("view-screenshot", "Screenshot")
-                    .h(theme::CHIP_H)
-                    .px(theme::CHIP_PAD)
-                    .on_press(move |s: &mut State| {
+                chip_button("view-stats", "Stats", p.stats).on_press(|s: &mut State| {
+                    if let Some(p) = &mut s.previews {
+                        p.toggle_stats();
+                    }
+                }),
+            )
+            .child(
+                chip_button("view-screenshot", "Screenshot", false).on_press(
+                    move |s: &mut State| {
                         let Some(p) = s.previews.as_ref() else { return };
                         match p.save_screenshot(s.data_dir.as_deref(), &file) {
                             Ok(path) => s.error = Some(format!("Screenshot saved to {path}")),
                             Err(e) => s.error = Some(e),
                         }
-                    }),
+                    },
+                ),
             );
         view = view.child(
             row()
