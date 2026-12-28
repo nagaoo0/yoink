@@ -191,7 +191,8 @@ pub fn overlay(s: &State) -> Option<El> {
         if folder {
             let (count, size, newest) = yoink::moves::folder_total(&s.lib, &q.path);
             changed = size != q.size || newest != q.modified;
-            about = format!("Folder, {count} files · {about}");
+            let files = if count == 1 { "file" } else { "files" };
+            about = format!("Folder, {count} {files} · {about}");
             // the picture of its first file stands for the folder
             let inside = format!("{}\\", q.path);
             let first = s.lib.files.partition_point(|f| f.path < inside);
@@ -248,6 +249,15 @@ pub fn overlay(s: &State) -> Option<El> {
         if folder {
             details = details.child(
                 text("Delete recycles everything in this folder, including files Yoink doesn't list.")
+                    .w_full()
+                    .font(theme::CAPTION)
+                    .color(theme::text())
+                    .wrap(),
+            );
+        }
+        if let Some(note) = s.git.delete_note(&q.path, folder) {
+            details = details.child(
+                text(note)
                     .w_full()
                     .font(theme::CAPTION)
                     .color(theme::text())

@@ -212,6 +212,37 @@ impl Git {
         self.info(path).and_then(|(_, change)| change)
     }
 
+    /// whether git lists something new or changed in a folder, also in repos inside it
+    fn changes_in(&self, folder: &str) -> bool {
+        let around = self.info(folder).map(|(repo, _)| repo);
+        let below = repo::prefix(Path::new(folder));
+        let inside = self.repos.iter().filter(|r| r.prefix.starts_with(&below));
+        around
+            .into_iter()
+            .chain(inside)
+            .filter_map(|r| r.status.as_ref().ok())
+            .any(|s| s.marks_in(Path::new(folder)))
+    }
+
+    /// what to know before deleting a file or folder, from the last check
+    pub fn delete_note(&self, path: &str, folder: bool) -> Option<&'static str> {
+        let status = self
+            .info(path)
+            .and_then(|(repo, _)| repo.status.as_ref().ok());
+        if status.is_some_and(|s| s.is_ignored(Path::new(path))) {
+            return Some("Git ignores this and has no copy of it.");
+        }
+        if folder {
+            let changes = self.changes_in(path);
+            return changes.then_some("Holds files that are new or changed in git.");
+        }
+        Some(match self.change_for(path)? {
+            Change::New => "Git has no committed copy of this file.",
+            Change::Modified => "Has changes that are not committed to git.",
+            Change::Conflicted => "Has a merge conflict in git.",
+        })
+    }
+
     /// the repo a path is in, and what git says about the file
     pub fn info(&self, path: &str) -> Option<(&Repo, Option<Change>)> {
         let lower = fold(Path::new(path));
@@ -566,6 +597,40 @@ mod tests {
         assert_eq!(owns(&sub.join("a.txt")), Some("sub"));
         assert_eq!(owns(&sub), Some("Proj"));
         assert_eq!(owns(&base.join("loose.txt")), None);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn notes_before_deleting_look_into_repos_below() {
+        let base = std::env::temp_dir().join(format!("yoink-git-note-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        for name in ["Clean", "Dirty"] {
+            fs::create_dir_all(base.join(name)).unwrap();
+            let out = Command::new("git")
+                .current_dir(base.join(name))
+                .args(["init", "-q"])
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        }
+        let new = base.join("Dirty").join("a.png");
+        fs::write(&new, "x").unwrap();
+        let ignored = base.join("Clean").join(".git").join("info").join("exclude");
+        fs::write(&ignored, "old.png\n").unwrap();
+        let old = base.join("Clean").join("old.png");
+        fs::write(&old, "x").unwrap();
+        let mut repos = discover(&[base.to_string_lossy().into_owned()]);
+        check(&mut repos, false, |_| true);
+        let git = Git {
+            repos,
+            ..Git::default()
+        };
+        let note = |path: &Path, folder| git.delete_note(&path.to_string_lossy(), folder);
+        assert!(note(&new, false).unwrap().contains("no committed copy"));
+        assert!(note(&old, false).unwrap().contains("ignores"));
+        assert!(note(&base.join("Dirty"), true).is_some());
+        assert!(note(&base, true).is_some());
+        assert!(note(&base.join("Clean"), true).is_none());
         let _ = fs::remove_dir_all(&base);
     }
 

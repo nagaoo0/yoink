@@ -2,13 +2,16 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Once};
+use std::time::Duration;
 use std::{env, fs, process};
 
 use yoink::lfs::stand_in;
 use yoink::repo::{
-    Change, Hidden, Problem, download, download_all, fold, is_repo, not_lfs, prefix, repo_above,
-    status,
+    Change, Hidden, Problem, download, download_all, fold, is_repo, move_warnings, not_lfs, prefix,
+    repo_above, status,
 };
+
+const LIMIT: Duration = Duration::from_secs(20);
 
 /// a throwaway folder
 struct Temp(PathBuf);
@@ -495,4 +498,107 @@ fn a_download_runs_no_hook_of_the_repo() {
     // the hook does work, so the check above means something
     git(&clone, &["update-index", "--force-remove", "a.png"]);
     assert!(ran.exists());
+}
+
+#[test]
+fn finds_marks_in_a_folder() {
+    let repo = repo();
+    write(&repo, "a/kept.txt", "a");
+    write(&repo, "b/edited.txt", "b");
+    write(&repo, "b2/kept.txt", "b");
+    commit(&repo);
+    write(&repo, "b/edited.txt", "changed");
+    write(&repo, "new/deep/c.txt", "c");
+    let status = status(&repo, false).unwrap();
+    for (folder, marked) in [
+        ("", true),
+        ("a", false),
+        ("b", true),
+        ("B", true),
+        ("b2", false),
+        ("new", true),
+        // inside a folder that is new as a whole
+        ("new/deep", true),
+    ] {
+        assert_eq!(status.marks_in(&repo.join(folder)), marked, "{folder}");
+    }
+    assert!(status.marks_in(repo.parent().unwrap()));
+}
+
+#[test]
+fn warns_about_moves_across_repos_and_out_of_lfs() {
+    let root = temp();
+    for name in ["one", "two"] {
+        git(&root, &["init", "-q", name]);
+    }
+    write(&root, "one/.gitattributes", "tex/*.png filter=lfs\n");
+    write(&root, "two/.gitattributes", "*.png filter=lfs\n");
+    let warned = |from: &str, to: &str| {
+        let moves = [(root.join(from), root.join(to))];
+        move_warnings(&moves, &moves, LIMIT)
+    };
+    assert!(warned("loose/a.png", "other/a.png").is_empty());
+    assert!(warned("one/tex/a.png", "one/tex/b.png").is_empty());
+    let lost = "1 of 1 checked files lose their Git LFS rule in one";
+    assert!(warned("one/tex/a.png", "one/b.png")[0].starts_with(lost));
+    assert!(warned("one/tex/a.png", "a.png")[0].contains("out of the git repo one"));
+    assert!(warned("a.png", "two/new folder/a.png")[0].contains("into the git repo two"));
+    let across = warned("one/tex/a.png", "two/a.png");
+    assert_eq!(across.len(), 1, "{across:?}");
+    assert!(across[0].contains("from the git repo one to two"));
+
+    // a whole repo takes its rules along
+    let folder = [(root.join("one"), root.join("sub/one"))];
+    let file = [(root.join("one/tex/a.png"), root.join("sub/one/tex/a.png"))];
+    assert!(move_warnings(&folder, &file, LIMIT).is_empty());
+    let into = [(root.join("one"), root.join("two/one"))];
+    let file = [(root.join("one/tex/a.png"), root.join("two/one/tex/a.png"))];
+    assert_eq!(move_warnings(&into, &file, LIMIT).len(), 1);
+
+    // and so does a folder with rules of its own
+    write(&root, "one/set/.gitattributes", "*.fbx filter=lfs\n");
+    let folder = [(root.join("one/set"), root.join("one/new"))];
+    let file = [(root.join("one/set/a.fbx"), root.join("one/new/a.fbx"))];
+    assert!(move_warnings(&folder, &file, LIMIT).is_empty());
+}
+
+#[test]
+fn looking_up_rules_never_goes_online() {
+    let root = temp();
+    git(&root, &["init", "-q", "server"]);
+    let server = root.join("server");
+    git(&server, &["config", "uploadpack.allowFilter", "true"]);
+    write(&server, ".gitattributes", "*.png filter=lfs\n");
+    commit(&server);
+    // a clone that would fetch the rules when it needs them
+    let url = format!("file://{}", server.display());
+    let filter = ["clone", "-q", "--no-checkout", "--filter=blob:none"];
+    git(&root, &[&filter[..], &[url.as_str(), "partial"]].concat());
+    let partial = root.join("partial");
+    git(&partial, &["read-tree", "HEAD"]);
+    let missing = || {
+        let list = ["rev-list", "--objects", "--missing=print", "HEAD"];
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&partial)
+            .args(list)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).contains('?')
+    };
+    assert!(missing());
+    // some versions of git give up here, others go on without the rules
+    let _ = not_lfs(&partial, &[partial.join("a.png")]);
+    assert!(missing());
+}
+
+#[test]
+fn many_complaints_do_not_hold_git_up() {
+    let root = temp();
+    git(&root, &["init", "-q"]);
+    // git complains about each of these
+    let rules = "!bad.png text\n".repeat(3000) + "*.png filter=lfs\n";
+    write(&root, ".gitattributes", &rules);
+    let file = root.join("a.png");
+    assert_eq!(not_lfs(&root, &[file]), Ok(vec![]));
 }

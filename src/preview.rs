@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use rune::{
     Drag, El, ImageFilter, Key, KeyEvent, Mods, Phase, Pixels, PointerButton, SurfaceFit, Tx,
-    Waker, WheelEvent, col, el, icon, row, text,
+    Waker, WheelEvent, col, el, icon, row, spacer, text,
 };
 use rune_kit::glyphs::CLOSE;
 use yoink::library::File;
@@ -491,7 +491,6 @@ pub fn inline(s: &State, file: &Arc<File>) -> El {
 fn pill(words: String) -> El {
     text(words)
         .max_w_full()
-        .truncate_middle()
         .px(theme::GAP)
         .radius(theme::RADIUS)
         .fill(theme::control())
@@ -622,14 +621,28 @@ fn model(s: &State, p: &Previews, file: &Arc<File>, large: bool) -> El {
         _ => p.said.clone(),
     };
     if let Some(note) = note {
-        view = view.child(along_bottom(pill(note)).key(if large { "note" } else { "small-note" }));
+        view = view.child(along_bottom(pill(note).truncate_middle()).key(if large {
+            "note"
+        } else {
+            "small-note"
+        }));
     } else if !large {
         view = view.child(along_bottom(
             pill("Drag to turn".into()).group_opacity(0.0, 1.0),
         ));
     }
+    let mut bar = row().gap(theme::GAP_TIGHT).flex_wrap();
+    if !large {
+        let file = file.clone();
+        bar = bar.child(
+            filled_button("open-large", "Full screen")
+                .h(theme::CHIP_H)
+                .on_press(move |s: &mut State| {
+                    open(s, file.clone());
+                }),
+        );
+    }
     if mine && status.state == viewer::State::Ready {
-        let mut bar = row().gap(theme::GAP_TIGHT);
         let chip_button = |key: &str, label: &str, on: bool| {
             button(key, label)
                 .h(theme::CHIP_H)
@@ -686,18 +699,14 @@ fn model(s: &State, p: &Previews, file: &Arc<File>, large: bool) -> El {
                     },
                 ),
             );
-        view = view.child(
-            row()
-                .pin(Some(theme::GAP), Some(theme::GAP), None, None)
-                .child(bar),
-        );
         if p.stats {
             let words: String = status
                 .stats
                 .iter()
-                .map(|(name, value)| format!("{value} {name}"))
+                // lines break only after a dot
+                .map(|(name, value)| format!("{value}\u{a0}{name}"))
                 .collect::<Vec<_>>()
-                .join("  ·  ");
+                .join("\u{a0}\u{a0}·  ");
             if !words.is_empty() {
                 // above the words along the lower edge
                 let up = if p.said.is_some() {
@@ -708,25 +717,14 @@ fn model(s: &State, p: &Previews, file: &Arc<File>, large: bool) -> El {
                 view = view.child(
                     row()
                         .key("stats")
-                        .pin(None, None, Some(theme::GAP), Some(up))
-                        .child(pill(words)),
+                        .pin(Some(theme::GAP), None, Some(theme::GAP), Some(up))
+                        .child(spacer())
+                        .child(pill(words).wrap()),
                 );
             }
         }
     }
-    if !large {
-        let file = file.clone();
-        view = view.child(
-            row()
-                .pin(None, Some(theme::GAP), Some(theme::GAP), None)
-                .child(filled_button("open-large", "Full screen").on_press(
-                    move |s: &mut State| {
-                        open(s, file.clone());
-                    },
-                )),
-        );
-    }
-    view
+    view.child(bar.pin(Some(theme::GAP), Some(theme::GAP), Some(theme::GAP), None))
 }
 
 fn time(d: Duration) -> String {
@@ -940,7 +938,7 @@ fn picture(s: &State, p: &Previews, file: &Arc<File>) -> El {
                 _ => "Loading".into(),
             };
             stage = stage.child(thumb(s, file));
-            stage.child(along_bottom(pill(why)))
+            stage.child(along_bottom(pill(why).truncate_middle()))
         }
     }
 }

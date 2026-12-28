@@ -5,7 +5,8 @@ use std::fs;
 use std::io::Write;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
+use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -15,6 +16,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 
 use crate::library::{File, Library, prefix};
 use crate::links;
+use crate::repo;
 use crate::unreal::{self, is_package};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -33,7 +35,7 @@ pub struct Plan {
     pub problems: Vec<String>,
     pub clashes: Vec<String>,
     pub lost_textures: Vec<String>,
-    /// what could not be checked
+    /// what could not be checked, and what the moves mean for git
     pub warnings: Vec<String>,
 }
 
@@ -593,11 +595,13 @@ fn finish(
         .dedup_by(|a, b| a.from.eq_ignore_ascii_case(&b.from) && a.to.eq_ignore_ascii_case(&b.to));
 
     let map = Moved::new(&entries);
-    let moving = library
+    let mut moved = library
         .files
         .iter()
-        .filter(|f| map.get(&f.path).is_some())
-        .count();
+        .filter_map(|f| Some((PathBuf::from(&f.path), PathBuf::from(map.get(&f.path)?))));
+    // enough to tell whether git lfs rules get lost
+    let some: Vec<repo::Move> = moved.by_ref().take(200).collect();
+    let moving = some.len() + moved.count();
     let mut lost = Vec::new();
     let mut check = Check::new();
     if problems.is_empty() {
@@ -607,6 +611,10 @@ fn finish(
         if problems.is_empty() {
             lost = lost_textures(library, &map, &near, &mut check);
         }
+    }
+    let mut warnings: Vec<String> = check.warning().into_iter().collect();
+    if problems.is_empty() {
+        warnings.extend(git_warnings(&entries, some));
     }
     let code = code_of(&entries);
     Plan {
@@ -618,8 +626,24 @@ fn finish(
         problems,
         clashes,
         lost_textures: lost,
-        warnings: check.warning().into_iter().collect(),
+        warnings,
     }
+}
+
+/// how long a plan waits for git
+const GIT_TIME: Duration = Duration::from_secs(3);
+
+/// what the moves mean for the git repos around them
+fn git_warnings(entries: &[Entry], files: Vec<repo::Move>) -> Vec<String> {
+    let moves: Vec<repo::Move> = entries
+        .iter()
+        .map(|e| (e.from.clone().into(), e.to.clone().into()))
+        .collect();
+    let (tx, rx) = mpsc::channel();
+    // on a thread of its own, a slow drive can hang even without git
+    thread::spawn(move || tx.send(repo::move_warnings(&moves, &files, GIT_TIME)));
+    rx.recv_timeout(GIT_TIME + Duration::from_secs(1))
+        .unwrap_or_else(|_| vec!["git could not be checked in time".into()])
 }
 
 /// lowercase names a stored path can use for these files; packages go without extension

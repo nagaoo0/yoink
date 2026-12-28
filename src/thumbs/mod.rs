@@ -1,6 +1,6 @@
 //! thumbnails: the queue, the threads that work it and the pictures held for the window
 
-mod audio;
+pub mod audio;
 mod bgeo;
 mod blend;
 pub mod blender;

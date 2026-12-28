@@ -1,15 +1,19 @@
 //! what git knows about files, asked of the installed git program
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
 use std::path::{MAIN_SEPARATOR, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use crate::lfs::stand_in;
 
 /// longest include list per call, far below the 32k command line limit on windows
 const LIST_MAX: usize = 8000;
+/// how long a look at the lfs rules may take after a copy
+const RULES_TIME: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Change {
@@ -36,6 +40,15 @@ pub enum Problem {
     Failed(String),
 }
 
+impl From<std::io::Error> for Problem {
+    fn from(e: std::io::Error) -> Problem {
+        match e.kind() {
+            ErrorKind::NotFound => Problem::NotInstalled,
+            _ => Problem::Failed(e.to_string()),
+        }
+    }
+}
+
 impl std::fmt::Display for Problem {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         match self {
@@ -55,7 +68,8 @@ pub struct Status {
     pub changed: usize,
     /// lowercase with backslashes, like the paths below
     root: String,
-    marks: HashMap<String, Change>,
+    /// sorted, so that what is inside a folder sits together
+    marks: BTreeMap<String, Change>,
     ignored: HashSet<String>,
 }
 
@@ -75,6 +89,16 @@ impl Status {
                     .get(full.strip_prefix(&self.root)?.trim_end_matches('\\'))
             });
         found.copied()
+    }
+
+    /// true when something in a folder is new or changed
+    pub fn marks_in(&self, folder: &Path) -> bool {
+        let folder = prefix(folder);
+        // the whole repo when the folder is at or above its root
+        let inside = folder.strip_prefix(&self.root).unwrap_or_default();
+        let next = self.marks.range(inside.to_owned()..).next();
+        next.is_some_and(|(path, _)| path.starts_with(inside))
+            || self.mark(folder.as_ref()).is_some()
     }
 
     /// true when the path or a folder above it is ignored
@@ -150,9 +174,6 @@ pub fn status(repo: &Path, allow_custom: bool) -> Result<Status, Problem> {
         check_trust(repo, names_program)?;
     }
     let text = run(git(repo)
-        // a partial clone must not go online for this, older versions only know the second
-        .env("GIT_NO_LAZY_FETCH", "1")
-        .env("GIT_ALLOW_PROTOCOL", "none")
         .args(["status", "--porcelain=v2", "--branch", "--ignored"])
         .args(["--ignore-submodules=all", "-z"]))?;
     Ok(parse(repo, &text))
@@ -208,18 +229,124 @@ fn is_pointer(file: &Path) -> bool {
 
 /// those of these files in the repo that no git lfs rule covers
 pub fn not_lfs(repo: &Path, files: &[PathBuf]) -> Result<Vec<PathBuf>, Problem> {
-    let text = run(git(repo)
-        .args(["check-attr", "-z", "filter", "--"])
-        .args(files))?;
-    // path, attribute, value
-    let fields: Vec<&str> = text.split('\0').collect();
-    Ok(fields
-        .as_chunks::<3>()
-        .0
-        .iter()
-        .filter(|c| c[2] != "lfs")
-        .map(|c| PathBuf::from(c[0]))
-        .collect())
+    let covered = lfs_rules(repo, files, Instant::now() + RULES_TIME)?;
+    let bare = files.iter().zip(covered).filter(|(_, lfs)| !lfs);
+    Ok(bare.map(|(file, _)| file.clone()).collect())
+}
+
+/// for each path in the repo whether a git lfs rule covers it, the files need not exist
+fn lfs_rules(repo: &Path, files: &[PathBuf], until: Instant) -> Result<Vec<bool>, Problem> {
+    let mut covered = Vec::new();
+    // in parts, for the command line limit on windows
+    for files in files.chunks(50) {
+        let inside = files.iter().map(|f| f.strip_prefix(repo).unwrap_or(f));
+        let mut command = git(repo);
+        command
+            .args(["check-attr", "-z", "filter", "--"])
+            .args(inside);
+        let text = run_until(&mut command, until)?;
+        // path, attribute, value
+        let fields: Vec<&str> = text.split('\0').collect();
+        covered.extend(fields.as_chunks::<3>().0.iter().map(|c| c[2] == "lfs"));
+    }
+    Ok(covered)
+}
+
+/// the nearest repo around the folder of each path, asking the disk once per folder
+#[derive(Default)]
+struct Nearest(HashMap<PathBuf, Option<PathBuf>>);
+
+impl Nearest {
+    fn get(&mut self, path: &Path) -> Option<PathBuf> {
+        let dir = path.parent()?;
+        let known = self.0.entry(dir.to_owned());
+        known.or_insert_with(|| repo_above(dir)).clone()
+    }
+}
+
+/// a path and where it goes
+pub type Move = (PathBuf, PathBuf);
+
+/// what these moves of files or folders mean for git. `files` are the single files they move,
+/// their lfs rules are looked up until the time is over
+pub fn move_warnings(moves: &[Move], files: &[Move], limit: Duration) -> Vec<String> {
+    let until = Instant::now() + limit;
+    let mut nearest = Nearest::default();
+    let mut across: BTreeMap<_, usize> = BTreeMap::new();
+    for (from, to) in moves {
+        let repos = (nearest.get(from), nearest.get(to));
+        if repos.0 != repos.1 {
+            *across.entry(repos).or_default() += 1;
+        }
+    }
+    let mut warnings: Vec<String> = across
+        .into_iter()
+        .map(|((old, new), n)| {
+            let moves = if n == 1 {
+                "1 move goes".to_owned()
+            } else {
+                format!("{n} moves go")
+            };
+            match (old, new) {
+                (Some(old), Some(new)) => format!(
+                    "{moves} from the git repo {} to {}, the history stays behind",
+                    name(&old),
+                    name(&new)
+                ),
+                (Some(old), None) => format!(
+                    "{moves} out of the git repo {}, which will list the files as deleted",
+                    name(&old)
+                ),
+                (_, new) => format!(
+                    "{moves} into the git repo {}, which will list the files as new",
+                    new.as_deref().map(name).unwrap_or_default()
+                ),
+            }
+        })
+        .collect();
+
+    let mut within: BTreeMap<_, (Vec<PathBuf>, Vec<PathBuf>)> = BTreeMap::new();
+    for (from, to) in files {
+        let (Some(old), Some(new)) = (nearest.get(from), nearest.get(to)) else {
+            continue;
+        };
+        // a folder that moves takes the repo or the rules inside it along
+        let moved = moves.iter().find(|(moved, _)| from.starts_with(moved));
+        let brings_rules = moved.is_some_and(|(moved, _)| {
+            let folders = from.ancestors().skip(1);
+            folders
+                .take_while(|dir| dir.starts_with(moved))
+                .any(|dir| is_repo(dir) || dir.join(".gitattributes").exists())
+        });
+        if !brings_rules {
+            let (before, after) = within.entry((old, new)).or_default();
+            before.push(from.clone());
+            after.push(to.clone());
+        }
+    }
+    for ((old, new), (from, to)) in within {
+        let rules = lfs_rules(&old, &from, until)
+            .and_then(|before| Ok((before, lfs_rules(&new, &to, until)?)));
+        match rules {
+            Ok((before, after)) => {
+                let lost = before.iter().zip(after).filter(|(b, a)| **b && !a).count();
+                if lost > 0 {
+                    warnings.push(format!(
+                        "{lost} of {} checked files lose their Git LFS rule in {}, so git would store them whole",
+                        from.len(),
+                        name(&new)
+                    ));
+                }
+            }
+            Err(e) => warnings.push(format!("the Git LFS rules could not be checked: {e}")),
+        }
+    }
+    warnings
+}
+
+fn name(repo: &Path) -> String {
+    let name = repo.file_name().unwrap_or(repo.as_os_str());
+    name.to_string_lossy().into_owned()
 }
 
 /// an include pattern that matches one file, anchored at the repo root
@@ -250,23 +377,75 @@ fn git(repo: &Path) -> Command {
         // git lfs pull would run the hooks a repo brings along
         .args(["-c", "core.hooksPath=/dev/null"])
         .env("GIT_TERMINAL_PROMPT", "0")
+        // a partial clone would fetch what it lacks, with a program the repo can name.
+        // older versions only know the second. git lfs has its own ways to download
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_ALLOW_PROTOCOL", "none")
         .stdin(Stdio::null());
-    // no console window flashing up
     #[cfg(windows)]
-    std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
+    no_window(&mut command);
     command
 }
 
+/// no console window flashing up
+#[cfg(windows)]
+fn no_window(command: &mut Command) {
+    std::os::windows::process::CommandExt::creation_flags(command, 0x0800_0000);
+}
+
 fn run(command: &mut Command) -> Result<String, Problem> {
-    let output = command.output().map_err(|e| match e.kind() {
-        ErrorKind::NotFound => Problem::NotInstalled,
-        _ => Problem::Failed(e.to_string()),
-    })?;
+    let output = command.output()?;
     if !output.status.success() {
         let message = String::from_utf8_lossy(&output.stderr);
         return Err(Problem::Failed(message.trim().to_owned()));
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// the same, but stops the program when the time is up
+fn run_until(command: &mut Command, until: Instant) -> Result<String, Problem> {
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    // read both meanwhile, a full pipe would hold the program up
+    let out = read_all(child.stdout.take().unwrap());
+    let errors = read_all(child.stderr.take().unwrap());
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() >= until {
+            stop(&mut child);
+            return Err(Problem::Failed("git took too long".to_owned()));
+        }
+        thread::sleep(Duration::from_millis(5));
+    };
+    if !status.success() {
+        return Err(Problem::Failed(errors.join().unwrap()?.trim().to_owned()));
+    }
+    Ok(out.join().unwrap()?)
+}
+
+fn read_all(mut pipe: impl Read + Send + 'static) -> JoinHandle<std::io::Result<String>> {
+    thread::spawn(move || {
+        let mut bytes = Vec::new();
+        pipe.read_to_end(&mut bytes)?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    })
+}
+
+fn stop(child: &mut Child) {
+    // git.exe on the path only starts the real one, so end what it started too
+    #[cfg(windows)]
+    {
+        let mut kill = Command::new("taskkill");
+        kill.args(["/T", "/F", "/PID", &child.id().to_string()]);
+        no_window(&mut kill);
+        let _ = kill.output();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// reads the repo's config, which runs nothing, and refuses one that names programs
@@ -330,7 +509,7 @@ fn parse(repo: &Path, text: &str) -> Status {
         ahead_behind: None,
         changed: 0,
         root: prefix(repo),
-        marks: HashMap::new(),
+        marks: BTreeMap::new(),
         ignored: HashSet::new(),
     };
     let mut records = text.split('\0');
@@ -381,4 +560,28 @@ fn parse(repo: &Path, text: &str) -> Status {
         status.marks.insert(fold(Path::new(path)), mark);
     }
     status
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use std::{env, fs, process};
+
+    #[test]
+    fn a_program_that_takes_too_long_is_stopped_with_what_it_started() {
+        let root = env::temp_dir().join(format!("yoink-stop-{}", process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let mut slow = Command::new("cmd");
+        slow.args(["/C", "ping", "-n", "60", "127.0.0.1"])
+            .current_dir(&root);
+        let until = Instant::now() + Duration::from_secs(2);
+        let stopped = Problem::Failed("git took too long".to_owned());
+        assert_eq!(run_until(&mut slow, until), Err(stopped));
+        // windows keeps the folder while a program still runs in it
+        let gone = (0..50).any(|_| {
+            thread::sleep(Duration::from_millis(200));
+            fs::remove_dir_all(&root).is_ok()
+        });
+        assert!(gone);
+    }
 }

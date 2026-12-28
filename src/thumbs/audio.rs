@@ -37,6 +37,7 @@ struct Audio {
     track: u32,
     /// length in the track's time units, and in seconds
     length: Option<(u64, u64)>,
+    rate: Option<u32>,
     samples: Vec<f32>,
 }
 
@@ -61,6 +62,24 @@ pub fn thumbnail(path: &Path) -> Result<RgbaImage, String> {
         return Err("no sound in the file".into());
     }
     Ok(draw(&heights(&levels)))
+}
+
+/// the whole file as rate, channels and samples, without the packets that are damaged
+pub fn samples(path: &Path, most: usize) -> Result<(u32, u16, Vec<f32>), String> {
+    let mut audio = open(path)?;
+    let rate = audio.rate.ok_or("no sound in the file")?;
+    let (mut all, mut channels) = (Vec::new(), 0);
+    while let Some(n) = audio.decode() {
+        if channels != 0 && channels != n {
+            return Err("the channel count changes halfway".into());
+        }
+        channels = n;
+        if all.len() + audio.samples.len() > most {
+            return Err("too long to play".into());
+        }
+        all.extend_from_slice(&audio.samples);
+    }
+    Ok((rate, channels as u16, all))
 }
 
 fn open(path: &Path) -> Result<Audio, String> {
@@ -105,6 +124,7 @@ fn open(path: &Path) -> Result<Audio, String> {
         track: track.id,
         decoder,
         length,
+        rate: params.sample_rate,
         format,
         samples: Vec::new(),
     })

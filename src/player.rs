@@ -8,11 +8,14 @@ use std::time::Duration;
 
 use rune::{AudioClip, AudioClipError, AudioClipPlayer, AudioOutputError, AudioOutputState, Waker};
 
+use crate::thumbs::audio;
+
 // how often the ui is woken while playing, to move the play head.
 // windows rounds this up to 31 ms
 const TICK: Duration = Duration::from_millis(30);
 // rune holds the whole decoded file, up to 256 MiB of samples. do not even read what cannot fit
 const MAX_FILE: u64 = 512 * 1024 * 1024;
+const MAX_SAMPLES: usize = 64 * 1024 * 1024;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum State {
@@ -250,9 +253,15 @@ fn load(path: &Path, open: Open) -> Result<AudioClipPlayer, String> {
     if size > MAX_FILE {
         return Err("too long to play".into());
     }
-    let clip = std::panic::catch_unwind(|| AudioClip::from_file(path))
-        .map_err(|_| "damaged or not an audio file")?
-        .map_err(reason)?;
+    let clip = std::panic::catch_unwind(|| match AudioClip::from_file(path) {
+        // rune gives up at a bad packet or a cut off end, most players don't
+        Err(AudioClipError::Decode(_)) => {
+            let (rate, channels, samples) = audio::samples(path, MAX_SAMPLES)?;
+            AudioClip::from_pcm_f32(rate, channels, samples).map_err(reason)
+        }
+        clip => clip.map_err(reason),
+    })
+    .map_err(|_| "damaged or not an audio file")??;
     open(clip).map_err(|_| "cannot open the audio device".into())
 }
 

@@ -1123,6 +1123,23 @@ fn moving_a_texture_away_from_a_model_that_stays_warns() {
 }
 
 #[test]
+fn a_move_out_of_a_git_repo_warns() {
+    let (temp, app, lib) = sorting_app("git-out", &[("proj/a.png", "x")]);
+    let made = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(temp.path("lib").join("proj"))
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let moves = vec![(format!(r"{lib}\proj\a.png"), format!(r"{lib}\a.png"))];
+    let plan = app.indexer.agent_handle().move_files(moves, None).unwrap();
+    let warnings = plan["warnings"].to_string();
+    assert!(warnings.contains("out of the git repo proj"), "{warnings}");
+    assert_eq!(plan["ready"], true);
+    app.stop();
+}
+
+#[test]
 fn a_folder_is_queued_as_one_row() {
     let gltf = r#"{"asset":{"version":"2.0"},"images":[{"uri":"Kit/tex/wood.png"}]}"#;
     let (temp, mut app, lib) = sorting_app(
