@@ -6,6 +6,7 @@ use std::thread;
 use image::RgbaImage;
 
 use super::mesh::{Mesh, NONE, Triangle, cross, dot, normalize};
+use super::surface;
 
 pub struct View {
     /// degrees round the model, 0 is the front, positive moves towards its +x side
@@ -56,7 +57,7 @@ pub(super) fn to_srgb(linear: f32) -> f32 {
     }
 }
 
-fn to_linear(srgb: u8) -> f32 {
+pub(super) fn to_linear(srgb: u8) -> f32 {
     static TABLE: OnceLock<[f32; 256]> = OnceLock::new();
     TABLE.get_or_init(|| {
         std::array::from_fn(|i| {
@@ -532,6 +533,15 @@ fn draw(
             .map_or([1.0; 3], |c| c.map(to_linear))
     });
     let flat = (!smooth).then(|| light(face, eye));
+    let surface = material
+        .surface
+        .as_ref()
+        .filter(|_| mode == 0 && triangle.uvs.iter().all(|&i| i != NONE))
+        .map(|surface| {
+            let edges = [edge(1), edge(2)].map(|e| camera.turn(e));
+            let corners = world.map(|p| camera.place(p));
+            (surface, surface::axes(edges, uvs), corners)
+        });
 
     let inverse = 1.0 / area;
     // barycentric weights and how they change one pixel to the right
@@ -568,6 +578,18 @@ fn draw(
                     q[0] * values[0][k] + q[1] * values[1][k] + q[2] * values[2][k]
                 })
             };
+            if let Some((surface, axes, corners)) = &surface {
+                // reflections show one eye per triangle as steps
+                let seen = mix(corners);
+                let eye = normalize([-seen[0], -seen[1], camera.distance - seen[2]]);
+                let uv =
+                    std::array::from_fn(|k| q[0] * uvs[0][k] + q[1] * uvs[1][k] + q[2] * uvs[2][k]);
+                if let Some(color) = surface.shade(uv, normalize(mix(&normals)), *axes, eye) {
+                    target.depth[at] = near;
+                    target.color[at] = color;
+                }
+                continue;
+            }
             let mut albedo = material.color;
             if mode == 1 {
                 albedo = [0.62, 0.60, 0.58];
@@ -605,11 +627,12 @@ fn draw(
     }
 }
 
+// key from the upper left, fill from the right
+pub(super) const KEY: [f32; 3] = [-0.55, 0.63, 0.55];
+pub(super) const SIDE_FILL: [f32; 3] = [0.80, 0.05, 0.60];
+
 /// how much a surface facing `n` (view space) reflects towards `eye`
 fn light(n: [f32; 3], eye: [f32; 3]) -> (f32, f32) {
-    // key from the upper left, fill from the right
-    const KEY: [f32; 3] = [-0.55, 0.63, 0.55];
-    const SIDE_FILL: [f32; 3] = [0.80, 0.05, 0.60];
     let sky = 0.5 + 0.5 * n[1];
     let diffuse =
         1.0 * dot(n, KEY).max(0.0) + 0.28 * dot(n, SIDE_FILL).max(0.0) + 0.10 + 0.28 * sky;
@@ -648,6 +671,7 @@ mod tests {
             color: [0.8; 3],
             texture: Some(texture.into()),
             cutout: true,
+            surface: None,
         });
         for y in 0..down {
             for x in 0..around {

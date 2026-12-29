@@ -72,6 +72,8 @@ fn front(s: &State) -> El {
         ))
         .child(row().child(crate::intro::toggle(s)))
         .child(row().child(crate::agent::toggle(s)))
+        .child(row().child(crate::update::toggle(s)))
+        .child(crate::update::status(s))
 }
 
 fn long_text(page: Page) -> El {

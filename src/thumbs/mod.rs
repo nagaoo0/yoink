@@ -7,10 +7,12 @@ pub mod blender;
 pub mod cache;
 mod dae;
 mod houdini;
+pub mod measure;
 pub mod mesh;
 mod picture;
 pub mod render;
 mod substance;
+pub mod surface;
 #[cfg(test)]
 mod tests_parts;
 mod video;

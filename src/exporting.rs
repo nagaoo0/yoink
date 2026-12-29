@@ -6,11 +6,12 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use rune::{El, FileDialogOptions, Tx, Waker, col, icon, row, spacer, text};
 use rune_kit::glyphs::CHEVRON_DOWN;
 use rune_kit::{Menu, MenuEntry, MenuItem, Placement};
-use yoink::export::{self, Editor, OnConflict, Program};
+use yoink::export::{self, App, Editor, OnConflict, Program, Sending};
+use yoink::library::File;
+use yoink::materials::Material;
 
 use crate::state::{State, folder_name};
 use crate::theme;
-use crate::unreal_info::only_packages;
 use crate::widgets::{button, filled_button};
 
 const BLENDER: &str = "Blender";
@@ -23,6 +24,7 @@ const MENU: &str = "export-menu";
 pub enum Target {
     Blender,
     Unreal,
+    App(App),
     Program(Program),
     Folder,
 }
@@ -32,6 +34,7 @@ impl Target {
         match self {
             Target::Blender => BLENDER,
             Target::Unreal => UNREAL,
+            Target::App(app) => app.name(),
             Target::Program(program) => &program.name,
             Target::Folder => FOLDER,
         }
@@ -42,10 +45,12 @@ impl Target {
 #[derive(Debug, PartialEq)]
 pub enum Job {
     Blenders,
-    Blender(Vec<PathBuf>),
+    Blender(Sending),
+    Apps,
+    App(App, Vec<PathBuf>),
     /// sends at once if exactly one editor answers
-    FindUnreal(Vec<PathBuf>),
-    Unreal(Editor, Vec<PathBuf>),
+    FindUnreal(Sending),
+    Unreal(Editor, Sending),
     Program(Program, Vec<PathBuf>),
     /// `how` is none until the user has been asked about taken names
     Copy {
@@ -59,24 +64,31 @@ pub enum Job {
 #[derive(Debug)]
 pub enum Done {
     Blenders(Vec<PathBuf>),
+    /// the installed ones
+    Apps(Vec<App>),
     Sent(Result<String, String>),
-    NoEditor(String, Vec<PathBuf>),
-    Editors(Vec<Editor>, Vec<PathBuf>),
+    NoEditor(String, Sending),
+    Editors(Vec<Editor>, Sending),
     Conflicts(PathBuf, Vec<PathBuf>, usize),
 }
 
 pub(crate) fn perform(job: Job) -> Done {
     match job {
         Job::Blenders => Done::Blenders(export::blenders()),
-        Job::Blender(files) => Done::Sent(export::send_to_blender(&files)),
-        Job::FindUnreal(files) => match export::unreal_editors() {
-            Err(why) => Done::NoEditor(why, files),
+        Job::Blender(sending) => Done::Sent(export::send_to_blender(&sending)),
+        Job::Apps => {
+            let all = App::ALL.into_iter();
+            Done::Apps(all.filter(|app| app.installed().is_some()).collect())
+        }
+        Job::App(app, files) => Done::Sent(app.send(&files)),
+        Job::FindUnreal(sending) => match export::unreal_editors() {
+            Err(why) => Done::NoEditor(why, sending),
             Ok(editors) if editors.len() == 1 => {
-                Done::Sent(export::send_to_unreal(&editors[0], &files))
+                Done::Sent(export::send_to_unreal(&editors[0], &sending))
             }
-            Ok(editors) => Done::Editors(editors, files),
+            Ok(editors) => Done::Editors(editors, sending),
         },
-        Job::Unreal(editor, files) => Done::Sent(export::send_to_unreal(&editor, &files)),
+        Job::Unreal(editor, sending) => Done::Sent(export::send_to_unreal(&editor, &sending)),
         Job::Program(program, files) => Done::Sent(export::open_in(&program, &files)),
         Job::Copy {
             folder,
@@ -102,8 +114,8 @@ pub(crate) fn perform(job: Job) -> Done {
 }
 
 pub enum Dialog {
-    NoEditor(String, Vec<PathBuf>),
-    Editors(Vec<Editor>, Vec<PathBuf>),
+    NoEditor(String, Sending),
+    Editors(Vec<Editor>, Sending),
     Conflicts(PathBuf, Vec<PathBuf>, usize),
 }
 
@@ -113,6 +125,7 @@ pub struct Exporting {
     // the submenu of programs to remove is showing
     removing: bool,
     pub blenders: Vec<PathBuf>,
+    pub apps: Vec<App>,
     /// what the button says while a job runs
     pub busy: Option<String>,
     pub dialog: Option<Dialog>,
@@ -128,6 +141,7 @@ impl Exporting {
     pub fn start(&mut self, waker: Waker) {
         self.waker = Some(waker);
         self.send(Job::Blenders);
+        self.send(Job::Apps);
     }
 
     fn send(&mut self, job: Job) {
@@ -171,15 +185,19 @@ impl State {
                 self.exporting.blenders = found;
                 continue;
             }
+            if let Done::Apps(found) = done {
+                self.exporting.apps = found;
+                continue;
+            }
             self.exporting.busy = None;
             match done {
-                Done::Blenders(_) => {}
+                Done::Blenders(_) | Done::Apps(_) => {}
                 Done::Sent(result) => self.exported(result),
-                Done::NoEditor(why, files) => {
-                    self.exporting.dialog = Some(Dialog::NoEditor(why, files));
+                Done::NoEditor(why, sending) => {
+                    self.exporting.dialog = Some(Dialog::NoEditor(why, sending));
                 }
-                Done::Editors(editors, files) => {
-                    self.exporting.dialog = Some(Dialog::Editors(editors, files));
+                Done::Editors(editors, sending) => {
+                    self.exporting.dialog = Some(Dialog::Editors(editors, sending));
                 }
                 Done::Conflicts(folder, files, n) => {
                     self.exporting.dialog = Some(Dialog::Conflicts(folder, files, n));
@@ -211,11 +229,22 @@ impl State {
     pub fn last_target(&self) -> Option<Target> {
         let name = self.settings.target.as_str();
         let program = self.settings.programs.iter().find(|p| p.name == name);
-        // neither imports a project's own packages
-        if [BLENDER, UNREAL, ""].contains(&name) && only_packages(&self.selection) {
-            return Some(Target::Folder);
+        let nothing_for = |takes: fn(&File) -> bool| {
+            !self.selection.is_empty() && self.selection.every(|f| !takes(f))
+        };
+        // a program the user added under the same name goes first
+        let app = App::ALL.into_iter().find(|a| a.name() == name);
+        if let Some(app) = app.filter(|_| program.is_none()) {
+            if !self.selection.is_empty() && self.selection.every(|f| !app.takes(f)) {
+                return Some(Target::Folder);
+            }
+            if self.exporting.apps.contains(&app) {
+                return Some(Target::App(app));
+            }
         }
         match name {
+            BLENDER | "" if nothing_for(export::blender_takes) => Some(Target::Folder),
+            UNREAL if nothing_for(export::unreal_takes) => Some(Target::Folder),
             BLENDER => Some(Target::Blender),
             UNREAL => Some(Target::Unreal),
             FOLDER => Some(Target::Folder),
@@ -246,6 +275,7 @@ impl State {
         self.exporting.removing = false;
         if self.exporting.busy.is_none() {
             self.exporting.send(Job::Blenders);
+            self.exporting.send(Job::Apps);
         }
     }
 
@@ -263,8 +293,7 @@ impl State {
 
     pub fn export_to(&mut self, target: Target, tx: &mut Tx) {
         self.exporting.menu = false;
-        if let Some(busy) = &self.exporting.busy {
-            self.exporting.done = Some(format!("One export at a time. Still {}", lower(busy)));
+        if self.still_exporting() {
             return;
         }
         if self.selection.is_empty() {
@@ -280,13 +309,41 @@ impl State {
         }
         self.remember(&target);
         let (words, job) = match target {
-            Target::Blender => ("Sending to Blender".into(), Job::Blender(files)),
-            Target::Unreal => ("Sending to Unreal".into(), Job::FindUnreal(files)),
+            Target::Blender => ("Sending to Blender".into(), Job::Blender(files.into())),
+            Target::Unreal => ("Sending to Unreal".into(), Job::FindUnreal(files.into())),
+            Target::App(app) => (format!("Sending to {}", app.name()), Job::App(app, files)),
             Target::Program(p) => (format!("Opening in {}", p.name), Job::Program(p, files)),
             Target::Folder => return,
         };
         self.exporting.left_out = gone;
         self.begin(words, job);
+    }
+
+    // says so when an export is still running
+    fn still_exporting(&mut self) -> bool {
+        let Some(busy) = &self.exporting.busy else {
+            return false;
+        };
+        self.exporting.done = Some(format!("One export at a time. Still {}", lower(busy)));
+        true
+    }
+
+    /// sends sets of maps to Blender or Unreal as materials
+    pub fn send_materials(&mut self, target: Target, materials: Vec<Material>) {
+        if self.still_exporting() || materials.is_empty() {
+            return;
+        }
+        let sending = Sending {
+            materials,
+            ..Sending::default()
+        };
+        let (words, job) = match target {
+            Target::Blender => ("Sending to Blender", Job::Blender(sending)),
+            Target::Unreal => ("Sending to Unreal", Job::FindUnreal(sending)),
+            _ => return,
+        };
+        self.exporting.left_out = 0;
+        self.begin(words.into(), job);
     }
 
     fn remember(&mut self, target: &Target) {
@@ -321,7 +378,9 @@ impl State {
         }
         let stem = exe.file_stem().unwrap_or_default().to_string_lossy();
         let taken = |name: &str| {
-            let builtin = [BLENDER, UNREAL, FOLDER].into_iter();
+            let builtin = [BLENDER, UNREAL, FOLDER]
+                .into_iter()
+                .chain(App::ALL.map(App::name));
             let added = self.settings.programs.iter().map(|p| p.name.as_str());
             builtin.chain(added).any(|n| n.eq_ignore_ascii_case(name))
         };
@@ -471,8 +530,9 @@ fn menu(s: &State) -> Menu {
         .min_width(theme::MENU_W)
         .open(true)
         .on_close(|s: &mut State| s.exporting.menu = false);
-    let importable = !only_packages(&s.selection);
-    if let Some(newest) = s.exporting.blenders.first().filter(|_| importable) {
+    let some = |takes: fn(&File) -> bool| !s.selection.every(|f| !takes(f));
+    let blender = s.exporting.blenders.first();
+    if let Some(newest) = blender.filter(|_| some(export::blender_takes)) {
         // only the newest can be sent to, so its folder name says which that is
         let folder = newest.parent().map(Path::to_string_lossy);
         let name = match folder {
@@ -481,8 +541,18 @@ fn menu(s: &State) -> Menu {
         };
         menu = menu.item(to(name, "to-blender".into(), Target::Blender));
     }
-    if importable {
+    if some(export::unreal_takes) {
         menu = menu.item(to(UNREAL.into(), "to-unreal".into(), Target::Unreal));
+    }
+    for &app in &s.exporting.apps {
+        if !s.selection.every(|f| !app.takes(f)) {
+            let key = match app {
+                App::Houdini => "to-houdini",
+                App::Maya => "to-maya",
+                App::Painter => "to-painter",
+            };
+            menu = menu.item(to(app.name().into(), key.into(), Target::App(app)));
+        }
     }
     for (i, p) in s.settings.programs.iter().enumerate() {
         let target = Target::Program(p.clone());
@@ -579,25 +649,25 @@ fn buttons(buttons: Vec<El>) -> El {
 fn dialog(dialog: &Dialog) -> El {
     let cancel = |label| dialog_button("export-cancel", label).on_press(close_dialog);
     match dialog {
-        Dialog::NoEditor(why, files) => {
-            let files = files.clone();
+        Dialog::NoEditor(why, sending) => {
+            let sending = sending.clone();
             let again = dialog_button("try-again", "Try again")
                 .autofocus()
                 .on_press(move |s: &mut State| {
-                    s.begin("Sending to Unreal".into(), Job::FindUnreal(files.clone()));
+                    s.begin("Sending to Unreal".into(), Job::FindUnreal(sending.clone()));
                 });
             framed(
                 "Unreal did not answer".into(),
                 vec![say(why.clone()), buttons(vec![cancel("Close"), again])],
             )
         }
-        Dialog::Editors(editors, files) => {
+        Dialog::Editors(editors, sending) => {
             let mut parts = vec![say("Several Unreal editors are running.".into())];
             for (i, editor) in editors.iter().enumerate() {
-                let (editor, files) = (editor.clone(), files.clone());
+                let (editor, sending) = (editor.clone(), sending.clone());
                 let mut pick = dialog_button(&format!("editor-{i}"), &editor.project).on_press(
                     move |s: &mut State| {
-                        let job = Job::Unreal(editor.clone(), files.clone());
+                        let job = Job::Unreal(editor.clone(), sending.clone());
                         s.begin("Sending to Unreal".into(), job);
                     },
                 );

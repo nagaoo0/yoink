@@ -610,6 +610,29 @@ fn renames_take_the_lists_along() {
     app.stop();
 }
 
+#[test]
+fn a_saved_search_follows_its_folder() {
+    let temp = Temp::new("smart", &["a/one.png"]);
+    let path = |rel: &str| temp.path(rel).to_str().unwrap().to_owned();
+    let mut app = App::start(&temp);
+    app.add(&temp.path("lib"));
+    let query = Query {
+        folder: Some(path("lib/a")),
+        ..Query::default()
+    };
+    app.indexer.create_smart_collection("one", query);
+    app.changed();
+    fs::rename(path("lib/a"), path("lib/b")).unwrap();
+    let folder = |lists: &Lists| lists.collections[0].query.as_ref()?.folder.clone();
+    app.until(|app| folder(&app.lists) == Some(path("lib/b")));
+    app.stop();
+
+    let mut app = App::start(&temp);
+    app.loaded();
+    assert_eq!(folder(&app.lists), Some(path("lib/b")));
+    app.stop();
+}
+
 /// blender and others save by renaming the old file away and writing a new one
 #[test]
 fn saving_by_rename_keeps_the_name_in_the_lists() {

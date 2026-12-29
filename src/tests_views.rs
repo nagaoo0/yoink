@@ -380,6 +380,8 @@ fn right_click_selects_and_offers_actions() {
         right_click(&mut rt, "moss.mat");
         assert_eq!(rt.state.selection.len(), 2);
         assert!(rt.find_by_role("menuitem", "Copy paths").is_ok());
+        press(&mut rt, Key::Text("k".into()));
+        assert_eq!(rt.state.selection.len(), 2, "the menu has the keys");
         press(&mut rt, Key::Escape);
         assert!(rt.state.views.menu.is_none());
         right_click(&mut rt, "theme.mp3");

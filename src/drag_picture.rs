@@ -42,7 +42,8 @@ fn card(s: &State, path: &str, side: u32, line: u32) -> RgbaImage {
     let file = s
         .selection
         .get(path)
-        .or_else(|| s.hits.iter().find(|f| f.path == path));
+        .or_else(|| s.hits.iter().find(|f| f.path == path))
+        .or_else(|| s.quick.hits.iter().find(|f| f.path == path));
     let Some(file) = file else {
         return card;
     };

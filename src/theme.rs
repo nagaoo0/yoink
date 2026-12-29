@@ -173,6 +173,9 @@ pub const PREVIEW_MAX: f32 = 640.0;
 /// the play head on a waveform, and the play button under it
 pub const PLAYHEAD_W: f32 = 2.0;
 pub const PLAY_W: f32 = 64.0;
+/// a video's scrub bar: the height that takes the pointer, and of the line in it
+pub const SCRUB_H: f32 = 16.0;
+pub const TRACK_H: f32 = 4.0;
 /// a linked file in the details, and its picture
 pub const LINK_ROW_H: f32 = 32.0;
 pub const LINK_THUMB: f32 = 24.0;
@@ -181,10 +184,31 @@ pub const FACT_LABEL_W: f32 = 88.0;
 /// how far in the intro video fades into the page, as a share of its side
 pub const INTRO_EDGE: f32 = 0.07;
 
+/// the quick search window, how far below the top of the screen it opens, and its rows
+pub const QUICK_W: f32 = 640.0;
+pub const QUICK_H: f32 = 480.0;
+pub const QUICK_TOP: f32 = 160.0;
+pub const QUICK_ROW_H: f32 = 48.0;
+pub const QUICK_THUMB: f32 = 40.0;
+
 pub const DIALOG_W: f32 = 320.0;
 pub const QUEUE_W: f32 = 560.0;
 pub const QUEUE_MAX_H: f32 = 380.0;
 pub const QUEUE_THUMB: f32 = 56.0;
+/// the Duplicates window: its largest size and the margin round it, its list of sets
+pub const DUPLICATES_W: f32 = 1100.0;
+pub const DUPLICATES_H: f32 = 760.0;
+pub const DUPLICATES_MARGIN: f32 = 24.0;
+pub const DUPLICATES_LIST_W: f32 = 300.0;
+pub const DUPLICATE_ROW_H: f32 = 56.0;
+pub const DUPLICATE_THUMB: f32 = 48.0;
+pub const DUPLICATE_PREVIEW: f32 = 128.0;
+/// the material window: its largest size, the margin round it and the column beside the sphere
+pub const MATERIAL_W: f32 = 816.0;
+pub const MATERIAL_H: f32 = 584.0;
+pub const MATERIAL_MARGIN: f32 = 24.0;
+pub const MATERIAL_SIDE_W: f32 = 260.0;
+pub const CHECKBOX: f32 = 16.0;
 pub const ABOUT_W: f32 = 420.0;
 pub const ABOUT_TEXT_W: f32 = 640.0;
 pub const ABOUT_TEXT_H: f32 = 360.0;

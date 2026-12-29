@@ -173,8 +173,8 @@ pub fn list(s: &State, scale: f32) -> El {
 }
 
 // the picture, or a dot in the colour of the kind: the format's name does not fit
-fn small_thumbnail(s: &State, file: &Arc<File>, scale: f32) -> El {
-    let px = theme::LIST_THUMB * scale;
+pub fn small_thumbnail(s: &State, file: &Arc<File>, side: f32, scale: f32) -> El {
+    let px = side * scale;
     let ready = !file.missing
         && s.thumbs
             .as_ref()
@@ -192,9 +192,7 @@ fn small_thumbnail(s: &State, file: &Arc<File>, scale: f32) -> El {
                     .fill(theme::kind_color(file.kind)),
             )
     };
-    let well = well
-        .size(theme::LIST_THUMB, theme::LIST_THUMB)
-        .shrink_by(0.0);
+    let well = well.size(side, side).shrink_by(0.0);
     if file.missing {
         well.opacity(theme::FADED)
     } else {
@@ -231,7 +229,7 @@ fn item(s: &State, i: usize, scale: f32) -> El {
         } else {
             theme::panel()
         })
-        .child(small_thumbnail(s, file, scale));
+        .child(small_thumbnail(s, file, theme::LIST_THUMB, scale));
     if on {
         line = line.child(
             el().pin(Some(0.0), Some(0.0), None, Some(0.0))

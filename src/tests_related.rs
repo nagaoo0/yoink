@@ -9,14 +9,14 @@ use crate::tags::suggestions;
 use crate::tests::{click, names, pick, press, runtime, selected, settle, type_text, wait};
 
 // a window on a folder of its own, with the indexer behind it
-struct Window {
-    rt: Runtime<State>,
+pub(crate) struct Window {
+    pub(crate) rt: Runtime<State>,
     base: PathBuf,
-    root: String,
+    pub(crate) root: String,
 }
 
 impl Window {
-    fn open(test: &str, files: &[(&str, &str)]) -> Window {
+    pub(crate) fn open(test: &str, files: &[(&str, &str)]) -> Window {
         let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("target/ui-test-related")
             .join(format!("{test}-{}", std::process::id()));
@@ -37,7 +37,7 @@ impl Window {
         Window { rt, base, root }
     }
 
-    fn close(self) {
+    pub(crate) fn close(self) {
         drop(self.rt);
         std::fs::remove_dir_all(self.base).ok();
     }
@@ -128,12 +128,14 @@ fn ctrl_z_takes_back_tags_and_collection_members() {
     pick(rt, "b.fbx", true, false);
     give(rt);
     wait(rt, "tag both", |s| tagged(s, "wood") == 2);
-    // the field keeps the key to itself
+    // what is typed keeps the key to itself
+    type_text(rt, "x");
     press(rt, Key::Command('z'));
     assert!(rt.state.undo.said.is_none());
+    rt.update(|s, _| s.related.tag.clear());
+    settle(rt);
 
     // only the file that did not have it loses it
-    click(rt, "b.fbx");
     press(rt, Key::Command('z'));
     assert_eq!(
         rt.state.undo.said.as_deref(),

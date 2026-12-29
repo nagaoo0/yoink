@@ -14,7 +14,7 @@ use crate::format::grouped;
 use crate::state::{CHIPS, Place, State, folder_name, parent_folder};
 use crate::theme::HIGHLIGHTS;
 use crate::widgets::{button, filled_button};
-use crate::{extensions, grid, theme};
+use crate::{extensions, grid, looking, theme};
 
 fn mark() -> &'static Pixels {
     static MARK: OnceLock<Pixels> = OnceLock::new();
@@ -30,7 +30,11 @@ fn mark() -> &'static Pixels {
 
 pub fn top_bar(s: &State, kit: &Kit) -> El {
     let mut search = TextInput::new(&s.query)
-        .placeholder("Search files")
+        .placeholder(if matches!(s.looking.mode, looking::Mode::Words) {
+            "Describe what it looks like"
+        } else {
+            "Search files"
+        })
         .label("Search")
         .width(None)
         .on_edit(|s: &mut State| &mut s.query)
@@ -86,6 +90,7 @@ pub fn top_bar(s: &State, kit: &Kit) -> El {
                 .max_w(theme::SEARCH_MAX_W)
                 .child(search),
         )
+        .child(looking::button(s))
         .child(spacer())
         .child(highlights(s))
         .child(
@@ -312,7 +317,7 @@ pub fn sort_menu(s: &State, kit: &Kit, layer: &mut Vec<El>) -> El {
     menu.build(kit, layer)
 }
 
-fn chip(key: String, name: &str, on: bool) -> El {
+pub(crate) fn chip(key: String, name: &str, on: bool) -> El {
     button(key, name)
         .checked(on)
         .h(theme::CHIP_H)
@@ -333,7 +338,7 @@ fn chip_label(label: &'static str, on: bool, empty: bool) -> El {
 }
 
 pub fn filters(s: &State, kit: &Kit, layer: &mut Vec<El>) -> El {
-    let any = s.filtered() || s.git_filter.is_some();
+    let any = s.filtered() || s.git_filter.is_some() || s.similar_to().is_some();
     let mut bar = row()
         .w_full()
         .min_h(theme::FILTERS_H)
@@ -367,10 +372,13 @@ pub fn filters(s: &State, kit: &Kit, layer: &mut Vec<El>) -> El {
             chip(format!("chip-{i}"), label, on)
                 .child(mark)
                 .child(chip_label(label, on, n == 0))
-                .child(text(grouped(n)).font(theme::CAPTION).color(if on {
-                    theme::chip_on_count()
-                } else {
-                    theme::text_dim()
+                // a ranked list has nothing to count
+                .children((!s.look_showing()).then(|| {
+                    text(grouped(n)).font(theme::CAPTION).color(if on {
+                        theme::chip_on_count()
+                    } else {
+                        theme::text_dim()
+                    })
                 }))
                 .on_press(move |s: &mut State| s.toggle_chip(i)),
         );
@@ -411,6 +419,7 @@ pub fn filters(s: &State, kit: &Kit, layer: &mut Vec<El>) -> El {
                 .on_press(move |s: &mut State| s.toggle_tag(&tag)),
         );
     }
+    bar = bar.children(looking::chip(s));
     if any {
         bar = bar.child(
             filled_button("clear-chips", "Clear filters")
@@ -418,7 +427,8 @@ pub fn filters(s: &State, kit: &Kit, layer: &mut Vec<El>) -> El {
                 .on_press(State::clear_chips),
         );
     }
-    if !matches!(s.place, crate::state::Place::Collection(_)) {
+    // saved, a description would turn into a search of names
+    if !matches!(s.place, crate::state::Place::Collection(_)) && !s.look_showing() {
         bar = bar.child(
             filled_button("save-search", "Save search")
                 .fill(Color::TRANSPARENT)

@@ -244,7 +244,8 @@ fn free_space(folder: &Path) -> Option<u64> {
     (ok != 0).then_some(free)
 }
 
-/// removes what earlier exports left behind, only folders named the way `make` names them
+/// removes what earlier exports left behind, only folders named the way `make` names them.
+/// a script leaves a file named `keep` where a scene or project still needs the copies
 fn sweep(root: &Path, now: SystemTime) {
     for entry in fs::read_dir(root).into_iter().flatten().flatten() {
         let name = entry.file_name();
@@ -257,7 +258,7 @@ fn sweep(root: &Path, now: SystemTime) {
                 && m.modified()
                     .is_ok_and(|t| now.duration_since(t).is_ok_and(|age| age > KEEP))
         });
-        if ours && old {
+        if ours && old && !entry.path().join("keep").exists() {
             let _ = fs::remove_dir_all(entry.path());
         }
     }
@@ -404,5 +405,17 @@ mod tests {
         assert!(ours.is_dir());
         sweep(&root, SystemTime::now() + KEEP * 2);
         assert!(!ours.exists() && other.is_dir());
+    }
+
+    #[test]
+    fn a_kept_folder_is_never_swept() {
+        let root =
+            std::env::temp_dir().join(format!("yoink-test-keep-{:x}", super::super::unique()));
+        let ours = root.join(format!("{:032x}", 1));
+        fs::create_dir_all(&ours).unwrap();
+        fs::write(ours.join("keep"), "").unwrap();
+        sweep(&root, SystemTime::now() + KEEP * 2);
+        assert!(ours.is_dir());
+        fs::remove_dir_all(root).unwrap();
     }
 }

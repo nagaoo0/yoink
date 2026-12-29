@@ -159,6 +159,8 @@ pub fn sidebar(s: &State, kit: &Kit) -> El {
     if let Some(section) = crate::git::sidebar(s) {
         side = side.child(section);
     }
+    side = side.child(crate::duplicates_view::sidebar(s));
+    side = side.child(crate::health_view::sidebar(s));
     if let Some(section) = crate::queued::sidebar(s) {
         side = side.child(section);
     }

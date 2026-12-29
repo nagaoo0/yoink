@@ -18,9 +18,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use socket2::{Domain, Protocol, Socket, Type};
 
+use crate::materials::Material;
+
 #[path = "export_stage.rs"]
 mod stage;
 use stage::Stage;
+
+#[path = "export_apps.rs"]
+mod apps;
+pub use apps::App;
 
 // --- shared ---
 
@@ -72,6 +78,47 @@ fn as_text(files: &[PathBuf]) -> Result<Vec<&str>, String> {
         .collect()
 }
 
+/// what Blender and Unreal are sent: files to import, and maps to turn into materials
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Sending {
+    pub files: Vec<PathBuf>,
+    pub materials: Vec<Material>,
+}
+
+impl From<Vec<PathBuf>> for Sending {
+    fn from(files: Vec<PathBuf>) -> Sending {
+        Sending {
+            files,
+            ..Sending::default()
+        }
+    }
+}
+
+/// copies of the files and then of every map, and the materials with the copies as their maps
+fn stage_all(files: &[PathBuf], materials: &[Material]) -> Result<(Stage, Vec<Material>), String> {
+    let mut materials = materials.to_vec();
+    let maps = materials.iter().flat_map(|m| &m.maps).map(|m| &m.path);
+    let all: Vec<PathBuf> = files.iter().chain(maps).cloned().collect();
+    let stage = Stage::make(&all)?;
+    // also for the maps: json cannot hold a name that is not unicode
+    as_text(&stage.files)?;
+    let maps = materials.iter_mut().flat_map(|m| &mut m.maps);
+    for (map, copy) in maps.zip(&stage.files[files.len()..]) {
+        map.path.clone_from(copy);
+    }
+    Ok((stage, materials))
+}
+
+/// such as "2 files", "1 material" or "2 files and 1 material"
+fn things_text(files: Option<usize>, materials: Option<usize>) -> String {
+    let materials = materials.map(|n| format!("{n} material{}", if n == 1 { "" } else { "s" }));
+    let both: Vec<String> = [files.map(files_text), materials]
+        .into_iter()
+        .flatten()
+        .collect();
+    both.join(" and ")
+}
+
 // --- blender ---
 
 const BLENDER_SCRIPT: &str = include_str!("export_blender.py");
@@ -80,6 +127,15 @@ const BLENDER_TYPES: &[&str] = &[
     "png", "jpg", "jpeg", "tga", "bmp", "tif", "tiff", "exr", "hdr", "webp", "dds", "psd", "wav",
     "mp3", "ogg", "flac", "aif", "aiff",
 ];
+
+pub fn blender_takes(file: &crate::library::File) -> bool {
+    BLENDER_TYPES.contains(&file.extension())
+}
+
+pub fn unreal_takes(file: &crate::library::File) -> bool {
+    UNREAL_TYPES.contains(&file.extension())
+}
+
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// installed Blenders, newest first, then Steam's and the one on PATH
@@ -127,28 +183,30 @@ fn versions_in(foundation: &Path) -> Vec<PathBuf> {
 /// which it only reads
 const CACHED: &[&str] = &["abc", "usd", "usda", "usdc", "usdz"];
 
-/// copies of the files, and a temp folder with the script and the list it imports
-fn stage_blender_job(files: &[PathBuf]) -> Result<(Stage, PathBuf), String> {
-    let (known, unknown): (Vec<PathBuf>, Vec<PathBuf>) = files
+/// copies of the files, and a temp folder with the script and the job it imports
+fn stage_blender_job(sending: &Sending) -> Result<(Stage, PathBuf), String> {
+    let (known, unknown): (Vec<PathBuf>, Vec<PathBuf>) = sending
+        .files
         .iter()
         .cloned()
         .partition(|f| BLENDER_TYPES.contains(&extension(f).as_str()));
-    let stage = Stage::make(&known)?;
+    let (stage, materials) = stage_all(&known, &sending.materials)?;
     let originals = known.iter().map(|f| {
         CACHED
             .contains(&extension(f).as_str())
             .then_some(f.as_path())
     });
-    let mut list: Vec<(String, Option<&Path>)> = as_text(&stage.files)?
+    let mut list: Vec<(String, Option<&Path>)> = as_text(&stage.files[..known.len()])?
         .into_iter()
         .map(String::from)
         .zip(originals)
         .collect();
     // those it cannot take go by name only, so that Blender can list them
     list.extend(unknown.iter().map(|f| (name_of(f), None)));
+    let job = json!({"files": list, "materials": materials}).to_string();
     let folder = temp_folder()?;
     fs::write(folder.join("import.py"), BLENDER_SCRIPT)
-        .and_then(|()| fs::write(folder.join("job.json"), json!(list).to_string()))
+        .and_then(|()| fs::write(folder.join("job.json"), job))
         .map_err(|e| format!("Cannot write to the temp folder: {e}"))?;
     Ok((stage, folder))
 }
@@ -159,9 +217,9 @@ fn blender_command(
     exe: &Path,
     before: &[&str],
     after: &[&str],
-    files: &[PathBuf],
+    sending: &Sending,
 ) -> Result<Command, String> {
-    let (_, folder) = stage_blender_job(files)?;
+    let (_, folder) = stage_blender_job(sending)?;
     let mut command = Command::new(exe);
     command
         .args(before)
@@ -299,22 +357,28 @@ fn send_to_open_blender(job: &Path) -> bool {
 
 /// imports copies into the Blender that is already open, or opens the newest one when none is.
 /// files it cannot take are listed by Blender itself
-pub fn send_to_blender(files: &[PathBuf]) -> Result<String, String> {
+pub fn send_to_blender(sending: &Sending) -> Result<String, String> {
+    let files = &sending.files;
     let known = files
         .iter()
         .filter(|f| BLENDER_TYPES.contains(&extension(f).as_str()))
         .count();
-    if known == 0 {
+    let materials = sending.materials.len();
+    if known == 0 && materials == 0 {
         return Err("Blender cannot import any of the selected files".into());
     }
-    let mut message = format!("{} sent to Blender", files_text(known));
+    let things = things_text(
+        (known > 0).then_some(known),
+        (materials > 0).then_some(materials),
+    );
+    let mut message = format!("{things} sent to Blender");
     if known < files.len() {
         message += &format!(", {} not supported", files.len() - known);
     }
     // before looking, so that someone who always has Blender open gets it too
     install_blender_bridge();
     if blender_running() {
-        let (stage, folder) = stage_blender_job(files)?;
+        let (stage, folder) = stage_blender_job(sending)?;
         let accepted = send_to_open_blender(&folder.join("job.json"));
         let _ = fs::remove_dir_all(&folder);
         // once accepted Blender may still be reading the copies, a later export removes them
@@ -330,7 +394,7 @@ pub fn send_to_blender(files: &[PathBuf]) -> Result<String, String> {
         .into_iter()
         .next()
         .ok_or("Blender was not found. Install it from blender.org, then try again.")?;
-    blender_command(&exe, &[], &[], files)?
+    blender_command(&exe, &[], &[], sending)?
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -532,32 +596,46 @@ fn editors_on(group: SocketAddrV4, wait: Duration) -> Result<Vec<Editor>, String
     Ok(editors)
 }
 
-/// imports copies of the files into /Game/Yoink, leaving assets that are already there. their
-/// import source is the copy, which is removed, so "Reimport" in Unreal finds no file
-pub fn send_to_unreal(editor: &Editor, files: &[PathBuf]) -> Result<String, String> {
-    send_on(GROUP, editor, files)
+/// imports copies into /Game/Yoink, leaving assets that are already there. their import source
+/// is the copy, which is removed, so "Reimport" in Unreal finds no file
+pub fn send_to_unreal(editor: &Editor, sending: &Sending) -> Result<String, String> {
+    send_on(GROUP, editor, sending)
 }
 
-fn send_on(group: SocketAddrV4, editor: &Editor, files: &[PathBuf]) -> Result<String, String> {
-    let (known, unknown): (Vec<PathBuf>, Vec<PathBuf>) = files
+fn send_on(group: SocketAddrV4, editor: &Editor, sending: &Sending) -> Result<String, String> {
+    let (known, unknown): (Vec<PathBuf>, Vec<PathBuf>) = sending
+        .files
         .iter()
         .cloned()
         .partition(|f| UNREAL_TYPES.contains(&extension(f).as_str()));
-    if known.is_empty() {
+    if known.is_empty() && sending.materials.is_empty() {
         return Err("Unreal cannot import any of the selected files".into());
     }
-    let stage = Stage::make(&known)?;
+    let (stage, materials) = stage_all(&known, &sending.materials)?;
     let folder = temp_folder()?;
     let report = folder.join("report.json");
     let job = folder.join("job.json");
-    let files = as_text(&stage.files)?;
-    let text = json!({"files": files, "report": report.to_string_lossy()}).to_string();
-    fs::write(&job, text).map_err(|e| format!("Cannot write to the temp folder: {e}"))?;
-    // the editor reads the command in one go and drops one that arrives in pieces, so the list of
-    // files stays on disk. its path travels as base64, so it is never read as python
+    let files = as_text(&stage.files[..known.len()])?;
+    let text = json!({
+        "files": files,
+        "materials": materials,
+        "report": report.to_string_lossy(),
+    })
+    .to_string();
+    let script = folder.join("import.py");
+    fs::write(&job, text)
+        .and_then(|()| fs::write(&script, UNREAL_SCRIPT))
+        .map_err(|e| format!("Cannot write to the temp folder: {e}"))?;
+    // the editor reads the command in one go and drops one that arrives in pieces, so the script
+    // and the list of files stay on disk. paths travel as base64, never read as python
+    let quoted = |path: &Path| {
+        let path = base64(path.to_string_lossy().as_bytes());
+        format!("base64.b64decode('{path}').decode()")
+    };
     let script = format!(
-        "import base64\nJOB_FILE = base64.b64decode('{}').decode()\n{UNREAL_SCRIPT}",
-        base64(job.to_string_lossy().as_bytes())
+        "import base64\nJOB_FILE = {}\nexec(open({}, encoding='utf-8').read())",
+        quoted(&job),
+        quoted(&script)
     );
     let answer = Link::open(group)
         .map_err(|e| format!("Cannot reach Unreal: {e}"))
@@ -575,18 +653,31 @@ fn send_on(group: SocketAddrV4, editor: &Editor, files: &[PathBuf]) -> Result<St
         let why = answer["result"].as_str().unwrap_or("no reason given");
         return Err(format!("Unreal could not run the import: {why}"));
     };
-    summary(&editor.project, &results, unknown.len())
+    summary(&editor.project, &results, known.len(), unknown.len())
 }
 
-fn summary(project: &str, results: &[[String; 3]], unsupported: usize) -> Result<String, String> {
+/// the report has a row per file and then one per material: name, state and why
+fn summary(
+    project: &str,
+    results: &[[String; 3]],
+    files: usize,
+    unsupported: usize,
+) -> Result<String, String> {
     let with = |state: &'static str| results.iter().filter(move |r| r[1] == state);
-    let done = with("done").count();
-    let mut message = format!("{} sent to Unreal ({project})", files_text(done));
+    let (file_rows, material_rows) = results.split_at(files.min(results.len()));
+    let done = |rows: &[[String; 3]]| {
+        (!rows.is_empty()).then(|| rows.iter().filter(|r| r[1] == "done").count())
+    };
+    let things = things_text(done(file_rows), done(material_rows));
+    let mut message = format!("{things} sent to Unreal ({project})");
     let there: Vec<&str> = with("there").map(|r| r[0].as_str()).collect();
     if !there.is_empty() {
         message += &format!(". Already in /Game/Yoink, left as is: {}", there.join(", "));
     }
-    let failed: Vec<String> = with("failed")
+    // a material can arrive and still have a map that did not
+    let failed: Vec<String> = results
+        .iter()
+        .filter(|r| r[1] == "failed" || !r[2].is_empty())
         .map(|r| format!("{} ({})", r[0], r[2]))
         .collect();
     if !failed.is_empty() {
@@ -595,7 +686,7 @@ fn summary(project: &str, results: &[[String; 3]], unsupported: usize) -> Result
     if unsupported > 0 {
         message += &format!(". {} not supported", files_text(unsupported));
     }
-    if done == 0 && !failed.is_empty() {
+    if with("done").next().is_none() && !failed.is_empty() {
         Err(message)
     } else {
         Ok(message)
@@ -1008,6 +1099,7 @@ fn copy_tree(folder: &Path, files: &[PathBuf]) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::materials::{Map, Role};
 
     fn folder(name: &str) -> PathBuf {
         let folder = std::env::temp_dir().join(format!("yoink-test-{name}-{:x}", unique()));
@@ -1214,10 +1306,21 @@ mod tests {
                     let listed = job.clone();
                     let job: Value = serde_json::from_str(&job).unwrap();
                     // what the editor is told to read is there while it reads
+                    let mut report = Vec::new();
                     for file in job["files"].as_array().unwrap() {
-                        assert!(Path::new(file.as_str().unwrap()).is_file(), "{file}");
+                        let file = Path::new(file.as_str().unwrap());
+                        assert!(file.is_file(), "{}", file.display());
+                        let name = name_of(file);
+                        let state = if name == "b.fbx" { "there" } else { "done" };
+                        report.push(json!([name, state, ""]));
                     }
-                    let report = json!([["a.fbx", "done", ""], ["b.fbx", "there", ""]]);
+                    for material in job["materials"].as_array().unwrap() {
+                        for map in material["maps"].as_array().unwrap() {
+                            assert!(Path::new(map["path"].as_str().unwrap()).is_file(), "{map}");
+                        }
+                        report.push(json!([material["name"], "done", ""]));
+                    }
+                    let report = Value::from(report);
                     fs::write(job["report"].as_str().unwrap(), report.to_string()).unwrap();
                     let data = json!({"success": true, "result": "x}".repeat(100_000)});
                     let answer = editor.message("command_result", Some(&from), Some(data));
@@ -1260,8 +1363,12 @@ mod tests {
         assert_eq!(editors.len(), 1);
         assert_eq!(editors[0].project, "Game");
         let source = folder("fake").join("a 'b' ünï");
-        let files = [file(source.join("a.fbx"), "x"), source.join("x.zip")];
-        let message = send_on(group, &editors[0], &files).unwrap();
+        let files = vec![
+            file(source.join("a.fbx"), "x"),
+            file(source.join("b.fbx"), "x"),
+            source.join("x.zip"),
+        ];
+        let message = send_on(group, &editors[0], &files.into()).unwrap();
         assert!(
             message.starts_with("1 file sent to Unreal (Game)"),
             "{message}"
@@ -1340,11 +1447,53 @@ mod tests {
         beside(2, r"tex\a.png");
     }
 
+    /// two sets with a map of the same name, one of them read only
+    fn sets(library: &Path) -> Vec<Material> {
+        let set = |name: &str, maps: &[(Role, &str)]| Material {
+            name: name.into(),
+            maps: maps
+                .iter()
+                .map(|(role, path)| Map {
+                    role: *role,
+                    path: library.join(path),
+                })
+                .collect(),
+            directx: true,
+        };
+        file(library.join(r"other\a.png"), "other a");
+        vec![
+            set(
+                "wood",
+                &[
+                    (Role::Color, r"m\tex\a.png"),
+                    (Role::Normal, r"shared\abs.png"),
+                ],
+            ),
+            set("stone", &[(Role::Color, r"other\a.png")]),
+        ]
+    }
+
+    /// the maps of a job are copies with the content of their sources
+    fn assert_sets_copied(job: &Value) {
+        assert_eq!(job["materials"][0]["name"], "wood");
+        assert_eq!(job["materials"][0]["directx"], true);
+        assert_eq!(job["materials"][0]["maps"][1]["role"], "normal");
+        for (material, map, text) in [(0, 0, "a"), (0, 1, "s"), (1, 0, "other a")] {
+            let path = job["materials"][material]["maps"][map]["path"]
+                .as_str()
+                .unwrap();
+            assert!(path.contains("yoink-export"), "{path}");
+            assert_eq!(read(path.into()), text);
+        }
+    }
+
     #[test]
     fn blender_only_gets_copies() {
         let (library, files) = models();
+        let materials = sets(&library);
         let before = listing(&library);
-        let command = blender_command(Path::new("blender"), &[], &[], &files).unwrap();
+        let sending = Sending { files, materials };
+        let command = blender_command(Path::new("blender"), &[], &[], &sending).unwrap();
         let args: Vec<String> = command
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
@@ -1354,7 +1503,10 @@ mod tests {
         let root = library.to_string_lossy().to_lowercase();
         assert!(!text.contains(&root), "{text}");
         assert!(!text.replace("\\\\", "\\").contains(&root), "{text}");
-        let job: Vec<(PathBuf, Option<String>)> = serde_json::from_str(&job).unwrap();
+        let job: Value = serde_json::from_str(&job).unwrap();
+        assert_sets_copied(&job);
+        let job: Vec<(PathBuf, Option<String>)> =
+            serde_json::from_value(job["files"].clone()).unwrap();
         let copies: Vec<PathBuf> = job.into_iter().map(|(copy, _)| copy).collect();
         assert_copied(&copies);
         assert_eq!(listing(&library), before);
@@ -1371,11 +1523,14 @@ mod tests {
     #[test]
     fn unreal_only_gets_copies() {
         let (library, files) = models();
+        let materials = sets(&library);
         let before = listing(&library);
         let group = SocketAddrV4::new(Ipv4Addr::new(239, 0, 0, 1), 47_613);
         let server = fake_editor(group, "Game", true);
         let editors = editors_on(group, Duration::from_secs(2)).unwrap();
-        send_on(group, &editors[0], &files).unwrap();
+        let sending = Sending { files, materials };
+        let message = send_on(group, &editors[0], &sending).unwrap();
+        assert_eq!(message, "3 files and 2 materials sent to Unreal (Game)");
         let text = server.join().unwrap().replace("\\\\", "\\").to_lowercase();
         assert!(
             !text.contains(&library.to_string_lossy().to_lowercase()),
@@ -1386,9 +1541,33 @@ mod tests {
     }
 
     #[test]
+    fn reports_on_materials_read_like_those_on_files() {
+        let row = |name: &str, state: &str, why: &str| [name, state, why].map(String::from);
+        let rows = [row("a", "done", ""), row("b", "done", "")];
+        assert_eq!(
+            summary("P", &rows, 0, 0).unwrap(),
+            "2 materials sent to Unreal (P)"
+        );
+        let rows = [
+            row("a", "done", "x.png: not imported"),
+            row("b", "there", ""),
+        ];
+        assert_eq!(
+            summary("P", &rows, 0, 0).unwrap(),
+            "1 material sent to Unreal (P). Already in /Game/Yoink, left as is: b. \
+             Failed: a (x.png: not imported)"
+        );
+        let rows = [row("a", "failed", "no")];
+        assert_eq!(
+            summary("P", &rows, 0, 0).unwrap_err(),
+            "0 materials sent to Unreal (P). Failed: a (no)"
+        );
+    }
+
+    #[test]
     fn a_file_that_cannot_be_copied_stops_the_export() {
         let gone = folder("gone").join("no.fbx");
-        let error = send_to_blender(&[gone]);
+        let error = send_to_blender(&vec![gone].into());
         assert!(error.is_err_and(|e| e.contains("no.fbx") || e.contains("Blender was not found")));
     }
 
@@ -1436,7 +1615,7 @@ mod tests {
                 "--python-exit-code",
                 "1",
             ];
-            let status = blender_command(&exe, &quiet, &after, &files)
+            let status = blender_command(&exe, &quiet, &after, &files.clone().into())
                 .unwrap()
                 .status()
                 .unwrap();
@@ -1455,7 +1634,7 @@ mod tests {
         let project = std::env::var("YOINK_PROJECT").unwrap();
         let editors = unreal_editors().unwrap();
         let editor = editors.iter().find(|e| e.project == project).unwrap();
-        println!("{}", send_to_unreal(editor, &files).unwrap());
+        println!("{}", send_to_unreal(editor, &files.clone().into()).unwrap());
         assert_eq!(listing_of(&files), before);
     }
 

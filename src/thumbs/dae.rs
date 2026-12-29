@@ -453,6 +453,7 @@ impl<'a, 'i> Scene<'a, 'i> {
             },
             texture,
             cutout: false,
+            surface: None,
         }
     }
 

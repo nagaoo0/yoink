@@ -23,6 +23,10 @@ pub struct Settings {
     pub list: bool,
     /// whether the intro video at start is turned off
     pub intro_off: bool,
+    /// whether the daily look for a newer version is turned off
+    pub update_check_off: bool,
+    /// when it last looked, in seconds since 1970
+    pub update_checked: u64,
     /// the line about the tray has been shown
     pub told_about_tray: bool,
     /// coding agents may change tags, collections and links through the local listener
@@ -41,6 +45,8 @@ pub struct Settings {
     pub show_ignored: Vec<String>,
     /// skip the intro and fades
     pub no_animations: bool,
+    /// keys that open quick search from any program; none is the default, empty is off
+    pub quick_shortcut: Option<String>,
 }
 
 fn file(data_dir: &Path) -> PathBuf {

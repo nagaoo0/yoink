@@ -27,6 +27,35 @@ fn the_credit_and_the_licences_can_be_read_in_the_app() {
 }
 
 #[test]
+fn a_newer_version_is_told_and_the_daily_check_can_be_turned_off() {
+    let mut state = State::default();
+    crate::update::notice_scene(&mut state);
+    let mut rt = runtime(state);
+    assert!(shown(&rt, "button", "Update and restart"));
+    assert!(shown(&rt, "button", "What's new"));
+    click(&mut rt, "Later");
+    assert!(rt.find("update-notice").is_none());
+
+    click(&mut rt, "About Yoink");
+    assert!(shown(&rt, "button", "Check for updates"));
+    assert!(shown(&rt, "text", "Yoink 0.2.0 is available"));
+    rt.click_by_role("checkbox", "Look for updates once a day");
+    settle(&mut rt);
+    assert!(rt.state.settings.update_check_off);
+
+    // nothing to install it with, so only the news
+    rt.update(|s, _| {
+        s.about = None;
+        s.update = Default::default();
+        crate::update::notice_scene(s);
+        s.update.installed = false;
+    });
+    settle(&mut rt);
+    assert!(shown(&rt, "button", "What's new"));
+    assert!(!shown(&rt, "button", "Update and restart"));
+}
+
+#[test]
 fn agents_can_be_allowed_and_their_tag_is_there_after_a_restart() {
     let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("target/ui-test-agent")

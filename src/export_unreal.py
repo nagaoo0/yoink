@@ -1,4 +1,4 @@
-# sent to the editor by yoink; JOB_FILE is put in front of this by the sender
+# run in the editor by yoink, which sets JOB_FILE first
 import json
 import os
 import re
@@ -7,32 +7,42 @@ import unreal
 
 FOLDER = "/Game/Yoink"
 MODELS = (".fbx", ".obj", ".gltf", ".glb", ".usd", ".usda", ".usdc", ".usdz", ".abc")
+# which maps a packed one holds, in red, green and blue
+PACKED = {
+    "orm": ("occlusion", "roughness", "metal"),
+    "rma": ("roughness", "metal", "occlusion"),
+    "mra": ("metal", "roughness", "occlusion"),
+}
+# where a map goes. height and specular are only imported
+INPUTS = {
+    "color": "MP_BASE_COLOR",
+    "normal": "MP_NORMAL",
+    "roughness": "MP_ROUGHNESS",
+    "metal": "MP_METALLIC",
+    "occlusion": "MP_AMBIENT_OCCLUSION",
+    "emissive": "MP_EMISSIVE_COLOR",
+    "opacity": "MP_OPACITY_MASK",
+}
 
 
-def bring(path, taken):
-    if not os.path.isfile(path):
-        return "failed", "file not found"
-    stem, extension = os.path.splitext(os.path.basename(path))
+# two of one name in one send must not count as the same asset
+def unused(stem, own_folder, taken):
     base = name = re.sub(r"[^\w-]+", "_", stem)
-    model = extension.lower() in MODELS
-    # two files of one name in one send must not count as the same asset
     number = 1
-    while (model, name.lower()) in taken:
+    while (own_folder, name.lower()) in taken:
         number += 1
         name = f"{base}_{number}"
-    taken.add((model, name.lower()))
+    taken.add((own_folder, name.lower()))
+    return name
+
+
+def filled(folder):
     assets = unreal.get_editor_subsystem(unreal.EditorAssetSubsystem)
-    # a model brings meshes and materials named after its insides, so each one gets its own
-    # folder, or they would collide with those of other files
-    if model:
-        folder = f"{FOLDER}/{name}"
-        # list_assets also sees unsaved ones, does_directory_contain_assets does not
-        there = assets.does_directory_exist(folder) and bool(assets.list_assets(folder))
-    else:
-        folder = FOLDER
-        there = assets.does_asset_exist(f"{FOLDER}/{name}")
-    if there:
-        return "there", ""
+    # list_assets also sees unsaved ones, does_directory_contain_assets does not
+    return assets.does_directory_exist(folder) and bool(assets.list_assets(folder))
+
+
+def import_file(path, folder, name):
     task = unreal.AssetImportTask()
     task.set_editor_property("filename", path)
     task.set_editor_property("destination_path", folder)
@@ -41,11 +51,123 @@ def bring(path, taken):
     task.set_editor_property("replace_existing", False)
     task.set_editor_property("save", False)
     unreal.AssetToolsHelpers.get_asset_tools().import_asset_tasks([task])
-    if not task.get_editor_property("imported_object_paths"):
+    return task.get_editor_property("imported_object_paths")
+
+
+def bring(path, taken):
+    if not os.path.isfile(path):
+        return "failed", "file not found"
+    stem, extension = os.path.splitext(os.path.basename(path))
+    model = extension.lower() in MODELS
+    name = unused(stem, model, taken)
+    # a model brings meshes and materials named after its insides, so each one gets its own
+    # folder, or they would collide with those of other files
+    if model:
+        folder = f"{FOLDER}/{name}"
+        there = filled(folder)
+    else:
+        folder = FOLDER
+        assets = unreal.get_editor_subsystem(unreal.EditorAssetSubsystem)
+        there = assets.does_asset_exist(f"{FOLDER}/{name}")
+    if there:
+        return "there", ""
+    if not import_file(path, folder, name):
         if extension.lower().startswith(".usd"):
             return "failed", "Unreal did not import it, is the USD Importer plugin enabled?"
         return "failed", "Unreal did not import it, see the Output Log"
     return "done", ""
+
+
+# the texture asset set up for its use, and the sampler that reads it
+def import_texture(path, role, folder, name, directx):
+    paths = import_file(path, folder, name)
+    if not paths:
+        raise ValueError("Unreal did not import it")
+    assets = unreal.get_editor_subsystem(unreal.EditorAssetSubsystem)
+    texture = assets.load_asset(paths[0])
+    # an .hdr may arrive as a cube map
+    if not isinstance(texture, unreal.Texture2D):
+        raise ValueError("Unreal did not import it as a flat texture")
+    if role in ("color", "emissive"):
+        linear = os.path.splitext(path)[1].lower() in (".exr", ".hdr")
+        texture.set_editor_property("srgb", not linear)
+        return texture, "SAMPLERTYPE_LINEAR_COLOR" if linear else "SAMPLERTYPE_COLOR"
+    compression = "TC_NORMALMAP" if role == "normal" else "TC_MASKS"
+    settings = getattr(unreal.TextureCompressionSettings, compression)
+    texture.set_editor_property("compression_settings", settings)
+    texture.set_editor_property("srgb", False)
+    if role != "normal":
+        return texture, "SAMPLERTYPE_MASKS"
+    # unreal reads green pointing down, as directx has it
+    texture.set_editor_property("flip_green_channel", not directx)
+    return texture, "SAMPLERTYPE_NORMAL"
+
+
+# a sample per map, wired to the inputs. returns what could not be wired
+def wire(material, textures):
+    library = unreal.MaterialEditingLibrary
+
+    def node(kind, x):
+        return library.create_material_expression(material, kind, x, 0)
+
+    samples = {}
+    for role, (texture, sampler) in textures.items():
+        sample = node(unreal.MaterialExpressionTextureSample, -800)
+        # the texture first, setting it picks a sampler type of its own
+        sample.set_editor_property("texture", texture)
+        sample.set_editor_property("sampler_type", getattr(unreal.MaterialSamplerType, sampler))
+        samples[role] = sample
+
+    # what feeds each use. a map of its own wins over a channel of a packed one
+    uses = {}
+    for packed, holds in PACKED.items():
+        if packed in samples:
+            for channel, role in zip("RGB", holds):
+                uses.setdefault(role, (samples[packed], channel))
+    if "gloss" in samples and "roughness" not in samples:
+        invert = node(unreal.MaterialExpressionOneMinus, -400)
+        library.connect_material_expressions(samples["gloss"], "R", invert, "")
+        uses["roughness"] = invert, ""
+    for role, sample in samples.items():
+        uses[role] = sample, "RGB" if role in ("color", "normal", "emissive") else "R"
+
+    if "opacity" in uses:
+        material.set_editor_property("blend_mode", unreal.BlendMode.BLEND_MASKED)
+    failed = []
+    for role, target in INPUTS.items():
+        if role in uses:
+            source, output = uses[role]
+            target = getattr(unreal.MaterialProperty, target)
+            if not library.connect_material_property(source, output, target):
+                failed.append(f"{role} not connected")
+    library.layout_material_expressions(material)
+    library.recompile_material(material)
+    return failed
+
+
+def make_material(spec, taken):
+    name = unused(spec["name"], True, taken)
+    folder = f"{FOLDER}/{name}"
+    if filled(folder):
+        return "there", ""
+    textures = {}
+    failed = []
+    for entry in spec["maps"]:
+        role, path = entry["role"], entry["path"]
+        try:
+            texture_name = f"T_{name}_{role}"
+            textures[role] = import_texture(path, role, folder, texture_name, spec["directx"])
+        except Exception as error:
+            failed.append(f"{os.path.basename(path)}: {error}")
+    if not textures:
+        return "failed", ", ".join(failed) or "no maps"
+    material = unreal.AssetToolsHelpers.get_asset_tools().create_asset(
+        f"M_{name}", folder, unreal.Material, unreal.MaterialFactoryNew()
+    )
+    if not material:
+        return "failed", "Unreal did not make the material, see the Output Log"
+    failed += wire(material, textures)
+    return "done", ", ".join(failed)
 
 
 with open(JOB_FILE, encoding="utf-8") as handle:
@@ -58,5 +180,11 @@ for path in job["files"]:
     except Exception as error:
         state, why = "failed", str(error)
     results.append([os.path.basename(path), state, why])
+for spec in job["materials"]:
+    try:
+        state, why = make_material(spec, taken)
+    except Exception as error:
+        state, why = "failed", str(error)
+    results.append([spec["name"], state, why])
 with open(job["report"], "w", encoding="utf-8") as handle:
     json.dump(results, handle)

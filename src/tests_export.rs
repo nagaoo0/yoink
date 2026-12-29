@@ -5,10 +5,11 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender};
 
 use rune::{Key, Runtime};
-use yoink::export::{Editor, OnConflict, Program};
+use yoink::export::{App, Editor, OnConflict, Program, Sending};
 use yoink::indexer::{Collection, Lists, Update};
+use yoink::materials::Material;
 
-use crate::exporting::{Done, Job};
+use crate::exporting::{Done, Job, Target};
 use crate::state::{Place, State};
 use crate::tests::{app, click, pick, press, settle};
 
@@ -23,9 +24,11 @@ impl Worker {
         Worker { jobs, answers }
     }
 
-    // the next export, past the lookups for blender
+    // the next export, past the lookups for blender and the others
     fn job(&self) -> Option<Job> {
-        self.jobs.try_iter().find(|j| *j != Job::Blenders)
+        self.jobs
+            .try_iter()
+            .find(|j| !matches!(j, Job::Blenders | Job::Apps))
     }
 
     fn answer(&self, rt: &mut Runtime<State>, done: Done) {
@@ -66,7 +69,7 @@ fn focused(rt: &mut Runtime<State>) -> String {
 fn the_button_sends_once_and_remembers_the_target() {
     let (mut rt, worker) = selected();
     click(&mut rt, "Export 2 to Blender");
-    assert_eq!(worker.job(), Some(Job::Blender(files(&rt))));
+    assert_eq!(worker.job(), Some(Job::Blender(files(&rt).into())));
     assert_eq!(rt.state.settings.target, "Blender");
 
     click(&mut rt, "Sending to Blender");
@@ -80,9 +83,74 @@ fn the_button_sends_once_and_remembers_the_target() {
     assert!(rt.state.error.is_none());
 
     press(&mut rt, Key::Command('e'));
-    assert_eq!(worker.job(), Some(Job::Blender(files(&rt))));
+    assert_eq!(worker.job(), Some(Job::Blender(files(&rt).into())));
     worker.answer(&mut rt, Done::Sent(Err("Blender did not start".into())));
     assert_eq!(rt.state.error.as_deref(), Some("Blender did not start"));
+}
+
+#[test]
+fn materials_are_sent_one_export_at_a_time() {
+    let mut rt = app();
+    let worker = Worker::on(&mut rt);
+    let materials = vec![Material {
+        name: "wood".into(),
+        maps: Vec::new(),
+        directx: false,
+    }];
+    let sending = Sending {
+        materials: materials.clone(),
+        ..Sending::default()
+    };
+    rt.update(|s, _| s.send_materials(Target::Folder, materials.clone()));
+    assert_eq!(worker.job(), None);
+    rt.update(|s, _| s.send_materials(Target::Unreal, materials.clone()));
+    assert_eq!(worker.job(), Some(Job::FindUnreal(sending.clone())));
+    rt.update(|s, _| s.send_materials(Target::Blender, materials.clone()));
+    assert_eq!(worker.job(), None);
+    let said = rt.state.exporting.done.clone().unwrap();
+    assert_eq!(said, "One export at a time. Still sending to Unreal");
+    worker.answer(&mut rt, Done::Sent(Ok("1 material sent".into())));
+    rt.update(|s, _| s.send_materials(Target::Blender, materials.clone()));
+    assert_eq!(worker.job(), Some(Job::Blender(sending)));
+}
+
+#[test]
+fn installed_apps_are_offered_and_remembered() {
+    let (mut rt, worker) = selected();
+    rt.state.exporting.apps = vec![App::Houdini, App::Painter];
+    click(&mut rt, "Choose where to export");
+    // no maya here
+    assert!(rt.find("to-maya").is_none() && rt.find("to-painter").is_some());
+    rt.click("to-houdini");
+    settle(&mut rt);
+    assert_eq!(worker.job(), Some(Job::App(App::Houdini, files(&rt))));
+    assert_eq!(rt.state.settings.target, "Houdini");
+    worker.answer(&mut rt, Done::Sent(Ok("1 file sent to Houdini".into())));
+    assert!(rt.find_by_role("button", "Export 2 to Houdini").is_ok());
+
+    // gone from the computer: back to blender
+    rt.state.exporting.apps.clear();
+    settle(&mut rt);
+    assert!(rt.find_by_role("button", "Export 2 to Blender").is_ok());
+
+    // nothing it takes: a copy
+    rt.state.exporting.apps = vec![App::Houdini];
+    click(&mut rt, "moss.mat");
+    assert!(rt.find_by_role("button", "Copy to folder").is_ok());
+
+    rt.update(|s, _| s.add_program(r"C:\a\Maya.exe".into()));
+    assert_eq!(rt.state.settings.programs[0].name, "Maya 2");
+}
+
+#[test]
+fn files_blender_cannot_take_are_offered_a_copy() {
+    let mut rt = app();
+    rt.state.exporting.blenders = vec!["blender.exe".into()];
+    click(&mut rt, "moss.mat");
+    assert!(rt.find_by_role("button", "Copy to folder").is_ok());
+    rt.click("export-targets");
+    settle(&mut rt);
+    assert!(rt.find("to-blender").is_none() && rt.find("to-unreal").is_none());
 }
 
 #[test]
@@ -117,7 +185,7 @@ fn ctrl_e_works_from_the_search_field_and_needs_a_selection() {
     click(&mut rt, "knight_armor.obj");
     press(&mut rt, Key::Command('f'));
     press(&mut rt, Key::Command('e'));
-    assert!(matches!(worker.job(), Some(Job::Blender(f)) if f.len() == 1));
+    assert!(matches!(worker.job(), Some(Job::Blender(s)) if s.files.len() == 1));
 }
 
 #[test]
@@ -140,7 +208,7 @@ fn the_list_is_used_with_the_keyboard() {
     press(&mut rt, Key::Down);
     press(&mut rt, Key::Enter);
     settle(&mut rt);
-    assert_eq!(worker.job(), Some(Job::FindUnreal(files(&rt))));
+    assert_eq!(worker.job(), Some(Job::FindUnreal(files(&rt).into())));
     assert!(!rt.state.exporting.menu);
     assert_eq!(rt.state.settings.target, "Unreal Engine");
 }
@@ -148,7 +216,7 @@ fn the_list_is_used_with_the_keyboard() {
 #[test]
 fn unreal_asks_to_try_again_or_which_project() {
     let (mut rt, worker) = selected();
-    let files = files(&rt);
+    let files: Sending = files(&rt).into();
     rt.state.settings.target = "Unreal Engine".into();
     settle(&mut rt);
     click(&mut rt, "Export 2 to Unreal");
@@ -287,7 +355,7 @@ fn missing_files_are_left_out() {
 
     press(&mut rt, Key::Command('a'));
     press(&mut rt, Key::Command('e'));
-    assert_eq!(worker.job(), Some(Job::Blender(vec![there.into()])));
+    assert_eq!(worker.job(), Some(Job::Blender(vec![there.into()].into())));
     worker.answer(&mut rt, Done::Sent(Ok("1 file sent to Blender".into())));
     let said = rt.state.exporting.done.clone().unwrap();
     assert_eq!(said, "1 file sent to Blender. 2 missing files left out");

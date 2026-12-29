@@ -8,6 +8,7 @@ use std::sync::Arc;
 use image::RgbaImage;
 
 use super::render::{self, View};
+use super::surface::Surface;
 
 /// "no normal" or "no uv" in a triangle corner
 pub const NONE: u32 = u32::MAX;
@@ -47,6 +48,8 @@ pub struct Material {
     pub texture: Option<Arc<RgbaImage>>,
     /// see-through texels are holes
     pub cutout: bool,
+    /// a whole texture set, which takes the place of the colour and texture
+    pub surface: Option<Arc<Surface>>,
 }
 
 pub fn thumbnail(path: &Path) -> Result<RgbaImage, String> {
@@ -73,7 +76,7 @@ pub fn load(path: &Path) -> Result<Mesh, String> {
     mesh.finish()
 }
 
-fn starts_binary(path: &Path) -> bool {
+pub(super) fn starts_binary(path: &Path) -> bool {
     let mut start = [0; 512];
     let read = std::fs::File::open(path).and_then(|mut file| file.read(&mut start));
     read.is_ok_and(|n| start[..n].contains(&0))
@@ -96,6 +99,7 @@ impl Mesh {
                 color: GREY,
                 texture: None,
                 cutout: false,
+                surface: None,
             }],
             fit: Vec::new(),
             center: [0.0; 3],
@@ -347,7 +351,7 @@ pub(super) fn normalize(v: [f32; 3]) -> [f32; 3] {
 
 // fbx and obj
 
-fn load_ufbx(path: &Path) -> Result<Mesh, String> {
+pub(super) fn ufbx_scene(path: &Path) -> Result<ufbx::SceneRoot, String> {
     let name = path.to_str().ok_or("the file name cannot be opened")?;
     let beside = |file: &str, _: &ufbx::OpenFileInfo| {
         let file = may_open(file, name).then(|| std::fs::File::open(file).ok())?;
@@ -368,11 +372,14 @@ fn load_ufbx(path: &Path) -> Result<Mesh, String> {
         target_axes: ufbx::CoordinateAxes::right_handed_y_up(),
         ..Default::default()
     };
-    let scene = ufbx::load_file(name, options).map_err(|error| {
+    ufbx::load_file(name, options).map_err(|error| {
         let description: &str = &error.description;
         format!("could not be read: {}", description.to_lowercase())
-    })?;
+    })
+}
 
+fn load_ufbx(path: &Path) -> Result<Mesh, String> {
+    let scene = ufbx_scene(path)?;
     let mut mesh = Mesh::new();
     let mut textures = Textures::beside(path);
     let mut materials = HashMap::new();
@@ -493,6 +500,7 @@ fn ufbx_material(material: &ufbx::Material, textures: &mut Textures) -> Material
         },
         texture,
         cutout: false,
+        surface: None,
     }
 }
 
@@ -571,6 +579,7 @@ fn load_gltf(path: &Path) -> Result<Mesh, String> {
                 },
                 texture,
                 cutout: material.alpha_mode() == gltf::material::AlphaMode::Mask,
+                surface: None,
             })
         })
         .collect();

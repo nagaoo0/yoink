@@ -46,7 +46,7 @@ impl State {
         (path.to_owned(), self.queued_paths(), total)
     }
 
-    fn open_queued(&mut self) {
+    pub(crate) fn open_queued(&mut self) {
         self.armed_delete = None;
         self.queued_open = true;
     }
@@ -349,7 +349,7 @@ pub fn overlay(s: &State) -> Option<El> {
         )
         .child(
             text(
-                "Coding agents can only suggest files and folders. Delete puts one in the Windows Recycle Bin and leaves it alone if Windows cannot. Keep removes it from this list.",
+                "Files and folders suggested by coding agents or picked in Find duplicates. Delete puts one in the Windows Recycle Bin and leaves it alone if Windows cannot. Keep removes it from this list.",
             )
             .w_full()
             .wrap()

@@ -14,8 +14,8 @@ use crate::preview::Previews;
 use crate::state::State;
 use crate::ui;
 
-struct App {
-    rt: Runtime<State>,
+pub(crate) struct App {
+    pub(crate) rt: Runtime<State>,
     now: f64,
 }
 
@@ -26,7 +26,7 @@ impl App {
     }
 
     // stands in for the waker and the clock until `done`, or for `seconds`
-    fn run(&mut self, seconds: f64) {
+    pub(crate) fn run(&mut self, seconds: f64) {
         for _ in 0..(seconds * 60.0) as usize {
             self.frame();
             self.rt.update(|s, tx| {
@@ -39,7 +39,7 @@ impl App {
         self.frame();
     }
 
-    fn until(&mut self, what: &str, done: impl Fn(&mut App) -> bool) {
+    pub(crate) fn until(&mut self, what: &str, done: impl Fn(&mut App) -> bool) {
         let start = Instant::now();
         while !done(self) {
             assert!(
@@ -51,7 +51,7 @@ impl App {
         }
     }
 
-    fn press(&mut self, key: Key) {
+    pub(crate) fn press(&mut self, key: Key) {
         self.rt.key(KeyEvent {
             key,
             mods: Mods::NONE,
@@ -59,24 +59,24 @@ impl App {
         self.run(0.05);
     }
 
-    fn space(&mut self) {
+    pub(crate) fn space(&mut self) {
         self.press(Key::Text(" ".into()));
     }
 
-    fn click(&mut self, name: &str) {
+    pub(crate) fn click(&mut self, name: &str) {
         self.rt.click_by_role("button", name);
         self.run(0.05);
     }
 
-    fn focused(&self) -> Option<String> {
+    pub(crate) fn focused(&self) -> Option<String> {
         self.rt.presented_focus_key().map(str::to_owned)
     }
 
-    fn large(&self) -> bool {
+    pub(crate) fn large(&self) -> bool {
         crate::preview::is_open(&self.rt.state)
     }
 
-    fn selected(&self) -> String {
+    pub(crate) fn selected(&self) -> String {
         let file = self.rt.state.selection.single().expect("one file");
         file.name().to_owned()
     }
@@ -133,7 +133,7 @@ fn app() -> App {
     app_in(files(), &["a.wav", "b.png", "c.obj", "d.txt"])
 }
 
-fn app_in(dir: &Path, names: &[&str]) -> App {
+pub(crate) fn app_in(dir: &Path, names: &[&str]) -> App {
     let root = dir.to_string_lossy().into_owned();
     let files = names.iter().map(|name| {
         let path = dir.join(name).to_string_lossy().into_owned();

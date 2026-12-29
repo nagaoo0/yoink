@@ -2,8 +2,8 @@
 //! neither crash nor stall the app. a thread here keeps the camera and talks to it: one request
 //! at a time, so whatever piles up while a frame is drawn collapses into the newest view.
 //!
-//! to the child, a line each: `load <path>`, `draw w h samples yaw pitch zoom panx pany`,
-//! `unload`. back from it: a kind byte, a u32 length and that many bytes
+//! to the child, a line each: `load <path>`, `material <json>`,
+//! `draw w h samples yaw pitch zoom panx pany`, `unload`. back from it: a kind byte, a u32 length and that many bytes
 
 use std::fs::File;
 use std::io::{self, BufRead, Read, Write};
@@ -27,7 +27,8 @@ use windows_sys::Win32::System::JobObjects::{
 };
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
-use crate::thumbs::{mesh, render};
+use crate::materials::Material;
+use crate::thumbs::{mesh, render, surface};
 
 const MEMORY: usize = 6 << 30;
 const LOAD_LIMIT: Duration = Duration::from_secs(120);
@@ -56,7 +57,7 @@ pub enum State {
 
 #[derive(Clone)]
 pub struct Status {
-    /// empty when nothing is open
+    /// empty when nothing is open, the first map for a material
     pub path: PathBuf,
     pub state: State,
     /// always the same handle. new frames repaint it without the view running again
@@ -73,7 +74,13 @@ struct Shared {
 }
 
 enum Message {
-    Open(u64, PathBuf),
+    /// the line for the child, none when a name in it cannot be written
+    Open {
+        model: u64,
+        line: Option<String>,
+        /// the camera stays where it is
+        keep: bool,
+    },
     Close(u64),
     Resize(u32, u32, f32),
     Orbit(f32, f32),
@@ -138,8 +145,31 @@ impl Viewer {
 
     /// loads another model, any earlier one is dropped at once
     pub fn open(&self, path: &Path) {
+        let line = path.to_str().map(|path| format!("load {path}"));
         let model = self.switch(path.into(), State::Loading);
-        self.send(Message::Open(model, path.into()));
+        self.send(Message::Open {
+            model,
+            line,
+            keep: false,
+        });
+    }
+
+    /// like `open`, for a sphere that wears the maps
+    pub fn open_material(&self, material: &Material) {
+        self.wear(material, false);
+    }
+
+    /// other maps on the sphere that is open, seen from where it was
+    pub fn change_material(&self, material: &Material) {
+        self.wear(material, true);
+    }
+
+    fn wear(&self, material: &Material, keep: bool) {
+        let json = serde_json::to_string(material).ok();
+        let line = json.map(|json| format!("material {json}"));
+        let first = material.maps.first().map(|map| map.path.clone());
+        let model = self.switch(first.unwrap_or_default(), State::Loading);
+        self.send(Message::Open { model, line, keep });
     }
 
     pub fn close(&self) {
@@ -332,7 +362,7 @@ impl Manager {
 
     fn handle(&mut self, message: Message) {
         match message {
-            Message::Open(model, path) => self.load(model, &path),
+            Message::Open { model, line, keep } => self.load(model, line, keep),
             Message::Close(model) => {
                 self.model = model;
                 // a load cannot be interrupted, so the child goes
@@ -403,18 +433,19 @@ impl Manager {
         self.moved = Instant::now();
     }
 
-    fn load(&mut self, model: u64, path: &Path) {
+    fn load(&mut self, model: u64, line: Option<String>, keep: bool) {
         self.model = model;
         self.closed = None;
-        self.camera = Camera::default();
+        if !keep {
+            self.camera = Camera::default();
+        }
         self.quality = 1.0;
         if matches!(self.work, Work::Loading(_)) {
             self.stop();
         }
-        let Some(path) = path.to_str() else {
+        let Some(line) = line else {
             return self.fail("the file name cannot be read");
         };
-        let line = format!("load {path}");
         // twice: the kept child may have died while idle
         for _ in 0..2 {
             if self.child.is_none() {
@@ -656,23 +687,11 @@ fn answer(input: impl BufRead, mut out: impl Write) {
         let Ok(line) = line else { break };
         let (command, rest) = line.split_once(' ').unwrap_or((&line, ""));
         let sent = match command {
-            "load" => {
+            "load" | "material" => {
                 // the old one goes first, they can be large
                 drop(model.take());
-                match mesh::load(Path::new(rest)) {
-                    Ok(mesh) => {
-                        let textures = mesh
-                            .materials
-                            .iter()
-                            .filter(|m| m.texture.is_some())
-                            .count();
-                        let stats = format!(
-                            "triangles={} vertices={} materials={} textures={}",
-                            mesh.triangles.len(),
-                            mesh.positions.len(),
-                            mesh.materials.len().saturating_sub(1),
-                            textures
-                        );
+                match open(command, rest) {
+                    Ok((mesh, stats)) => {
                         model = Some(mesh);
                         send(&mut out, READY, &[stats.as_bytes()])
                     }
@@ -696,6 +715,32 @@ fn answer(input: impl BufRead, mut out: impl Write) {
             break;
         }
     }
+}
+
+/// the model or material a line asks for, and its stats
+fn open(command: &str, rest: &str) -> Result<(mesh::Mesh, String), String> {
+    if command == "material" {
+        let material: Material =
+            serde_json::from_str(rest).map_err(|_| "the material cannot be read")?;
+        let mesh = surface::sphere(&material)?;
+        let surfaces = mesh.materials.iter().filter_map(|m| m.surface.as_ref());
+        let stats = format!("maps={}", surfaces.map(|s| s.count()).sum::<usize>());
+        return Ok((mesh, stats));
+    }
+    let mesh = mesh::load(Path::new(rest))?;
+    let textures = mesh
+        .materials
+        .iter()
+        .filter(|m| m.texture.is_some())
+        .count();
+    let stats = format!(
+        "triangles={} vertices={} materials={} textures={}",
+        mesh.triangles.len(),
+        mesh.positions.len(),
+        mesh.materials.len().saturating_sub(1),
+        textures
+    );
+    Ok((mesh, stats))
 }
 
 fn send(out: &mut impl Write, kind: u8, parts: &[&[u8]]) -> io::Result<()> {
@@ -747,6 +792,44 @@ mod tests {
         assert_eq!(camera.zoom, ZOOM.0);
     }
 
+    /// the kind and payload of each reply
+    fn replies(mut out: &[u8]) -> Vec<(u8, &[u8])> {
+        let mut replies = Vec::new();
+        while let [kind, a, b, c, d, tail @ ..] = out {
+            let (payload, after) = tail.split_at(u32::from_le_bytes([*a, *b, *c, *d]) as usize);
+            replies.push((*kind, payload));
+            out = after;
+        }
+        replies
+    }
+
+    #[test]
+    fn child_shows_a_material() {
+        let file = std::env::temp_dir().join(format!("yoink-view-{}.png", std::process::id()));
+        image::RgbImage::from_pixel(2, 2, image::Rgb([200, 100, 50]))
+            .save(&file)
+            .unwrap();
+        let material = Material {
+            name: "a \"b\"\n c".into(),
+            maps: vec![crate::materials::Map {
+                role: crate::materials::Role::Color,
+                path: file.clone(),
+            }],
+            directx: false,
+        };
+        let json = serde_json::to_string(&material).unwrap();
+        let input = format!("material {{}}\nmaterial {json}\ndraw 6 4 2 35 24 1 0 0 0 0\n");
+        let mut out = Vec::new();
+        answer(input.as_bytes(), &mut out);
+        std::fs::remove_file(&file).unwrap();
+
+        let replies = replies(&out);
+        let kinds: Vec<u8> = replies.iter().map(|r| r.0).collect();
+        assert_eq!(kinds, [FAILED, READY, FRAME]);
+        assert_eq!(parse_stats(replies[1].1), [("maps".to_owned(), 1)]);
+        assert_eq!(replies[2].1.len(), 8 + 6 * 4 * 4);
+    }
+
     #[test]
     fn child_answers() {
         let file = std::env::temp_dir().join(format!("yoink-view-{}.obj", std::process::id()));
@@ -759,13 +842,7 @@ mod tests {
         answer(input.as_bytes(), &mut out);
         std::fs::remove_file(&file).unwrap();
 
-        let mut replies = Vec::new();
-        let mut rest = &out[..];
-        while let [kind, a, b, c, d, tail @ ..] = rest {
-            let (payload, after) = tail.split_at(u32::from_le_bytes([*a, *b, *c, *d]) as usize);
-            replies.push((*kind, payload));
-            rest = after;
-        }
+        let replies = replies(&out);
         let kinds: Vec<u8> = replies.iter().map(|r| r.0).collect();
         assert_eq!(kinds, [FAILED, FAILED, READY, FRAME]);
         let frame = replies[3].1;

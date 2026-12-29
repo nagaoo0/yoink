@@ -21,17 +21,18 @@ use crate::format::{date_label, size_label};
 use crate::grid::extension;
 use crate::state::State;
 use crate::theme;
+use crate::video_view::{self, Clip};
 use crate::widgets::{button, checker, filled_button, thumbnail};
 
 /// the longest side of the picture in the large preview
 const PICTURE_SIDE: u32 = 8192;
-/// how long the selection rests before its model or sound is loaded, seconds
+/// how long the selection rests before its model, sound or video is loaded, seconds
 const REST: f64 = 0.3;
 const WHEEL_STEP: f32 = 1.2;
 const MAX_ZOOM: f32 = 32.0;
 /// pointer travel one press of an arrow key stands for
 const KEY_STEP: f32 = 20.0;
-const SEEK_STEP: f32 = 0.05;
+pub(crate) const SEEK_STEP: f32 = 0.05;
 /// where the waveform begins and ends in its thumbnail, as fractions of the width
 const WAVE: (f32, f32) = (24.0 / 512.0, 488.0 / 512.0);
 
@@ -40,16 +41,21 @@ pub struct Previews {
     player: Player,
     loader: Loader,
     /// the file shown large
-    large: Option<Arc<File>>,
-    /// the file the viewer, the player and the picture are about
-    subject: Option<Arc<File>>,
-    /// when the subject's model or sound is to be loaded
-    due: Option<f64>,
+    pub(crate) large: Option<Arc<File>>,
+    /// the file the viewer, the player, the clip and the picture are about
+    pub(crate) subject: Option<Arc<File>>,
+    /// when the subject's model, sound or video is to be loaded
+    pub(crate) due: Option<f64>,
     /// the details show the live 3d view instead of the thumbnail
     live: bool,
     sound: player::Status,
-    /// the subject's sound was started and not paused since, even if it has ended
-    sounding: bool,
+    /// the subject's sound or video was started and not paused since, even if it has ended
+    pub(crate) sounding: bool,
+    /// the subject's video
+    pub(crate) clip: Option<Clip>,
+    /// videos play without sound, for the rest of the session
+    pub(crate) muted: bool,
+    pub(crate) wake: Waker,
     /// the large picture, or why there is none. none while it is on its way
     picture: Option<Result<Full, String>>,
     asked: bool,
@@ -72,9 +78,10 @@ pub struct Previews {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Media {
+pub(crate) enum Media {
     Model,
     Sound,
+    Video,
     Picture,
     Other,
 }
@@ -86,6 +93,7 @@ fn media(file: &File) -> Media {
     match extension(file.name()).as_str() {
         "FBX" | "OBJ" | "GLTF" | "GLB" | "STL" | "PLY" | "DAE" => Media::Model,
         "WAV" | "MP3" | "OGG" | "AIF" | "AIFF" | "FLAC" | "M4A" | "AAC" => Media::Sound,
+        "MP4" | "MOV" | "AVI" | "MKV" | "WEBM" | "WMV" | "M4V" => Media::Video,
         "PNG" | "JPG" | "JPEG" | "TGA" | "TIF" | "TIFF" | "EXR" | "HDR" | "PSD" | "PSB" | "SVG"
         | "BMP" | "GIF" | "WEBP" | "DDS" => Media::Picture,
         _ => Media::Other,
@@ -94,10 +102,11 @@ fn media(file: &File) -> Media {
 
 // what has the focus in the large preview. each kind has a key of its own, so that
 // its size is taken when the arrows lead from one kind to another
-fn stage(media: Media) -> &'static str {
+pub(crate) fn stage(media: Media) -> &'static str {
     match media {
         Media::Model => "stage-3d",
         Media::Sound => "stage-wave",
+        Media::Video => "stage-video",
         Media::Picture => "stage-picture",
         Media::Other => "preview-close",
     }
@@ -123,13 +132,16 @@ impl Previews {
         Previews {
             viewer: Viewer::new(exe.clone(), wake.clone()),
             player,
-            loader: Loader::start(exe, wake),
+            loader: Loader::start(exe, wake.clone()),
             large: None,
             subject: None,
             due: None,
             live: false,
             sound: player::Status::default(),
             sounding: false,
+            clip: None,
+            muted: false,
+            wake,
             picture: None,
             asked: false,
             small: (0, 0, 1.0),
@@ -187,6 +199,7 @@ impl Previews {
     fn switch(&mut self, subject: Option<Arc<File>>, now: f64) {
         self.player.close();
         self.sounding = false;
+        self.clip = None;
         if self.viewer.status().state != viewer::State::Closed {
             self.viewer.close();
         }
@@ -197,7 +210,7 @@ impl Previews {
         let rest = if self.large.is_some() { 0.0 } else { REST };
         self.due = subject
             .as_ref()
-            .filter(|f| matches!(media(f), Media::Model | Media::Sound))
+            .filter(|f| matches!(media(f), Media::Model | Media::Sound | Media::Video))
             .map(|_| now + rest);
         self.subject = subject;
     }
@@ -210,7 +223,7 @@ impl Previews {
         stat.filter(|_| mine).map(|(_, count)| *count)
     }
 
-    /// lets go of the model, the sound and the pictures; the next poll loads them again
+    /// lets go of the model, the sound, the video and the pictures; the next poll loads them again
     pub fn rest(&mut self) {
         self.switch(None, 0.0);
     }
@@ -229,6 +242,9 @@ impl Previews {
         match media(file) {
             Media::Model if self.viewer.status().path != path => self.viewer.open(path),
             Media::Sound if self.player.status().path != path => self.player.load(path),
+            Media::Video if self.clip.is_none() => {
+                self.clip = Some(Clip::new(&file.path, &self.wake));
+            }
             _ => {}
         }
     }
@@ -244,6 +260,14 @@ impl Previews {
             self.due = None;
         }
         Some(&self.viewer)
+    }
+
+    fn toggle(&mut self) {
+        match self.subject.as_deref().map(media) {
+            Some(Media::Video) => self.toggle_video(),
+            Some(Media::Sound) => self.toggle_sound(),
+            _ => {}
+        }
     }
 
     fn toggle_sound(&mut self) {
@@ -385,6 +409,9 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
         p.sound = sound;
         changed = true;
     }
+    if let Some(clip) = &mut p.clip {
+        changed |= clip.poll(tx);
+    }
     changed
 }
 
@@ -422,7 +449,7 @@ pub fn open_current(s: &mut State, tx: &mut Tx) -> bool {
     open(s, file)
 }
 
-fn open(s: &mut State, file: Arc<File>) -> bool {
+pub(crate) fn open(s: &mut State, file: Arc<File>) -> bool {
     let Some(p) = &mut s.previews else {
         return false;
     };
@@ -440,6 +467,9 @@ fn close(s: &mut State, tx: &mut Tx) {
     let Some(p) = &mut s.previews else { return };
     let Some(file) = p.large.take() else { return };
     p.player.pause();
+    if let Some(clip) = &p.clip {
+        clip.pause();
+    }
     p.sounding = false;
     let (w, h, scale) = p.small;
     p.viewer.resize(w, h, scale);
@@ -467,8 +497,8 @@ fn step(s: &mut State, by: isize, tx: &mut Tx) {
     p.moved = true;
     // at once rather than at the next poll, so that listening can carry on
     p.switch(Some(next.clone()), tx.clock());
-    if sounding && media(&next) == Media::Sound {
-        p.toggle_sound();
+    if sounding && matches!(media(&next), Media::Sound | Media::Video) {
+        p.toggle();
     }
     tx.focus_when_shown(stage(media(&next)), tx.focus_visible());
     // a selection of several stays as it is
@@ -482,7 +512,7 @@ fn step(s: &mut State, by: isize, tx: &mut Tx) {
 
 // --- views
 
-fn thumb(s: &State, file: &Arc<File>) -> El {
+pub(crate) fn thumb(s: &State, file: &Arc<File>) -> El {
     thumbnail(s, file, SIDE as f32, true).w_full().h_full()
 }
 
@@ -495,6 +525,7 @@ pub fn inline(s: &State, file: &Arc<File>) -> El {
     frame.child(match media(file) {
         Media::Model => model(s, p, file, false),
         Media::Sound => sound(s, p, file, false),
+        Media::Video => video_view::view(s, p, file, false),
         Media::Picture => {
             let file = file.clone();
             button("open-large", "Open large preview")
@@ -511,7 +542,7 @@ pub fn inline(s: &State, file: &Arc<File>) -> El {
 }
 
 // a few words on top of a preview, along its lower edge
-fn pill(words: String) -> El {
+pub(crate) fn pill(words: String) -> El {
     text(words)
         .max_w_full()
         .px(theme::GAP)
@@ -521,7 +552,7 @@ fn pill(words: String) -> El {
         .color(theme::text())
 }
 
-fn along_bottom(child: El) -> El {
+pub(crate) fn along_bottom(child: El) -> El {
     row()
         .pin(Some(theme::GAP), None, Some(theme::GAP), Some(theme::GAP))
         .center()
@@ -750,7 +781,7 @@ fn model(s: &State, p: &Previews, file: &Arc<File>, large: bool) -> El {
     view.child(bar.pin(Some(theme::GAP), Some(theme::GAP), Some(theme::GAP), None))
 }
 
-fn time(d: Duration) -> String {
+pub(crate) fn time(d: Duration) -> String {
     let secs = d.as_secs();
     format!("{}:{:02}", secs / 60, secs % 60)
 }
@@ -981,6 +1012,11 @@ fn facts(p: &Previews, file: &File) -> String {
     if p.sound.path == Path::new(&file.path) && !p.sound.duration.is_zero() {
         facts.push(time(p.sound.duration));
     }
+    if media(file) == Media::Video
+        && let Some(clip) = &p.clip
+    {
+        facts.extend(clip.facts());
+    }
     facts.join(" · ")
 }
 
@@ -1021,6 +1057,7 @@ pub fn large(s: &State) -> Option<El> {
     let stage = match media(file) {
         Media::Model => model(s, p, file, true),
         Media::Sound => sound(s, p, file, true),
+        Media::Video => video_view::view(s, p, file, true),
         Media::Picture => picture(s, p, file),
         Media::Other => thumb(s, file),
     };
@@ -1053,14 +1090,14 @@ fn dialog_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         .previews
         .as_ref()
         .and_then(|p| p.large.as_ref())
-        .is_some_and(|f| media(f) == Media::Sound);
+        .is_some_and(|f| matches!(media(f), Media::Sound | Media::Video));
     match ev.key {
         _ if is_space(ev) => close(s, tx),
         Key::Left if !ev.mods.shift => step(s, -1, tx),
         Key::Right if !ev.mods.shift => step(s, 1, tx),
-        Key::Enter if playable && tx.focused() != Some("preview-close") => {
+        Key::Enter if playable && !matches!(tx.focused(), Some("preview-close" | "mute")) => {
             if let Some(p) = &mut s.previews {
-                p.toggle_sound();
+                p.toggle();
             }
         }
         _ => return false,

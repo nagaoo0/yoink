@@ -2,7 +2,8 @@
 //! the parent writes a path per line, the child answers each with a status byte,
 //! a u32 length and that many bytes: the encoded picture or the reason as text.
 //! a line `<side><tab><path>` asks for a large picture instead, answered with raw rgba
-//! and after it its width and height and those of the file, as u32
+//! and after it its width and height and those of the file, as u32.
+//! a line `measure<tab><path>` asks what a model holds, answered with json
 
 use std::io::{self, BufRead, Read, Write};
 use std::os::windows::io::AsRawHandle;
@@ -13,6 +14,8 @@ use std::sync::OnceLock;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
+
+use super::measure::Measured;
 
 use windows_sys::Win32::Foundation::FILETIME;
 use windows_sys::Win32::System::Diagnostics::Debug::{
@@ -33,6 +36,8 @@ const MEMORY: usize = 4 << 30;
 const PICTURE: u8 = 0;
 const FAILED: u8 = 1;
 const UNAVAILABLE: u8 = 2;
+/// in place of a side length, for a model to be measured
+const MEASURE: &str = "measure";
 /// tells a child that nobody is waiting at the screen for its work
 const BACKGROUND: &str = "--background";
 const UNREADABLE_NAME: &str = "the file name has characters that cannot be read";
@@ -47,9 +52,7 @@ pub enum Answer {
 
 /// the child end, run by `--thumb-worker`
 pub fn serve() {
-    // a crash should end the process, not wait behind a dialog
-    // SAFETY: only sets a flag of this process
-    unsafe { SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX) };
+    quiet_crashes();
     // low disk and memory priority too. of the thread, not the process: in that mode windows
     // also keeps the working set tiny, and a large picture would page all the way
     if std::env::args().any(|a| a == BACKGROUND) {
@@ -60,11 +63,8 @@ pub fn serve() {
     for line in io::stdin().lock().lines() {
         let Ok(line) = line else { break };
         // no path on windows holds a tab
-        let (side, path) = match line.split_once('\t') {
-            Some((side, path)) => (side.parse().ok(), path),
-            None => (None, line.as_str()),
-        };
-        let (status, payload) = answer(Path::new(path), side);
+        let (what, path) = line.split_once('\t').unwrap_or(("", &line));
+        let (status, payload) = answer(Path::new(path), what);
         let sent = out
             .write_all(&[status])
             .and_then(|()| out.write_all(&(payload.len() as u32).to_le_bytes()))
@@ -76,7 +76,13 @@ pub fn serve() {
     }
 }
 
-fn answer(path: &Path, side: Option<u32>) -> (u8, Vec<u8>) {
+/// a crash should end the process, not wait behind a dialog
+pub(crate) fn quiet_crashes() {
+    // SAFETY: only sets a flag of this process
+    unsafe { SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX) };
+}
+
+fn answer(path: &Path, what: &str) -> (u8, Vec<u8>) {
     // a drive that is gone or a file another program has locked
     let readable = || {
         std::fs::File::open(path)
@@ -87,9 +93,13 @@ fn answer(path: &Path, side: Option<u32>) -> (u8, Vec<u8>) {
     if !readable() {
         return unavailable();
     }
-    let made = match side {
-        Some(side) => large(path, side),
-        None => super::make(path).and_then(super::picture::encode),
+    let made = if what == MEASURE {
+        super::measure::measure(path)
+            .and_then(|m| serde_json::to_vec(&m).map_err(|e| e.to_string()))
+    } else if let Ok(side) = what.parse() {
+        large(path, side)
+    } else {
+        super::make(path).and_then(super::picture::encode)
     };
     match made {
         Ok(picture) => (PICTURE, picture),
@@ -148,6 +158,19 @@ impl Worker {
             return Answer::Failed(UNREADABLE_NAME.into());
         }
         self.ask(&format!("{side}\t{path}"))
+    }
+
+    /// what a model holds, or why it cannot be read. none says nothing about
+    /// the file, so it is not worth remembering
+    pub fn measure(&mut self, path: &str) -> Option<Result<Measured, String>> {
+        if path.contains(['\n', '\r', '\t']) {
+            return Some(Err(UNREADABLE_NAME.into()));
+        }
+        match self.ask(&format!("{MEASURE}\t{path}")) {
+            Answer::Picture(json) => serde_json::from_slice(&json).ok().map(Ok),
+            Answer::Failed(reason) => Some(Err(reason)),
+            Answer::Unavailable(_) => None,
+        }
     }
 
     fn ask(&mut self, line: &str) -> Answer {
@@ -262,7 +285,7 @@ fn read(from: &mut ChildStdout) -> io::Result<Answer> {
 }
 
 // one job for all children: windows ends them when this process does, however it does
-fn job() -> usize {
+pub fn job() -> usize {
     static JOB: OnceLock<usize> = OnceLock::new();
     // SAFETY: the info is a live value of the size passed
     *JOB.get_or_init(|| unsafe {

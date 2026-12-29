@@ -122,7 +122,7 @@ fn empty(s: &State) -> Option<El> {
             note(format!("Scanning {}", folder_name(folder)), "")
         }
         _ if s.search.is_busy() => col(),
-        _ if chips || !query.is_empty() => {
+        _ if chips || !query.is_empty() || s.look_showing() => {
             let title = if query.is_empty() {
                 "No files match these filters".into()
             } else {

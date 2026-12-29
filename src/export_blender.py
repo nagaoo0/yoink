@@ -1,13 +1,21 @@
 # started by yoink: blender ... --python this.py -- job.json
 import json
 import os
+import re
 import shutil
 import sys
 
+import bmesh
 import bpy
 
 IMAGES = {"png", "jpg", "jpeg", "tga", "bmp", "tif", "tiff", "exr", "hdr", "webp", "dds", "psd"}
 SOUNDS = {"wav", "mp3", "ogg", "flac", "aif", "aiff"}
+# which maps a packed one holds, in red, green and blue
+PACKED = {
+    "orm": ("occlusion", "roughness", "metal"),
+    "rma": ("roughness", "metal", "occlusion"),
+    "mra": ("metal", "roughness", "occlusion"),
+}
 # the bridge in an open Blender runs this under another name
 fresh = __name__ != "__yoink_job__"
 
@@ -118,6 +126,13 @@ def make_local(libraries):
     bpy.data.batch_remove(list(copies))
 
 
+# Blender goes by the path kept with the packed data
+def unpacks_to(image, path):
+    image.filepath_raw = path
+    for packed in image.packed_files:
+        packed.filepath = path
+
+
 # the files imported are copies that do not stay, so the scene must hold what it needs.
 # what was there before the import is the user's and stays as it is
 def keep(libraries, images, sounds):
@@ -131,13 +146,151 @@ def keep(libraries, images, sounds):
         if image.packed_file:
             # where "unpack" would write: beside the saved scene
             name = os.path.basename(bpy.path.abspath(image.filepath)) or image.name
-            image.filepath_raw = "//textures/" + name
+            unpacks_to(image, "//textures/" + name)
     for sound in set(bpy.data.sounds) - sounds:
         if not sound.packed_file:
             sound.pack()
 
 
-def run(files):
+def load_map(path, role):
+    image = bpy.data.images.load(path)
+    if not image.size[0]:
+        bpy.data.images.remove(image)
+        raise ValueError("not a picture Blender can read")
+    space = "Non-Color"
+    if role in {"color", "emissive"}:
+        linear = os.path.splitext(path)[1].lower() in (".exr", ".hdr")
+        space = "Linear Rec.709" if linear else "sRGB"
+    try:
+        image.colorspace_settings.name = space
+    except TypeError as error:  # a colour setup of the user's own without it
+        print("yoink:", error, flush=True)
+    image.pack()
+    return image
+
+
+def build_material(name, images, directx):
+    material = bpy.data.materials.new(name)
+    material.use_fake_user = True
+    if not material.node_tree:
+        material.use_nodes = True
+    nodes = material.node_tree.nodes
+    nodes.clear()
+    link = material.node_tree.links.new
+
+    def node(kind, x, y, **settings):
+        new = nodes.new(kind)
+        new.location = x, y
+        for key, value in settings.items():
+            setattr(new, key, value)
+        return new
+
+    def inverted(value, x, y):
+        math = node("ShaderNodeMath", x, y, operation="SUBTRACT")
+        math.inputs[0].default_value = 1.0
+        link(value, math.inputs[1])
+        return math.outputs[0]
+
+    shader = node("ShaderNodeBsdfPrincipled", 0, 0)
+    output = node("ShaderNodeOutputMaterial", 350, 0)
+    link(shader.outputs["BSDF"], output.inputs["Surface"])
+    file_name = re.sub(r'[<>:"/\\|?*]', "_", material.name)
+    textures = {}
+    for row, (role, image) in enumerate(images.items()):
+        # sets often share file names, so the material's name goes in front
+        extension = os.path.splitext(image.filepath)[1]
+        unpacks_to(image, f"//textures/{file_name}_{role}{extension}")
+        texture = node("ShaderNodeTexImage", -1100, 300 - 300 * row, image=image, label=role)
+        textures[role] = texture.outputs["Color"], texture.location.y
+
+    # what feeds each use, with its height in the layout. a map of its own wins over a channel
+    uses = {}
+    for packed, holds in PACKED.items():
+        if packed in textures:
+            value, y = textures[packed]
+            split = node("ShaderNodeSeparateColor", -750, y)
+            link(value, split.inputs[0])
+            for channel, role in enumerate(holds):
+                uses.setdefault(role, (split.outputs[channel], y))
+    if "gloss" in textures and "roughness" not in textures:
+        value, y = textures["gloss"]
+        uses["roughness"] = inverted(value, -750, y), y
+    uses.update(textures)
+
+    inputs = {
+        "color": "Base Color",
+        "roughness": "Roughness",
+        "metal": "Metallic",
+        "opacity": "Alpha",
+        "emissive": "Emission Color",
+    }
+    for role, socket in inputs.items():
+        if role in uses:
+            link(uses[role][0], shader.inputs[socket])
+    if "emissive" in uses:
+        shader.inputs["Emission Strength"].default_value = 1.0
+    if "occlusion" in uses and "color" in uses:
+        mix = node("ShaderNodeMix", -300, 300, data_type="RGBA", blend_type="MULTIPLY")
+        sockets = {s.identifier: s for s in [*mix.inputs, *mix.outputs]}
+        sockets["Factor_Float"].default_value = 1.0
+        link(uses["color"][0], sockets["A_Color"])
+        link(uses["occlusion"][0], sockets["B_Color"])
+        link(sockets["Result_Color"], shader.inputs["Base Color"])
+    if "normal" in uses:
+        value, y = uses["normal"]
+        if directx:
+            split = node("ShaderNodeSeparateColor", -850, y)
+            link(value, split.inputs[0])
+            join = node("ShaderNodeCombineColor", -450, y)
+            link(split.outputs[0], join.inputs[0])
+            link(inverted(split.outputs[1], -650, y), join.inputs[1])
+            link(split.outputs[2], join.inputs[2])
+            value = join.outputs[0]
+        normal = node("ShaderNodeNormalMap", -250, y)
+        link(value, normal.inputs["Color"])
+        link(normal.outputs["Normal"], shader.inputs["Normal"])
+    if "height" in uses:
+        value, y = uses["height"]
+        height = node("ShaderNodeDisplacement", 0, -750)
+        height.inputs["Scale"].default_value = 0.05
+        height.inputs["Midlevel"].default_value = 0.5
+        link(value, height.inputs["Height"])
+        link(height.outputs["Displacement"], output.inputs["Displacement"])
+    return material
+
+
+# a smooth ball to see the material on, the texture twice around and once down.
+# at the 3d cursor, like anything new in Blender, and the next ones beside it
+def add_sphere(material, number):
+    mesh = bpy.data.meshes.new(material.name)
+    shape = bmesh.new()
+    uvs = shape.loops.layers.uv.new("UVMap")
+    bmesh.ops.create_uvsphere(shape, u_segments=64, v_segments=32, radius=1.0, calc_uvs=True)
+    for face in shape.faces:
+        face.smooth = True
+        for loop in face.loops:
+            loop[uvs].uv.x *= 2.0
+    shape.to_mesh(mesh)
+    shape.free()
+    mesh.materials.append(material)
+    ball = bpy.data.objects.new(material.name, mesh)
+    ball.location = bpy.context.scene.cursor.location
+    ball.location.x += 2.2 * number
+    bpy.context.scene.collection.objects.link(ball)
+
+
+def add_material(spec, number, failed):
+    images = {}
+    for entry in spec["maps"]:
+        try:
+            images[entry["role"]] = load_map(entry["path"], entry["role"])
+        except Exception as error:
+            why = str(error).strip().splitlines()[-1]
+            failed.append((entry["path"], f"{why} (left out of {spec['name']})"))
+    add_sphere(build_material(spec["name"], images, spec["directx"]), number)
+
+
+def run(files, materials):
     if fresh:
         remove_default_cube()
     failed = []
@@ -181,6 +334,13 @@ def run(files):
         new = sorted(o.name for o in set(bpy.data.objects) - before)
         print("yoink:", os.path.basename(path), "->", new, flush=True)
     keep(libraries, images, sounds)
+    # after keep, which would move their unpack paths
+    for number, spec in enumerate(materials):
+        try:
+            add_material(spec, number, failed)
+        except Exception as error:
+            failed.append((spec["name"], str(error).strip()))
+        print("yoink: material", spec["name"], flush=True)
     return failed
 
 
@@ -225,17 +385,17 @@ def show(failed):
 
 job = sys.argv[sys.argv.index("--") + 1]
 with open(job, encoding="utf-8") as handle:
-    files = json.load(handle)
+    wanted = json.load(handle)
 # the folder holds this script and the job, made for this one start.
 # the bridge removes its own, after Yoink has seen it
 if fresh:
     shutil.rmtree(os.path.dirname(job), ignore_errors=True)
 if fresh:
-    failed = run(files)
+    failed = run(**wanted)
 else:
     # a timer has no window of its own, and importers refuse to run without one
     with bpy.context.temp_override(window=bpy.context.window_manager.windows[0]):
-        failed = run(files)
+        failed = run(**wanted)
         # one step, so that ctrl z takes the import back
         bpy.ops.ed.undo_push(message="Yoink import")
 if failed:

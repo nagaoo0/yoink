@@ -155,6 +155,11 @@ pub fn tags(s: &State) -> El {
                 s.related.pick = None;
                 true
             }
+            // nothing typed to undo, so it is about the tag just added
+            _ if ev.is_command('z') && !ev.mods.shift && s.related.tag.text.is_empty() => {
+                s.take_back();
+                true
+            }
             _ => false,
         })
         .build(&theme::kit())

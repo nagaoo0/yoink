@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use rune::{El, FileDialogOptions, Latest, Mods, SurfaceFit, TextEdit, Tx, col, el, row, text};
 use rune_kit::glyphs::WARNING;
 use yoink::library::{File, Library};
-use yoink::links::{self, How, Link};
+use yoink::links::{self, How, Link, gone};
 use yoink::unreal::{self, Package};
 
 use crate::grid::extension;
@@ -187,26 +187,6 @@ fn name_of(path: &str) -> &str {
     path.rsplit('\\').next().unwrap_or(path)
 }
 
-// of the names that are not in the index, those that are not on disk either.
-// a file often holds several paths to the same texture, any of them will do
-fn gone(file: &Path, stored: &[String], missing: Vec<String>) -> Vec<String> {
-    let dir = file.parent().unwrap_or(Path::new(""));
-    let remote = |p: &str| p.starts_with(r"\\") && !file.to_string_lossy().starts_with(r"\\");
-    missing
-        .iter()
-        .map(|m| name_of(m))
-        .filter(|name| {
-            // a server that does not answer says nothing either way
-            let mut local = stored
-                .iter()
-                .filter(|p| name_of(p).eq_ignore_ascii_case(name) && !remote(p))
-                .peekable();
-            local.peek().is_some() && local.all(|p| matches!(dir.join(p).try_exists(), Ok(false)))
-        })
-        .map(str::to_owned)
-        .collect()
-}
-
 /// the indexed file at this path
 fn indexed<'a>(lib: &'a Library, path: &str) -> Option<&'a Arc<File>> {
     let at = lib.files.binary_search_by(|f| f.path.as_str().cmp(path));
@@ -243,6 +223,7 @@ impl State {
         // nothing may hide it where we are going
         self.query.clear();
         self.git_filter = None;
+        self.drop_similar();
         self.chips = [false; CHIPS.len()];
         self.tagged.clear();
         self.views.extensions.on.clear();

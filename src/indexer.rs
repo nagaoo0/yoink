@@ -268,7 +268,7 @@ impl AgentHandle {
 }
 
 /// per queued file or folder, the models outside it that name something in it
-fn used_by(
+pub(crate) fn used_by(
     library: &Library,
     targets: &[String],
     check: &mut crate::moves::Check,
@@ -1360,6 +1360,15 @@ impl Worker {
         }
         self.lists.favourites.sort_unstable();
         self.lists.favourites.dedup();
+
+        for collection in &mut self.lists.collections {
+            if let Some(folder) = collection.query.as_mut().and_then(|q| q.folder.as_mut())
+                && let Some(new) = moved(folder)
+            {
+                *folder = new;
+                changed = true;
+            }
+        }
 
         let collections = self.lists.collections.iter_mut().map(|c| &mut c.files);
         let tags = self.lists.tags.iter_mut().map(|t| &mut t.files);

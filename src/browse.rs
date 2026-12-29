@@ -49,7 +49,9 @@ impl State {
             Place::Collection(id) => self.collection(id).and_then(|c| c.query.as_ref()),
             _ => None,
         };
-        !self.query.text.trim().is_empty() || saved.is_some_and(|q| !q.text.trim().is_empty())
+        !self.query.text.trim().is_empty()
+            || saved.is_some_and(|q| !q.text.trim().is_empty())
+            || self.similar_to().is_some()
     }
 
     /// the order in use: a search has the best hits first unless told otherwise

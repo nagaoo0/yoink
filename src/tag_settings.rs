@@ -145,6 +145,7 @@ impl State {
         yoink::scan::set_ignored(Vec::new());
         yoink::thumbs::set_max_makers(0);
         self.save_settings();
+        self.apply_quick_shortcut();
         self.tag_settings = None;
         self.query_changed();
     }
@@ -345,7 +346,7 @@ impl State {
     }
 }
 
-fn caption(words: impl Into<String>) -> El {
+pub(crate) fn caption(words: impl Into<String>) -> El {
     text(words.into())
         .w_full()
         .wrap()
@@ -353,7 +354,7 @@ fn caption(words: impl Into<String>) -> El {
         .color(theme::text_dim())
 }
 
-fn heading(words: &str) -> El {
+pub(crate) fn heading(words: &str) -> El {
     text(words.to_owned())
         .font(theme::SECTION)
         .color(theme::text())
@@ -896,6 +897,7 @@ pub fn overlay(s: &State) -> Option<El> {
                                 ),
                         ),
                 )
+                .child(crate::quick::settings_part(s, &kit))
                 .child(rules_part)
                 .child(auto_part)
                 .child(vocab_part),

@@ -109,7 +109,8 @@ pub struct CopyParams {
 pub struct SendParams {
     /// full paths of the files to send
     pub files: Vec<String>,
-    /// blender (default) opens a new Blender window, unreal sends to an open Unreal editor
+    /// blender (default) opens a new Blender window, unreal sends to an open Unreal editor,
+    /// houdini, maya and painter each open a new window of that program
     #[serde(default)]
     pub to: Option<String>,
 }
@@ -278,8 +279,9 @@ impl YoinkServer {
         tools::copy_assets(&snapshot, &params.files, &params.to)
     }
 
-    /// Sends copies of files to a new Blender window or to an open Unreal editor, like the Export
-    /// button. The original files are left alone.
+    /// Sends copies of files to a new Blender window, to an open Unreal editor, or to a new window
+    /// of Houdini, Maya or Substance Painter, like the Export button. The original files are left
+    /// alone.
     #[tool]
     fn send(&self, Parameters(params): Parameters<SendParams>) -> Result<String, String> {
         let to = params.to.unwrap_or_else(|| "blender".into());

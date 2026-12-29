@@ -3,6 +3,8 @@
 use std::time::{Duration, Instant};
 
 use rune::{AppHandle, El, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, Tx, row, text};
+use windows_sys::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+use windows_sys::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
 
 use crate::format::grouped;
 use crate::state::State;
@@ -37,6 +39,10 @@ impl Background {
     pub fn hidden(&self) -> bool {
         self.hidden
     }
+
+    pub fn paused(&self) -> bool {
+        self.paused
+    }
 }
 
 impl State {
@@ -61,9 +67,18 @@ impl State {
         if let Some(previews) = &mut self.previews {
             previews.rest();
         }
+        self.close_material();
         if let Some(thumbs) = &self.thumbs {
             thumbs.forget();
         }
+        self.looking.looks.forget();
+    }
+
+    /// everything is saved on the way out, unlike when the process is killed
+    pub fn quit(&mut self, tx: &mut Tx) {
+        // takes the icon away
+        self.background.tray = None;
+        tx.quit();
     }
 
     /// the window is coming back from the tray
@@ -76,6 +91,7 @@ impl State {
             self.background.notice = true;
             self.save_settings();
         }
+        self.auto_check();
     }
 
     fn toggle_pause(&mut self) {
@@ -86,6 +102,7 @@ impl State {
         if let Some(tray) = &self.background.tray {
             tray.set_menu(menu(self.background.paused));
         }
+        self.poll_looking();
         // shows at once
         self.background.tooltip_at = None;
         self.update_tooltip();
@@ -118,12 +135,9 @@ fn on_event(app: &AppHandle<State>, event: TrayEvent) {
         TrayEvent::Activate { .. } => open(app),
         TrayEvent::Menu(id) => match id.as_str() {
             "open" => open(app),
+            "quick" => app.update(|s, _| s.open_quick()),
             "pause" => app.update(|s, _| s.toggle_pause()),
-            "quit" => app.update(|s, tx| {
-                // takes the icon away
-                s.background.tray = None;
-                tx.quit();
-            }),
+            "quit" => app.update(State::quit),
             _ => {}
         },
         _ => {}
@@ -133,6 +147,23 @@ fn on_event(app: &AppHandle<State>, event: TrayEvent) {
 fn open(app: &AppHandle<State>) {
     app.update(|s, _| s.opened_again());
     app.open();
+}
+
+/// the installer sets this event to have yoink quit, from the tray too
+pub fn quit_on_request(app: AppHandle<State>) {
+    let name: Vec<u16> = "Local\\yoink-quit\0".encode_utf16().collect();
+    // SAFETY: a terminated name that lives for the call; an auto reset event, not yet set
+    let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, name.as_ptr()) };
+    if event.is_null() {
+        return;
+    }
+    let event = event as usize;
+    std::thread::spawn(move || {
+        // SAFETY: the handle is never closed
+        if unsafe { WaitForSingleObject(event as HANDLE, INFINITE) } == WAIT_OBJECT_0 {
+            app.update(State::quit);
+        }
+    });
 }
 
 fn menu(paused: bool) -> Vec<TrayItem> {
@@ -148,6 +179,7 @@ fn menu(paused: bool) -> Vec<TrayItem> {
     };
     vec![
         item("open", "Open Yoink"),
+        item("quick", "Quick search"),
         item("pause", pause),
         TrayItem::Separator,
         item("quit", "Quit Yoink"),

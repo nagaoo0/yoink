@@ -24,6 +24,7 @@ pub const SCENES: &[Scene] = &[
     ("confirm", confirm),
     ("nomatch", nomatch),
     ("tray-notice", crate::tray::notice_scene),
+    ("update-notice", crate::update::notice_scene),
     ("empty", empty),
     ("tagged", demo_grid::tagged),
     ("sorting", demo_grid::sorting),
@@ -40,6 +41,10 @@ pub const SCENES: &[Scene] = &[
     ("source-menu", demo_sources::menu),
     ("source-remove", demo_sources::remove),
     ("unreal", crate::unreal_info::scene),
+    ("duplicates", crate::duplicates_view::scene),
+    ("health", crate::health_view::scene),
+    ("quick", crate::quick::scene),
+    ("similar", crate::looking::scene),
 ];
 
 const ROOT: &str = r"D:\Library";

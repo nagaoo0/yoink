@@ -8,6 +8,7 @@ use yoink::thumbs::SIDE;
 use crate::exporting::export_button;
 use crate::format::{date_label, grouped, size_label};
 use crate::grid::extension;
+use crate::material_view;
 use crate::related;
 use crate::scrollbar::kit_style;
 use crate::state::{CHIPS, Place, State, parent_folder};
@@ -175,6 +176,7 @@ fn one(s: &State, body: El, file: &Arc<File>) -> El {
     .children(download)
     .child(export_button(s))
     .children(unreal_info::export_note(s))
+    .children(material_view::section(s))
     .child(
         row()
             .w_full()
@@ -279,6 +281,7 @@ fn several(s: &State, body: El) -> El {
         .children(any_pointer(s).then(|| download_button(s).on_press(State::download_selected)))
         .child(export_button(s))
         .children(unreal_info::export_note(s))
+        .children(material_view::section(s))
         .child(row().w_full().child(copy_button("Copy paths").grow(1.0)))
         .child(facts)
 }

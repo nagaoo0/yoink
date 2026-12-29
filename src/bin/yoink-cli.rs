@@ -66,7 +66,7 @@ fn usage() -> String {
        lists\n\
        export [--links] [--folder PATH]\n\
        copy PATH... --to FOLDER\n\
-       send PATH... [--to blender|unreal]\n\
+       send PATH... [--to blender|unreal|houdini|maya|painter]\n\
        tag NAME PATH...\n\
        untag NAME PATH...\n\
        collect NAME PATH... [--remove]\n\

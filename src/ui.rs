@@ -8,8 +8,8 @@ use crate::format::grouped;
 use crate::state::{Place, State};
 use crate::widgets::{button, filled_button, handle, hline, icon_button};
 use crate::{
-    about, context, details, exporting, grid, intro, list, preview, sidebar, sources, tag_settings,
-    theme, toolbar, tray, undo,
+    about, context, details, exporting, grid, intro, list, looking, material_view, preview,
+    sidebar, sources, tag_settings, theme, toolbar, tray, undo, update,
 };
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
@@ -72,6 +72,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     root.children(layer)
         .children(preview::large(s))
         .children(crate::queued::overlay(s))
+        .children(crate::duplicates_view::overlay(s, cx.env().scale))
+        .children(crate::health_view::overlay(s, cx.env().scale))
+        .children(material_view::overlay(s))
         .children(exporting::overlay(s))
         .children(tag_settings::overlay(s))
         .children(about::overlay(s))
@@ -79,9 +82,13 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
 }
 
 fn dialog_open(s: &State) -> bool {
-    s.confirm_delete.is_some()
+    s.views.menu.is_some()
+        || s.confirm_delete.is_some()
         || s.sources.remove.is_some()
         || s.queued_open
+        || s.duplicates.open
+        || s.health.open
+        || s.materials.window.is_some()
         || s.exporting.dialog.is_some()
         || s.tag_settings.is_some()
         || s.about.is_some()
@@ -91,7 +98,7 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     match &ev.key {
         // the large preview has the keys to itself
         _ if preview::is_open(s) => return false,
-        // and so does a dialog, whatever lies behind it
+        // and so does a menu or a dialog, whatever lies behind it
         _ if dialog_open(s) && ev.key != Key::Escape => return false,
         Key::Text(t) if t == " " => return preview::open_current(s, tx),
         _ if ev.is_command('f') => tx.focus("search", true),
@@ -202,11 +209,13 @@ fn status_bar(s: &State) -> El {
         .children(exporting::result(s))
         .children(undo::notice(s))
         .children(tray::notice(s))
+        .children(update::notice(s))
         .child(spacer());
     if let Some((done, total)) = s.thumbs.as_ref().and_then(|t| t.progress()) {
         let progress = format!("Thumbnails {} of {}", grouped(done), grouped(total));
         bar = bar.child(line(progress).key("thumbnails").color(theme::text_dim()));
     }
+    bar = bar.children(looking::status(s));
     if let Some(folder) = &s.scanning {
         let folder = crate::state::folder_name(folder);
         bar = bar.child(

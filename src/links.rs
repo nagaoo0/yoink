@@ -610,6 +610,26 @@ pub fn missing(library: &Library, file: &File, stored: &[String]) -> Vec<String>
         .collect()
 }
 
+/// of the names that are not in the index, those that are not on disk either.
+/// a file often holds several paths to the same texture, any of them will do
+pub fn gone(file: &Path, stored: &[String], missing: Vec<String>) -> Vec<String> {
+    let dir = file.parent().unwrap_or(Path::new(""));
+    let remote = |p: &str| p.starts_with(r"\\") && !file.to_string_lossy().starts_with(r"\\");
+    missing
+        .iter()
+        .map(|m| file_name(m))
+        .filter(|name| {
+            // a server that does not answer says nothing either way
+            let mut local = stored
+                .iter()
+                .filter(|p| file_name(p).eq_ignore_ascii_case(name) && !remote(p))
+                .peekable();
+            local.peek().is_some() && local.all(|p| matches!(dir.join(p).try_exists(), Ok(false)))
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
 /// per stored path the file it means: exactly that path, else the closest of that name
 fn resolve<'a>(library: &'a Library, file: &File, stored: &[String]) -> Vec<Option<&'a Arc<File>>> {
     if stored.is_empty() {

@@ -1,5 +1,6 @@
 use rune::{Key, Runtime};
 
+use crate::exporting::Job;
 use crate::state::State;
 use crate::tests::{click, names, pick, press, runtime, settle, type_text};
 use crate::unreal_info;
@@ -80,7 +81,7 @@ fn packages_are_not_offered_as_an_import() {
     assert!(rt.find("to-blender").is_none());
     assert!(
         jobs.try_iter()
-            .all(|j| j == crate::exporting::Job::Blenders)
+            .all(|j| matches!(j, Job::Blenders | Job::Apps))
     );
     press(&mut rt, Key::Escape);
     pick(&mut rt, "T_Rock_D.uasset", true, false);

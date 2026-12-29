@@ -2,6 +2,7 @@
 
 use rune::{El, PointerPress, Tx};
 use rune_kit::{Kit, Menu, MenuEntry, MenuItem};
+use yoink::thumbs::has_maker;
 
 use crate::preview;
 use crate::state::{Place, State};
@@ -76,7 +77,9 @@ pub fn menu(s: &State, kit: &Kit, layer: &mut Vec<El>) {
     } else {
         "Copy path"
     };
-    Menu::new("file-menu")
+    let similar = s.selection.get(&menu.path).cloned();
+    let similar = similar.filter(|_| has_maker(&menu.path));
+    let mut list = Menu::new("file-menu")
         .label("File")
         .at(menu.at.x, menu.at.y)
         .open(true)
@@ -86,8 +89,13 @@ pub fn menu(s: &State, kit: &Kit, layer: &mut Vec<El>) {
         .item(item("Open preview", move |s, tx| {
             s.cursor = Some(preview_of.clone());
             preview::open_current(s, tx);
-        }))
-        .item(item("Show in Explorer", move |s, tx| reveal(s, &shown, tx)))
+        }));
+    if let Some(file) = similar {
+        list = list.item(item("Find similar", move |s, _| {
+            s.find_similar(file.clone())
+        }));
+    }
+    list.item(item("Show in Explorer", move |s, tx| reveal(s, &shown, tx)))
         .item(item("Show in its folder", move |s, _| {
             open_folder(s, &folder_of)
         }))

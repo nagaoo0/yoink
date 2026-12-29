@@ -16,6 +16,7 @@ use crate::exporting::Exporting;
 use crate::grid;
 use crate::intro::Intro;
 use crate::list::Views;
+use crate::looking::Looking;
 use crate::preview::{self, Previews};
 use crate::related::Related;
 use crate::selection::{Selection, index_of};
@@ -24,6 +25,7 @@ use crate::sources::{Sources, root_name};
 use crate::theme::{self, Highlight};
 use crate::tray::Background;
 use crate::undo::{Target, Undo};
+use crate::update::{self, Updates};
 
 /// the filter chips and the kinds each one stands for, the first of which gives its colour
 pub const CHIPS: [(&str, &[Kind]); 7] = [
@@ -86,9 +88,11 @@ pub struct State {
     pub error: Option<String>,
     pub settings: Settings,
     pub intro: Intro,
+    pub update: Updates,
     // none in a demo scene, which saves nothing
     pub(crate) data_dir: Option<PathBuf>,
-    pub search: Latest<Hits>,
+    pub search: Latest<Result<Hits, String>>,
+    pub looking: Looking,
     pub sidebar_w: f32,
     pub details_w: f32,
     // none until the window has been measured
@@ -130,6 +134,10 @@ pub struct State {
     pub previews: Option<Previews>,
     pub background: Background,
     pub queued_open: bool,
+    pub duplicates: crate::duplicates_view::Duplicates,
+    pub health: crate::health_view::Health,
+    pub quick: crate::quick::Quick,
+    pub materials: crate::material_view::Materials,
     /// the queue row waiting for its second press, as it was at the first
     pub armed_delete: Option<crate::queued::Armed>,
     /// height of the preview at the top of the details panel, changed by dragging its edge
@@ -168,8 +176,10 @@ impl Default for State {
             error: None,
             settings: Settings::default(),
             intro: Intro::default(),
+            update: Updates::default(),
             data_dir: None,
             search: Latest::default(),
+            looking: Looking::default(),
             sidebar_w: theme::SIDEBAR_W,
             details_w: theme::DETAILS_W,
             details_open: None,
@@ -198,6 +208,10 @@ impl Default for State {
             previews: None,
             background: Background::default(),
             queued_open: false,
+            duplicates: Default::default(),
+            health: Default::default(),
+            quick: Default::default(),
+            materials: Default::default(),
             armed_delete: None,
             preview_h: theme::PREVIEW_H,
             git: crate::git::Git::default(),
@@ -214,11 +228,13 @@ impl Default for State {
 impl State {
     pub fn start(&mut self, waker: Waker) {
         self.search.set_waker(waker.clone());
+        self.quick.search.set_waker(waker.clone());
         self.related.search.set_waker(waker.clone());
         // a demo scene already holds its library
         if !self.loaded {
             self.open(indexer::data_dir(), waker.clone());
             self.start_intro(waker);
+            update::clean_up();
         }
     }
 
@@ -231,7 +247,10 @@ impl State {
         theme::set_highlight(self.settings.highlight);
         self.browse.sort = saved_sort(&self.settings);
         self.data_dir = Some(data_dir.clone());
+        self.looking.open(&data_dir);
         self.git.set_waker(waker.clone());
+        self.duplicates.set_waker(waker.clone());
+        self.health.set_waker(waker.clone());
         let (tx, rx) = mpsc::channel();
         self.updates = Some(rx);
         self.exporting.start(waker.clone());
@@ -257,6 +276,8 @@ impl State {
         if self.settings.agents_on {
             self.start_agent();
         }
+        self.update.installed = update::installed();
+        self.auto_check();
     }
 
     fn start_agent(&mut self) {
@@ -318,7 +339,12 @@ impl State {
             &self.lib.offline,
             self.settings.git_allow_custom,
         );
-        if let Some(hits) = self.search.take() {
+        changed |= self.poll_looking();
+        if let Some(found) = self.search.take() {
+            let hits = found.unwrap_or_else(|e| {
+                self.error = Some(e);
+                Hits::default()
+            });
             self.show(hits);
             if std::mem::take(&mut self.scroll_top) && !self.background.hidden() {
                 // instant only here: rune debug builds assert when a live update is painted this way
@@ -328,7 +354,11 @@ impl State {
             changed = true;
         }
         changed |= self.related_poll(tx);
+        changed |= self.poll_duplicates();
+        changed |= self.poll_health();
+        changed |= self.quick_poll();
         changed |= self.poll_ai_probe();
+        changed |= self.poll_update(tx);
         if let Some(thumbs) = &self.thumbs {
             changed |= thumbs.take_changed();
             if let Some(e) = thumbs.take_error() {
@@ -338,6 +368,7 @@ impl State {
         // it would load again what closing let go
         if !self.background.hidden() {
             changed |= preview::poll(self, tx);
+            changed |= self.materials.take_changed();
             changed |= self.poll_intro(tx);
         }
         self.update_tooltip();
@@ -394,6 +425,7 @@ impl State {
         let folders_changed = folders_differ(&self.lib, &lib);
         self.lib = lib;
         self.loaded = true;
+        self.looking.stale = true;
         if let Some(thumbs) = &self.thumbs {
             thumbs.set_library(self.lib.clone());
         }
@@ -417,6 +449,7 @@ impl State {
             _ => None,
         };
         self.selection.refresh(&self.lib.files, members.as_deref());
+        self.check_copies();
         self.search();
     }
 
@@ -519,9 +552,10 @@ impl State {
     }
 
     fn search(&self) {
+        let ask = self.look_ask();
         let input = (self.lib.clone(), self.wanted());
         self.search
-            .request(input, |(lib, query)| lib.search(&query));
+            .request(input, move |(lib, query)| ask.search(&lib, query));
     }
 
     /// keeps the thumbnail makers out of the way of scrolling and typing
@@ -558,6 +592,7 @@ impl State {
         self.tagged.clear();
         self.views.extensions.on.clear();
         self.git_filter = None;
+        self.drop_similar();
         self.query_changed();
     }
     /// keeps the current search and filters as a live smart collection
@@ -784,7 +819,11 @@ impl State {
     pub fn escape(&mut self) {
         if self.confirm_delete.take().is_some() {
         } else if self.selection.is_empty() {
-            self.clear_query();
+            if self.drop_similar() {
+                self.query_changed();
+            } else {
+                self.clear_query();
+            }
         } else {
             self.selection.clear();
             self.adding = false;

@@ -1,11 +1,15 @@
 mod classes;
+pub mod duplicates;
 pub mod export;
 pub mod format;
+pub mod health;
 pub mod indexer;
 pub mod jsonfile;
 pub mod lfs;
 pub mod library;
 pub mod links;
+pub mod look;
+pub mod materials;
 pub mod moves;
 pub mod player;
 pub mod recycle;

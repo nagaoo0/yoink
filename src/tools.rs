@@ -14,7 +14,7 @@ use crate::indexer::Lists;
 use crate::library::{File, Kind, Library, Query, Sort, SortBy, Synonyms};
 use crate::store::Store;
 use crate::tagging::Tagging;
-use crate::{links, thumbs};
+use crate::{duplicates, links, thumbs};
 
 /// the index and the lists as they were when read
 pub struct Snapshot {
@@ -725,25 +725,20 @@ pub struct DuplicatesResult {
 
 /// files of the same size, largest wasted space first; size zero is ignored
 pub fn duplicates(snapshot: &Snapshot, min_size: u64, limit: usize) -> DuplicatesResult {
-    let mut by_size: BTreeMap<u64, Vec<String>> = BTreeMap::new();
-    for file in &snapshot.library.files {
-        if file.size >= min_size.max(1) && Path::new(&file.path).is_file() {
-            by_size
-                .entry(file.size)
-                .or_default()
-                .push(file.path.clone());
-        }
-    }
-    let mut groups: Vec<DuplicateGroup> = by_size
+    let mut groups: Vec<DuplicateGroup> = duplicates::same_size(&snapshot.library, min_size)
         .into_iter()
-        .filter(|(_, files)| files.len() > 1)
-        .map(|(size, mut files)| {
-            files.sort();
-            DuplicateGroup {
+        .filter_map(|set| {
+            let size = set[0].size;
+            let files: Vec<String> = set
+                .iter()
+                .filter(|f| Path::new(&f.path).is_file())
+                .map(|f| f.path.clone())
+                .collect();
+            (files.len() > 1).then(|| DuplicateGroup {
                 size,
                 wasted: size.saturating_mul(files.len() as u64 - 1),
                 files,
-            }
+            })
         })
         .collect();
     groups.sort_by(|a, b| b.wasted.cmp(&a.wasted).then_with(|| a.size.cmp(&b.size)));
@@ -887,14 +882,18 @@ pub fn send_assets(files: &[String], to: &str) -> Result<String, String> {
     if sources.is_empty() {
         return Err("Select a file first".into());
     }
+    let sources = crate::export::Sending::from(sources);
     match to.to_ascii_lowercase().as_str() {
         "blender" => crate::export::send_to_blender(&sources),
         "unreal" => {
             let editors = crate::export::unreal_editors()?;
             crate::export::send_to_unreal(&editors[0], &sources)
         }
+        "houdini" => crate::export::App::Houdini.send(&sources.files),
+        "maya" => crate::export::App::Maya.send(&sources.files),
+        "painter" => crate::export::App::Painter.send(&sources.files),
         other => Err(format!(
-            "unknown send target '{other}'; use blender or unreal"
+            "unknown send target '{other}'; use blender, unreal, houdini, maya or painter"
         )),
     }
 }

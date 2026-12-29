@@ -10,13 +10,18 @@ It is written in Rust, with the user interface built on [Rune](https://github.co
 
 - Index several folders, each shown as its own source, and keep the index up to date as files change. Remove a source or add a parent folder without losing tags, favourites or collections.
 - Search as you type, by words in the path or in tags. `#word` matches tags, `ext:fbx` or `.fbx` matches a file type. Search also finds synonyms from the tag vocabulary (`wood = wooden, timber, planks`: any of them finds the others), common spelling variants (`color` and `colour`, `gray` and `grey`, `aluminum` and `aluminium`), and words with small typos (like `wodden` for `wooden`) when nothing matches exactly. Filter by kind or by extension. Switch between grid and list view.
+- Search by look: describe a picture, or choose "Find similar" on a file, and files are listed by how their thumbnail looks. The model for it, [TinyCLIP](https://github.com/microsoft/Cream/tree/main/TinyCLIP), is built in and runs on your PC.
 - Show thumbnails for images, 3D models, audio, Blender files, Unreal packages, Substance and Houdini files.
-- Preview 3D models, images and audio. Press Space on a file.
+- Preview 3D models, images, audio and video. Press Space on a file.
 - Keep favourite folders, collections and tags.
+- Find duplicates: files with the same content in all your folders, biggest first. You pick the copies to queue for deletion, and see which are used by a model or sit in an Unreal project or git repository.
+- Check models: finds models with missing textures or material files, very many triangles or no UVs, and makes a collection of them. It only reads your files. FBX, OBJ, glTF, STL, PLY, DAE and Blender files are checked (Blender files for missing files only), Unreal packages, USD and Alembic are not.
 - Settings window for AI tagging: the local Ollama connection (address, model, test connection), the tagging rules and the tag vocabulary, saved for `scripts/tag_library.py`.
 - Show files linked to the selected one: paths written inside it (FBX, OBJ and MTL, glTF, blend, Unreal packages) and files with a matching name. You can also link two files yourself.
 - Drag files out to other programs.
-- Copy files to a folder, open them in a program you add, or send them to Blender or to a running Unreal Editor. These use temporary copies and stay on your PC. For Unreal, Python remote execution has to be enabled in the editor.
+- Find a file from inside any program with quick search.
+- Copy files to a folder, open them in a program you add, or send them to Blender, a running Unreal Editor, Houdini, Maya or Substance Painter. These use temporary copies and stay on your PC. For Unreal, Python remote execution has to be enabled in the editor. Houdini, Maya and Substance Painter open in a new window each time, and nothing is installed into them. Houdini and Maya scenes then point at your original files. Copies that a scene or Painter project still needs stay in `%TEMP%\yoink-export`.
+- Recognise texture sets by the names common texture sites use, show them on a sphere, and send them to Blender or Unreal as ready materials.
 - Read Unreal packages (.uasset, .umap): the thumbnail saved in the package, its class and engine version, and the packages it needs.
 - Show the git repositories in your folders with their branch, mark files that are changed, new or in conflict, and filter by those marks. Git LFS files that are not downloaded yet are marked too, and can be downloaded. Files that git ignores are left out, with a switch for each repository to show them. Needs Git installed.
 - Closing the window keeps Yoink in the tray. It goes on making thumbnails at low priority; pause or resume from the tray menu.
@@ -41,11 +46,19 @@ Every file in your folders is listed and can be searched. Thumbnails and preview
 | spsm, spmsk, sppr, spp, sbs, sbsar | yes, when a picture is saved in or beside the file | the thumbnail, larger |
 | hip, hiplc, hipnc, hda, hdalc, hdanc, otl | digital assets with an icon | the thumbnail, larger |
 | geo, bgeo, bgeo.sc | yes | the thumbnail, larger |
-| MP4, MOV, AVI, MKV, WEBM, WMV, M4V | yes, first frame through the Windows shell | the thumbnail, larger |
+| MP4, MOV, AVI, MKV, WEBM, WMV, M4V | yes, first frame through the Windows shell | plays, with sound |
 
 Some variants of a format may not be read. Scene files such as `.hip` have no stored picture, so they show no thumbnail. A Substance project without a saved picture is drawn from the model it carries.
 
-Files are grouped for filtering as models, textures, audio, video, work files, engine files, materials, documents, archives, code and other. Video files get a first-frame thumbnail when Windows can read the codec. Most work files (for example Maya, Max, Houdini scenes, Cinema 4D) are listed, without a thumbnail.
+Files are grouped for filtering as models, textures, audio, video, work files, engine files, materials, documents, archives, code and other. Video files get a first-frame thumbnail and play in the preview when Windows can read the codec. Most work files (for example Maya, Max, Houdini scenes, Cinema 4D) are listed, without a thumbnail.
+
+## Install
+
+Once a release is published, download `Yoink-<version>-setup.exe` from the [Releases page](https://github.com/nagaoo0/yoink/releases) and run it. It installs for your user only and needs no admin rights. The installer is not signed, so Windows may warn you before it runs.
+
+At most once a day, when it starts or is opened from the tray, an installed Yoink asks GitHub for the newest version number. Nothing about you or your library is sent; GitHub sees your IP address, like any site does. Nothing is downloaded until you press "Update and restart". You can turn the daily check off in the About panel, which also has a "Check for updates" button.
+
+Uninstalling removes the program. It asks whether to also delete your tags, collections, settings and thumbnails, and keeps them unless you say yes. Your own files are not touched.
 
 ## Build and run
 
@@ -56,6 +69,7 @@ You need:
 - The Visual Studio Build Tools with the C++ workload.
 - Git and an internet connection for the first build, to download the dependencies.
 - Blender, only for USD and Alembic thumbnails and for sending files to Blender.
+- Houdini, Maya or Substance Painter, only for sending files to them.
 
 Then, in the project folder:
 
@@ -70,6 +84,14 @@ To run the tests:
 ```
 cargo test
 ```
+
+To build the installer yourself, install [Inno Setup 7](https://jrsoftware.org/isinfo.php) and after the release build run `ISCC.exe /DAppVersion=0.1.0 /DBinDir=target\release installer\yoink.iss`. It is written to `target\installer`.
+
+## Quick search
+
+Press Win+Shift+Y in any program to open a small search window at the top of the screen. Type, then drag a file straight into the program below. Enter shows the picked file in Explorer and Esc closes the window. It searches your whole library, whatever the main window is showing.
+
+It works while Yoink is running, also from the tray, and there is a "Quick search" item in the tray menu. To change the shortcut or turn it off, open Settings and go to "Quick search".
 
 ## Coding agents and the command line
 
@@ -131,21 +153,24 @@ Yoink reads your files to index them and to make thumbnails. It never edits what
 - Files queued for deletion stay where they are until you choose Delete and confirm it, which sends them to the Windows Recycle Bin. A file the Recycle Bin cannot take is left alone.
 - Downloading a Git LFS file, with the Download button in the details panel, replaces its small stand-in with the real file. Coding agents can do this too, but only while that setting is on.
 - "Copy to folder" writes copies to a folder you choose, outside the folders Yoink lists.
-- Sending to Blender or Unreal uses temporary copies.
+- Sending to Blender, Unreal, Houdini, Maya or Substance Painter uses temporary copies.
 - "Open in" and drag and drop hand your original files to another program. What that program does with them is up to it.
 
 ## Where data is stored
 
-The index, settings, AI tagging settings and thumbnail cache are in `%LOCALAPPDATA%\Yoink` (`index.db`, `settings.json`, `tagging.json`, `thumbs.db`). Set the `YOINK_DATA` environment variable to use another folder. Deleting the folder resets Yoink, including your tags and collections, and does not touch your files.
+The index, settings, AI tagging settings and thumbnail cache are in `%LOCALAPPDATA%\Yoink` (`index.db`, `settings.json`, `tagging.json`, `thumbs.db`, `hashes.db`, `health.db`). Search by look keeps `looks.db` there too, about 0.55 KB per file. Set the `YOINK_DATA` environment variable to use another folder. Deleting the folder resets Yoink, including your tags and collections, and does not touch your files.
 
 ## Known limits
 
 - Windows only.
-- Search looks at paths and tags, not at what is inside the files.
-- Video files get a first-frame thumbnail only; no playback preview, and some codecs need a Windows extension to be read.
+- Typed search looks at paths and tags; only search by look goes by the thumbnail, and nothing reads the text inside files.
+- Videos play only when Windows can decode them; some codecs need a Windows extension, and ProRes is not supported.
 - Cooked or encrypted Unreal packages cannot be read.
+- Sending to Maya has never been tried in a real Maya. In Houdini 22 the import was tried without a window, and in Substance Painter 12 only with an OBJ, PNG, HDR and SBSAR.
 - Tested on a library of about 47,000 files. Much larger libraries have not been tried.
-- Early version. There is no installer.
+- The maps of a material have to be in one folder, and each UDIM tile is a material of its own.
+- Height maps are not shown on the sphere and not connected in Unreal.
+- Early version. The installer is not signed.
 
 ## Licence
 

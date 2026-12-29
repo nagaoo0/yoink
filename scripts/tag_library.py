@@ -74,6 +74,8 @@ PROMPT_VERSION = "2"
 # enough context for the whole vocabulary, the instructions and the answer
 OLLAMA_NUM_CTX = 8192
 HERE = Path(__file__).resolve().parent
+# the installer puts yoink-cli one folder above this script
+INSTALLED_CLI = HERE.parent / "yoink-cli.exe"
 
 # the local programs that can serve models, their names and default addresses
 PROVIDER_LABEL = {"ollama": "Ollama", "lmstudio": "LM Studio"}
@@ -1085,7 +1087,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--seed", type=int, default=1, help="random seed for --sample (default: 1)")
     parser.add_argument("--refresh", action="store_true", help="ignore cached answers and ask again")
     parser.add_argument("--apply", action="store_true", help="tag through yoink-cli after writing the plan (or apply the existing plan when --in is not given)")
-    parser.add_argument("--cli", default="yoink-cli", help="yoink-cli command or full path, used for previews and tags (default: yoink-cli)")
+    parser.add_argument("--cli", default=str(INSTALLED_CLI) if INSTALLED_CLI.is_file() else "yoink-cli",
+                        help="yoink-cli command or full path, used for previews and tags (default: the installed one, else yoink-cli)")
     parser.add_argument("--batch-files", type=int, default=300, help="most paths per yoink-cli tag call (default: 300)")
     parser.add_argument("--batch-chars", type=int, default=20000, help="most characters of paths per yoink-cli tag call (default: 20000)")
     return parser.parse_args()
