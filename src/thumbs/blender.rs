@@ -1,4 +1,5 @@
-//! usd and alembic files turned into glb by the installed blender.
+//! usd and alembic files turned into glb by the installed blender,
+//! and a middle frame of videos that windows cannot read.
 //! one hidden blender stays running and is handed one file after another.
 //! it runs at low integrity, so windows itself keeps it from writing beside them
 
@@ -81,7 +82,7 @@ impl Blender {
         }
     }
 
-    /// the model as a glb in our folder, valid until the next call
+    /// the model as a glb, or a middle frame as a png, in our folder until the next call
     pub fn convert(&mut self, path: &Path) -> Result<PathBuf, Failure> {
         if !readable(path) {
             return Err(unreadable());
@@ -107,11 +108,16 @@ impl Blender {
     }
 
     fn ask(&mut self, path: &Path, source: &Path, copied: bool) -> Result<PathBuf, Failure> {
-        let model = self.folder.join("low").join("model.glb");
+        let name = if is_video(path) {
+            "frame.png"
+        } else {
+            "model.glb"
+        };
+        let result = self.folder.join("low").join(name);
         let text = source
             .to_str()
             .ok_or_else(|| Failure::File("the file name cannot be opened".into()))?;
-        let request = format!("{text}\t{}\n", model.display());
+        let request = format!("{text}\t{}\n", result.display());
 
         // twice: a blender that died while idle says nothing about this file
         for _ in 0..2 {
@@ -124,7 +130,7 @@ impl Blender {
                 continue;
             }
             // only now: a start empties the folder
-            let _ = fs::remove_file(&model);
+            let _ = fs::remove_file(&result);
             if copied {
                 fs::copy(path, source)
                     .map_err(|e| Failure::Unavailable(format!("could not copy the file: {e}")))?;
@@ -140,7 +146,7 @@ impl Blender {
                 self.stop();
             }
             return match answer {
-                Ok(answer) if answer == "ok" => Ok(model),
+                Ok(answer) if answer == "ok" => Ok(result),
                 Err(failure) => Err(failure),
                 Ok(_) if !readable(path) => Err(unreadable()),
                 Ok(answer) => Err(Failure::File(
@@ -174,6 +180,12 @@ impl Drop for Blender {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+/// quicktime is where ProRes and the other codecs lie that windows has no reader for
+pub fn is_video(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("mov"))
 }
 
 /// false for a drive that is gone or a file another program has locked

@@ -75,6 +75,7 @@ fn fact(label: &'static str, value: El) -> El {
             text(label)
                 .w(theme::FACT_LABEL_W)
                 .shrink_by(0.0)
+                .wrap()
                 .font(theme::LABEL)
                 .color(theme::text_dim()),
         )
@@ -95,8 +96,6 @@ fn copy_button(label: &str) -> El {
 }
 
 fn one(s: &State, body: El, file: &Arc<File>) -> El {
-    let folder = parent_folder(&file.path).unwrap_or_default();
-    let mono = value(folder).font(theme::MONO);
     let format = row()
         .gap(theme::GAP)
         .child(
@@ -125,6 +124,9 @@ fn one(s: &State, body: El, file: &Arc<File>) -> El {
     }
     for (label, words) in s.related.file_facts(file, &s.lib) {
         facts = facts.child(fact(label, value(words.clone())));
+    }
+    if let Some(count) = s.previews.as_ref().and_then(|p| p.triangles(&file.path)) {
+        facts = facts.child(fact("Triangles", value(grouped(count as usize))));
     }
     if let Some((repo, change)) = s.git.info(&file.path) {
         facts = facts.child(fact("Repository", value(repo.name.clone())));
@@ -187,9 +189,32 @@ fn one(s: &State, body: El, file: &Arc<File>) -> El {
     .child(
         facts
             .child(fact("Modified", value(modified)))
-            .child(fact("Folder", mono))
+            .child(fact("Folder", folder_link(file)))
             .key(format!("facts-{}", file.path)),
     )
+}
+
+// pressing it opens the folder here; a missing file has nothing to show there
+fn folder_link(file: &Arc<File>) -> El {
+    let folder = parent_folder(&file.path).unwrap_or_default();
+    let words = value(folder.clone()).font(theme::MONO);
+    if file.missing {
+        return words;
+    }
+    let go = file.clone();
+    col()
+        .key("open-folder")
+        .role("button")
+        .label(format!("Open folder {folder}"))
+        .help("Show in its folder")
+        .w_full()
+        .radius(theme::RADIUS)
+        .hover_fill(theme::hover())
+        .focusable(true)
+        .press_on_return()
+        .focus_ring(theme::MARK_W, theme::MARK_W, theme::focus())
+        .child(words.color(theme::accent_hover()))
+        .on_press(move |s: &mut State| s.show_in_folder(&go))
 }
 
 fn download_button(s: &State) -> El {

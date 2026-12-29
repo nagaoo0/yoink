@@ -29,8 +29,8 @@ pub fn picture(path: &Path, side: u32) -> Result<(RgbaImage, [u32; 2]), String> 
     Ok((image, [w, h]))
 }
 
-// none for an svg, which has no pixels of its own
-fn original(path: &Path) -> Option<[u32; 2]> {
+/// width and height from the header alone. none for an svg, which has no pixels of its own
+pub(super) fn original(path: &Path) -> Option<[u32; 2]> {
     let mut head = [0; 22];
     let psd = fs::File::open(path).and_then(|mut f| f.read_exact(&mut head));
     if psd.is_ok() && head.starts_with(b"8BPS") {

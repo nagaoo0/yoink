@@ -378,13 +378,19 @@ fn request(host: &str, path: &str, timeout: Duration) -> Result<(u16, String), S
         ),
         None => (authority, 80),
     };
-    let addr = (name, port)
+    // localhost has two addresses, and many servers only listen on the second
+    let mut answer = Err(format!("Cannot find {authority}"));
+    for addr in (name, port)
         .to_socket_addrs()
         .map_err(|e| format!("Cannot find {authority}: {e}"))?
-        .next()
-        .ok_or_else(|| format!("Cannot find {authority}"))?;
-    let mut stream = TcpStream::connect_timeout(&addr, timeout.min(Duration::from_secs(5)))
-        .map_err(|e| format!("Could not connect to {authority}: {e}"))?;
+    {
+        answer = TcpStream::connect_timeout(&addr, timeout.min(Duration::from_secs(5)))
+            .map_err(|e| format!("Could not connect to {authority}: {e}"));
+        if answer.is_ok() {
+            break;
+        }
+    }
+    let mut stream = answer?;
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
     let request = format!(
@@ -449,6 +455,21 @@ fn dechunk(body: &str) -> Result<String, String> {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn localhost_reaches_a_server_on_the_old_address() {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        let thread = std::thread::spawn(move || {
+            let (mut stream, _) = server.accept().unwrap();
+            let _ = stream.read(&mut [0; 512]);
+            stream.write_all(b"HTTP/1.1 200 OK\r\n\r\nhello").unwrap();
+        });
+        let host = format!("http://localhost:{port}");
+        let answer = request(&host, "/", Duration::from_secs(5)).unwrap();
+        assert_eq!(answer, (200, "hello".to_owned()));
+        thread.join().unwrap();
+    }
 
     #[test]
     fn the_defaults_are_usable() {

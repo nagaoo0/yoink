@@ -37,6 +37,8 @@ use worker::{Answer, Worker};
 pub const SIDE: u32 = 512;
 /// bump when the makers get better, so that cached pictures are made again
 pub const VERSION: u32 = 2;
+/// bump when the makers can read more, so that only files without a picture are tried again
+const ATTEMPT: u32 = 1;
 /// how much processor time one file may take
 pub const TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -108,22 +110,25 @@ fn substance_thumbnail(path: &Path) -> Result<RgbaImage, String> {
     Err("no preview stored in the file".into())
 }
 
-/// what Substance and Houdini files say about themselves, for the details panel
+/// what a file says about itself, for the details panel
 pub fn facts(path: &Path) -> Vec<(&'static str, String)> {
     if substance::type_name(path).is_some() {
         substance::facts(path).unwrap_or_default()
     } else if houdini::type_name(path).is_some() {
         houdini::facts(path).unwrap_or_default()
+    } else if let Some([w, h]) = picture::original(path) {
+        vec![("Dimensions", format!("{w} × {h}"))]
     } else {
         Vec::new()
     }
 }
 
-/// the installed blender has to turn these into a model first
+/// these go to the one maker that has blender: models it has to convert, and videos
+/// that windows may not be able to read
 fn needs_blender(path: &str) -> bool {
     matches!(
         extension(path).as_str(),
-        "usd" | "usda" | "usdc" | "usdz" | "abc"
+        "usd" | "usda" | "usdc" | "usdz" | "abc" | "mov"
     )
 }
 
@@ -131,11 +136,17 @@ pub fn has_maker(path: &str) -> bool {
     maker_of(path).is_some() || needs_blender(path)
 }
 
+const NOT_DOWNLOADED: &str = "not downloaded from Git LFS yet";
+
+fn is_stand_in(path: &Path) -> bool {
+    let size = path.metadata().map_or(0, |m| m.len());
+    crate::lfs::stand_in(path, size).is_some()
+}
+
 /// makes a thumbnail in this process; the app does it through `worker`
 pub fn make(path: &Path) -> Result<RgbaImage, String> {
-    let size = path.metadata().map_or(0, |m| m.len());
-    if crate::lfs::stand_in(path, size).is_some() {
-        return Err("not downloaded from Git LFS yet".into());
+    if is_stand_in(path) {
+        return Err(NOT_DOWNLOADED.into());
     }
     let maker = maker_of(&path.to_string_lossy());
     maker.ok_or("no thumbnail for this kind of file")?(path)
@@ -593,6 +604,15 @@ fn blender_maker(shared: &Shared) {
                 worker.stop();
                 return None;
             };
+            if is_stand_in(Path::new(path)) {
+                return Some(Answer::Failed(NOT_DOWNLOADED.into()));
+            }
+            if blender::is_video(Path::new(path)) {
+                let answer = worker.make(path);
+                if !matches!(answer, Answer::Failed(_)) {
+                    return Some(answer);
+                }
+            }
             if let Some((since, reason)) = &broken
                 && since.elapsed() < BLENDER_RETRY
             {
@@ -609,7 +629,7 @@ fn blender_maker(shared: &Shared) {
                 return Some(Answer::Unavailable("needs Blender for a preview".into()));
             };
             Some(match found.convert(Path::new(path)) {
-                Ok(model) => worker.make(&model.to_string_lossy()),
+                Ok(result) => worker.make(&result.to_string_lossy()),
                 Err(Failure::File(reason)) => Answer::Failed(reason),
                 Err(Failure::Unavailable(reason)) => Answer::Unavailable(reason),
                 Err(Failure::Start(reason)) => {
@@ -722,6 +742,9 @@ fn planner(shared: &Arc<Shared>) {
             return shared.changed();
         }
     };
+    if let Err(e) = cache.forget_failures(ATTEMPT) {
+        eprintln!("old thumbnail failures stay: {e}");
+    }
     let cores = thread::available_parallelism().map_or(2, |n| n.get());
     let chosen = MAX_MAKERS.load(Ordering::Relaxed);
     let makers = if chosen == 0 {

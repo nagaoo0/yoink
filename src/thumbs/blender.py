@@ -1,4 +1,4 @@
-# runs inside blender: reads "source<tab>model" lines, answers behind a token,
+# runs inside blender: reads "source<tab>result" lines, answers behind a token,
 # since importers print what they like
 import ctypes
 import json
@@ -12,6 +12,8 @@ import bpy
 TOKEN, PROBE = sys.argv[sys.argv.index("--") + 1:]
 # longest side of a texture in the model
 SIDE = 1024
+# and of a video frame
+FRAME = 512
 NO_GEOMETRY = "no geometry in the file"
 
 
@@ -105,7 +107,40 @@ def export(path):
         return "meshes" in json.loads(model.read(length))
 
 
-def convert(source, model):
+# the sequencer also gets the colours of ten bit video right
+def middle_frame(source, picture):
+    scene = bpy.context.scene
+    editor = scene.sequence_editor_create()
+    strips = editor.strips if hasattr(editor, "strips") else editor.sequences
+    strip = strips.new_movie("video", source, 1, 1)
+    width, height = strip.elements[0].orig_width, strip.elements[0].orig_height
+    scale = min(1, FRAME / max(width, height))
+    render = scene.render
+    # blender renders nothing smaller than four pixels
+    render.resolution_x = max(4, round(width * scale))
+    render.resolution_y = max(4, round(height * scale))
+    render.resolution_percentage = 100
+    strip.transform.scale_x = render.resolution_x / width
+    strip.transform.scale_y = render.resolution_y / height
+    scene.view_settings.view_transform = "Standard"
+    render.film_transparent = True
+    render.image_settings.file_format = "PNG"
+    render.image_settings.color_mode = "RGBA"
+    render.filepath = picture
+    # many clips start out black or empty
+    scene.frame_set(1 + strip.frame_final_duration // 2)
+    run(bpy.ops.render.render, write_still=True)
+
+
+def convert(source, result):
+    if result.endswith(".png"):
+        try:
+            empty()
+            middle_frame(source, result)
+            return "ok"
+        except Exception:
+            traceback.print_exc()
+            return "err neither Windows nor Blender can read this video"
     try:
         empty()
         load(source)
@@ -113,7 +148,7 @@ def convert(source, model):
         traceback.print_exc()
         return "err Blender could not read the file"
     try:
-        return "ok" if export(model) else "err " + NO_GEOMETRY
+        return "ok" if export(result) else "err " + NO_GEOMETRY
     except Exception:
         traceback.print_exc()
         return "err Blender could not convert the model"

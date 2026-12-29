@@ -87,7 +87,7 @@ fn cell(column: &Column) -> El {
 }
 
 fn header(s: &State) -> El {
-    let sort = s.browse.sort;
+    let sort = s.sort();
     let mut header = row()
         .key("list-header")
         .w_full()

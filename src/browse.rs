@@ -21,6 +21,8 @@ pub fn saved_sort(settings: &Settings) -> Sort {
 #[derive(Default)]
 pub struct Browse {
     pub sort: Sort,
+    // picked while there was text to search for, never saved
+    pub search_sort: Option<Sort>,
     pub sort_open: bool,
     // the tile being dragged
     pub dragging: Option<String>,
@@ -41,9 +43,27 @@ pub const SORTS: &[(SortBy, &str)] = &[
 ];
 
 impl State {
+    /// whether there is text to search for, typed or kept in a saved search
+    pub fn searching(&self) -> bool {
+        let saved = match self.place {
+            Place::Collection(id) => self.collection(id).and_then(|c| c.query.as_ref()),
+            _ => None,
+        };
+        !self.query.text.trim().is_empty() || saved.is_some_and(|q| !q.text.trim().is_empty())
+    }
+
+    /// the order in use: a search has the best hits first unless told otherwise
+    pub fn sort(&self) -> Sort {
+        if self.searching() {
+            self.browse.search_sort.unwrap_or_default()
+        } else {
+            self.browse.sort
+        }
+    }
+
     /// picking the current order again turns it round
     pub fn sort_by(&mut self, by: SortBy) {
-        let sort = self.browse.sort;
+        let sort = self.sort();
         let descending = if sort.by == by {
             !sort.descending
         } else {
@@ -54,14 +74,19 @@ impl State {
     }
 
     pub fn set_sort(&mut self, sort: Sort) {
-        if self.browse.sort != sort {
+        if self.sort() == sort {
+            return;
+        }
+        if self.searching() {
+            self.browse.search_sort = Some(sort);
+        } else {
             self.browse.sort = sort;
             let named = SORTS.iter().find(|(by, _)| *by == sort.by);
             self.settings.sort = named.map_or_else(String::new, |(_, name)| (*name).to_owned());
             self.settings.sort_descending = sort.descending;
             self.save_settings();
-            self.query_changed();
         }
+        self.query_changed();
     }
 
     /// whether this tile is one of those being dragged

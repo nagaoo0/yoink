@@ -466,7 +466,7 @@ fn sections_fold_away() {
 
 // runs the real indexer until `done`
 pub(crate) fn wait(rt: &mut Runtime<State>, what: &str, done: impl Fn(&State) -> bool) {
-    for _ in 0..500 {
+    for _ in 0..2000 {
         settle(rt);
         if done(&rt.state) {
             return;

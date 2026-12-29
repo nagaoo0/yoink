@@ -48,6 +48,8 @@ pub struct Previews {
     /// the details show the live 3d view instead of the thumbnail
     live: bool,
     sound: player::Status,
+    /// the subject's sound was started and not paused since, even if it has ended
+    sounding: bool,
     /// the large picture, or why there is none. none while it is on its way
     picture: Option<Result<Full, String>>,
     asked: bool,
@@ -127,6 +129,7 @@ impl Previews {
             due: None,
             live: false,
             sound: player::Status::default(),
+            sounding: false,
             picture: None,
             asked: false,
             small: (0, 0, 1.0),
@@ -183,6 +186,7 @@ impl Previews {
     // lets go of everything about the old file
     fn switch(&mut self, subject: Option<Arc<File>>, now: f64) {
         self.player.close();
+        self.sounding = false;
         if self.viewer.status().state != viewer::State::Closed {
             self.viewer.close();
         }
@@ -196,6 +200,14 @@ impl Previews {
             .filter(|f| matches!(media(f), Media::Model | Media::Sound))
             .map(|_| now + rest);
         self.subject = subject;
+    }
+
+    /// the triangle count of a model that has been loaded for a preview
+    pub fn triangles(&self, path: &str) -> Option<u32> {
+        let status = self.viewer.status();
+        let mine = status.path == Path::new(path);
+        let stat = status.stats.iter().find(|(name, _)| name == "triangles");
+        stat.filter(|_| mine).map(|(_, count)| *count)
     }
 
     /// lets go of the model, the sound and the pictures; the next poll loads them again
@@ -238,6 +250,7 @@ impl Previews {
         let Some(file) = &self.subject else { return };
         let path = Path::new(&file.path);
         let status = self.player.status();
+        self.sounding = status.state != player::State::Playing;
         match status.state {
             player::State::Playing => self.player.pause(),
             player::State::Paused | player::State::Stopped if status.path == path => {
@@ -253,6 +266,10 @@ impl Previews {
         if self.player.status().path != Path::new(&file.path) {
             self.player.load(Path::new(&file.path));
             self.due = None;
+        }
+        // seeking does not start a sound, so after the end it is a stopped one
+        if self.player.status().state != player::State::Playing {
+            self.sounding = false;
         }
         self.player.seek(fraction.clamp(0.0, 1.0));
     }
@@ -423,6 +440,7 @@ fn close(s: &mut State, tx: &mut Tx) {
     let Some(p) = &mut s.previews else { return };
     let Some(file) = p.large.take() else { return };
     p.player.pause();
+    p.sounding = false;
     let (w, h, scale) = p.small;
     p.viewer.resize(w, h, scale);
     // focus goes back by itself, unless the arrows have moved on
@@ -444,9 +462,14 @@ fn step(s: &mut State, by: isize, tx: &mut Tx) {
         .and_then(|i| s.hits.get(i))
         .cloned();
     let Some(next) = next else { return };
+    let sounding = p.sounding;
     p.large = Some(next.clone());
-    p.zoomed = None;
     p.moved = true;
+    // at once rather than at the next poll, so that listening can carry on
+    p.switch(Some(next.clone()), tx.clock());
+    if sounding && media(&next) == Media::Sound {
+        p.toggle_sound();
+    }
     tx.focus_when_shown(stage(media(&next)), tx.focus_visible());
     // a selection of several stays as it is
     if s.selection.single().is_some() {

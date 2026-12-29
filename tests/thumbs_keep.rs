@@ -153,7 +153,8 @@ fn rows_of_deleted_files_go_and_those_of_a_drive_that_is_away_stay() {
     let away = r"Q:\no such drive";
     let kept = File::new(format!(r"{away}\kept.png"), 1, 1);
     let cache = Cache::open(&temp.data()).unwrap();
-    cache.put(&kept, &Row::Failed("x".into())).unwrap();
+    // a failure would be tried again, which drops its row
+    cache.put(&kept, &Row::Picture(Vec::new())).unwrap();
     drop(cache);
 
     let (thumbs, from) = temp.start();

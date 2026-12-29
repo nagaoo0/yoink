@@ -57,6 +57,53 @@ fn the_sort_menu_orders_the_grid_and_flips() {
 }
 
 #[test]
+fn a_search_has_the_best_hits_first_and_keeps_the_saved_sort() {
+    let mut rt = app();
+    rt.update(|s, _| s.sort_by(SortBy::Size));
+    settle(&mut rt);
+    let saved = rt.state.sort();
+    type_text(&mut rt, "rock");
+    assert_eq!(rt.state.sort(), Sort::default());
+    assert!(
+        rt.find_by_role("button", "Sort: Best match, ascending")
+            .is_ok()
+    );
+    // a pick holds while there is text, and is not saved
+    rt.update(|s, _| s.sort_by(SortBy::Name));
+    settle(&mut rt);
+    type_text(&mut rt, " cliff");
+    assert_eq!(rt.state.sort().by, SortBy::Name);
+    assert_eq!(rt.state.settings.sort, "Size");
+    click(&mut rt, "Clear");
+    assert_eq!(rt.state.sort(), saved);
+    type_text(&mut rt, "rock");
+    assert_eq!(rt.state.sort(), Sort::default());
+
+    // the text of a saved search counts too
+    rt.click("save-search");
+    rt.update(|s, _| s.clear_query());
+    settle(&mut rt);
+    assert_eq!(rt.state.sort(), saved);
+    let id = rt.state.lists.collections.iter().map(|c| c.id).max();
+    rt.update(|s, _| s.set_place(Place::Collection(id.unwrap())));
+    settle(&mut rt);
+    assert_eq!(rt.state.sort(), Sort::default());
+}
+
+#[test]
+fn a_search_that_finds_nothing_here_can_go_everywhere() {
+    let mut rt = app();
+    rt.update(|s, _| s.set_place(Place::Folder(r"D:\Library\Audio".into())));
+    settle(&mut rt);
+    type_text(&mut rt, "knight");
+    assert!(rt.state.hits.is_empty());
+    click(&mut rt, "Search everywhere");
+    assert!(rt.state.place == Place::All);
+    assert_eq!(rt.state.query.text, "knight");
+    assert!(!rt.state.hits.is_empty());
+}
+
+#[test]
 fn the_sort_choice_is_saved() {
     let dir = std::env::temp_dir().join(format!("yoink-sort-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

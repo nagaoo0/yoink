@@ -53,6 +53,7 @@ mod theme;
 mod toolbar;
 mod tray;
 mod ui;
+mod undo;
 mod unreal_info;
 mod widgets;
 

@@ -13,6 +13,7 @@ use yoink::thumbs::Thumbs;
 
 use crate::browse::{Browse, saved_sort};
 use crate::exporting::Exporting;
+use crate::grid;
 use crate::intro::Intro;
 use crate::list::Views;
 use crate::preview::{self, Previews};
@@ -22,6 +23,7 @@ use crate::settings::Settings;
 use crate::sources::{Sources, root_name};
 use crate::theme::{self, Highlight};
 use crate::tray::Background;
+use crate::undo::{Target, Undo};
 
 /// the filter chips and the kinds each one stands for, the first of which gives its colour
 pub const CHIPS: [(&str, &[Kind]); 7] = [
@@ -101,12 +103,15 @@ pub struct State {
     pub tile: usize,
     // the tile the arrow keys move from
     pub cursor: Option<String>,
+    // what was last typed in the grid to jump to a name, and when
+    typed: (String, f64),
     // names of the tags chosen as a filter
     pub tagged: Vec<String>,
     // sorting, dragging and the rest of the grid's own state
     pub browse: Browse,
     // the list view, the extension filter, the right click menu and the scroll bar
     pub views: Views,
+    pub undo: Undo,
     pub sources: Sources,
     // places visited, and where in them we are
     pub history: Vec<Place>,
@@ -119,7 +124,7 @@ pub struct State {
     // name of a new collection, to start renaming it once it shows up
     created: Option<String>,
     // set by a new query or place, not by a live update
-    scroll_top: bool,
+    pub(crate) scroll_top: bool,
     pub indexer: Option<Indexer>,
     pub thumbs: Option<Thumbs>,
     pub previews: Option<Previews>,
@@ -174,9 +179,11 @@ impl Default for State {
             grid_w: 0.0,
             tile: 1,
             cursor: None,
+            typed: (String::new(), 0.0),
             tagged: Vec::new(),
             browse: Browse::default(),
             views: Views::default(),
+            undo: Undo::default(),
             sources: Sources::default(),
             history: vec![Place::All],
             at: 0,
@@ -430,6 +437,9 @@ impl State {
             && let Some(new) = self.lists.collections.iter().find(|c| &c.name == name)
         {
             let id = new.id;
+            // made from a selection, which can be taken back
+            let files = new.files.iter().cloned().collect();
+            self.record(Target::Collection(id), true, files);
             self.created = None;
             self.start_rename(id);
         }
@@ -458,6 +468,10 @@ impl State {
     }
 
     pub fn wanted(&self) -> Query {
+        let on = CHIPS.iter().zip(self.chips).filter(|(_, on)| *on);
+        let kinds: Vec<Kind> = on
+            .flat_map(|((_, kinds), _)| kinds.iter().copied())
+            .collect();
         if let Place::Collection(id) = &self.place
             && let Some(query) = self.collection(*id).and_then(|c| c.query.clone())
         {
@@ -469,13 +483,16 @@ impl State {
                 .collect::<Vec<_>>()
                 .join(" ");
             q.tagged.extend(self.tagged.iter().cloned());
+            if !kinds.is_empty() {
+                q.kinds = kinds;
+            }
             if !self.views.extensions.on.is_empty() {
                 q.extensions = self.views.extensions.on.clone();
             }
             q.tags = self.lists.tags.clone();
             q.hidden_extensions = self.settings.hidden_extensions.clone();
             q.hidden = self.git.hidden.clone();
-            q.sort = self.browse.sort;
+            q.sort = self.sort();
             q.show_code |= self.show_code;
             q.synonyms = self.synonyms.clone();
             return q;
@@ -485,18 +502,15 @@ impl State {
             Place::Folder(f) => (Some(f.clone()), None),
             Place::Collection(id) => (None, self.collection(*id).map(|c| c.files.clone())),
         };
-        let on = CHIPS.iter().zip(self.chips).filter(|(_, on)| *on);
         Query {
             text: self.query.text.clone(),
             folder,
             only,
-            kinds: on
-                .flat_map(|((_, kinds), _)| kinds.iter().copied())
-                .collect(),
+            kinds,
             show_code: self.show_code,
             tags: self.lists.tags.clone(),
             tagged: self.tagged.clone(),
-            sort: self.browse.sort,
+            sort: self.sort(),
             extensions: self.views.extensions.on.clone(),
             hidden_extensions: self.settings.hidden_extensions.clone(),
             hidden: self.git.hidden.clone(),
@@ -518,6 +532,9 @@ impl State {
     }
 
     pub fn query_changed(&mut self) {
+        if !self.searching() {
+            self.browse.search_sort = None;
+        }
         self.hold_thumbs();
         self.scroll_top = true;
         self.search();
@@ -690,31 +707,72 @@ impl State {
         self.cursor = Some(path.to_owned());
     }
 
-    /// an arrow key in the grid; shift stretches the selection instead of moving it
+    /// a navigation key in the grid; shift stretches the selection instead of moving it
     pub fn arrow(&mut self, key: &Key, shift: bool, columns: usize, tx: &mut Tx) {
         if self.hits.is_empty() {
             return;
         }
-        let at = self
-            .cursor
-            .as_ref()
-            .and_then(|path| index_of(&self.hits, self.browse.cursor_at, path));
+        self.typed.0.clear();
         let last = self.hits.len() - 1;
-        let next = match (at, key) {
-            (None, _) => 0,
+        // the rows that fit in the view
+        let (_, pitch) = grid::rows(self);
+        let page = ((self.views.bar.height() / pitch) as usize).max(1) * columns;
+        let next = match (self.cursor_index(), key) {
+            (_, Key::End) => last,
+            (None, _) | (_, Key::Home) => 0,
             (Some(i), Key::Left) => i.saturating_sub(1),
             (Some(i), Key::Right) => (i + 1).min(last),
             (Some(i), Key::Up) => i.checked_sub(columns).unwrap_or(i),
             // the last row may be short
             (Some(i), Key::Down) if i / columns < last / columns => (i + columns).min(last),
+            (Some(i), Key::PageUp) => i.checked_sub(page).unwrap_or(i % columns),
+            (Some(i), Key::PageDown) => (i + page).min(last),
             (Some(i), _) => i,
         };
-        let path = self.hits[next].path.clone();
-        self.browse.cursor_at = next;
-        self.selection.click_at(&self.hits, next, false, shift);
-        // the grid keys its tiles by path
+        self.move_to(next, shift, tx);
+    }
+
+    /// jumps to the next file whose name starts with what has been typed in the last second.
+    /// one letter over and over steps through the files that start with it
+    pub fn type_to(&mut self, typed: &str, tx: &mut Tx) {
+        let now = tx.clock();
+        if now - self.typed.1 > TYPING_PAUSE {
+            self.typed.0.clear();
+        }
+        self.typed.0.push_str(&typed.to_lowercase());
+        self.typed.1 = now;
+        let mut letters = self.typed.0.chars();
+        let Some(first) = letters.next() else { return };
+        let again = letters.all(|c| c == first);
+        let wanted = if again {
+            &self.typed.0[..first.len_utf8()]
+        } else {
+            &self.typed.0
+        };
+        // a longer word may still fit the file it is on
+        let from = self.cursor_index().map_or(0, |i| i + usize::from(again));
+        let count = self.hits.len();
+        let found = (from..from + count)
+            .map(|i| i % count)
+            .find(|&i| starts_with(self.hits[i].name(), wanted));
+        if let Some(at) = found {
+            self.move_to(at, false, tx);
+        }
+    }
+
+    // where the arrow keys are
+    fn cursor_index(&self) -> Option<usize> {
+        let path = self.cursor.as_ref()?;
+        index_of(&self.hits, self.browse.cursor_at, path)
+    }
+
+    fn move_to(&mut self, at: usize, shift: bool, tx: &mut Tx) {
+        let path = self.hits[at].path.clone();
+        self.browse.cursor_at = at;
+        self.selection.click_at(&self.hits, at, false, shift);
+        // the grid keys its tiles by path. a far one is only built once scrolled to
         tx.scroll_into_view(path.as_str());
-        tx.focus(path.as_str(), true);
+        tx.focus_when_shown(path.as_str(), true);
         self.cursor = Some(path);
     }
 
@@ -830,6 +888,7 @@ impl State {
     pub fn delete_confirmed(&mut self) {
         if let (Some(id), Some(indexer)) = (self.confirm_delete.take(), &self.indexer) {
             indexer.delete_collection(id);
+            self.forget_collection(id);
         }
     }
 
@@ -838,17 +897,22 @@ impl State {
     }
 
     pub fn add_to(&mut self, id: i64, files: Vec<String>) {
-        if let Some(indexer) = &self.indexer {
-            indexer.add_to_collection(id, files);
-        }
+        self.change(Target::Collection(id), true, files);
     }
 
     pub fn remove_selection_from(&mut self, id: i64) {
-        if let Some(indexer) = &self.indexer {
-            indexer.remove_from_collection(id, self.selection.paths());
-            self.selection.clear();
-        }
+        self.change(Target::Collection(id), false, self.selection.paths());
+        self.selection.clear();
     }
+}
+
+// seconds without a key after which typing starts a new name
+const TYPING_PAUSE: f64 = 1.0;
+
+// `typed` is lower case. nothing is allocated: there may be a million names to go through
+fn starts_with(name: &str, typed: &str) -> bool {
+    let mut name = name.chars().flat_map(char::to_lowercase);
+    typed.chars().all(|c| name.next() == Some(c))
 }
 
 fn folders_differ(a: &Library, b: &Library) -> bool {
@@ -862,16 +926,20 @@ fn folder_tree(lib: &Library) -> TreeModel<String> {
     let mut roots: Vec<&String> = lib.roots.iter().collect();
     roots.sort_by(order);
     // parents before children, siblings in natural order
-    let mut below: Vec<&String> = lib.dirs.iter().collect();
-    below.sort_by(|a, b| depth(a).cmp(&depth(b)).then_with(|| order(a, b)));
+    let mut below: Vec<_> = lib
+        .dirs
+        .iter()
+        .map(|dir| (depth(dir), folder_name(dir), dir))
+        .collect();
+    below.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| natural_cmp(a.1, b.1)));
 
     let mut tree = TreeModel::new().key("folders");
     for root in &roots {
         tree.insert(None, root.as_str(), root_name(root, &lib.roots));
     }
-    for dir in below {
+    for (_, name, dir) in below {
         if let Some(parent) = parent_folder(dir) {
-            tree.insert(Some(&parent), dir.as_str(), folder_name(dir).to_owned());
+            tree.insert(Some(&parent), dir.as_str(), name.to_owned());
         }
     }
     tree

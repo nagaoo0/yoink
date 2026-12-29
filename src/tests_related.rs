@@ -112,6 +112,59 @@ fn tags_are_given_filtered_by_and_taken_off() {
 }
 
 #[test]
+fn ctrl_z_takes_back_tags_and_collection_members() {
+    let mut w = Window::open("undo", &[("a.fbx", "x"), ("b.fbx", "x")]);
+    let rt = &mut w.rt;
+    let a = format!(r"{}\a.fbx", w.root);
+    let b = format!(r"{}\b.fbx", w.root);
+    let give = |rt: &mut Runtime<State>| {
+        rt.click("add-tag");
+        type_text(rt, "wood");
+        press(rt, Key::Enter);
+    };
+    click(rt, "a.fbx");
+    give(rt);
+    wait(rt, "tag one", |s| tagged(s, "wood") == 1);
+    pick(rt, "b.fbx", true, false);
+    give(rt);
+    wait(rt, "tag both", |s| tagged(s, "wood") == 2);
+    // the field keeps the key to itself
+    press(rt, Key::Command('z'));
+    assert!(rt.state.undo.said.is_none());
+
+    // only the file that did not have it loses it
+    click(rt, "b.fbx");
+    press(rt, Key::Command('z'));
+    assert_eq!(
+        rt.state.undo.said.as_deref(),
+        Some("Took back: tag wood on 1 file")
+    );
+    wait(rt, "one back", |s| tagged(s, "wood") == 1);
+    assert!(rt.state.lists.tags[0].files.contains(&a));
+    press(rt, Key::Command('z'));
+    wait(rt, "both back", |s| tagged(s, "wood") == 0);
+
+    // a collection made from a file, then filled
+    rt.update(|s, _| s.new_collection(vec![a.clone()]));
+    wait(rt, "create", |s| s.rename.is_some());
+    press(rt, Key::Escape);
+    let id = rt.state.lists.collections[0].id;
+    let members = move |s: &State| s.collection(id).map_or(0, |c| c.files.len());
+    rt.update(|s, _| s.add_to(id, vec![a.clone(), b.clone()]));
+    wait(rt, "add", |s| members(s) == 2);
+    click(rt, "b.fbx");
+    press(rt, Key::Command('z'));
+    wait(rt, "add back", |s| members(s) == 1);
+    press(rt, Key::Command('z'));
+    wait(rt, "create back", |s| members(s) == 0);
+    // nothing left
+    let said = rt.state.undo.said.clone();
+    press(rt, Key::Command('z'));
+    assert_eq!(rt.state.undo.said, said);
+    w.close();
+}
+
+#[test]
 fn linked_files_can_be_followed_linked_and_unlinked() {
     let files = [
         ("Chair/chair.obj", "mtllib chair.mtl\n"),

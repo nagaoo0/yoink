@@ -266,7 +266,7 @@ pub fn breadcrumbs(s: &State) -> El {
 
 // the order of the grid; `layer` takes the open menu
 pub fn sort_menu(s: &State, kit: &Kit, layer: &mut Vec<El>) -> El {
-    let sort = s.browse.sort;
+    let sort = s.sort();
     let current = SORTS
         .iter()
         .find(|(by, _)| *by == sort.by)
@@ -305,7 +305,7 @@ pub fn sort_menu(s: &State, kit: &Kit, layer: &mut Vec<El>) -> El {
         let item = MenuItem::new(label).radio(sort.descending == descending);
         menu = menu.item(item.on_select(move |s: &mut State| {
             s.browse.sort_open = false;
-            let by = s.browse.sort.by;
+            let by = s.sort().by;
             s.set_sort(Sort { by, descending });
         }));
     }

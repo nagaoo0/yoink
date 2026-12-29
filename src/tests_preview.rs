@@ -1,6 +1,6 @@
 //! the preview in the details and the large one, with real workers and no sound
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
@@ -116,17 +116,33 @@ fn write_files() -> PathBuf {
     dir
 }
 
+// sounds next to each other, the middle one short
+fn sounds() -> &'static PathBuf {
+    static SOUNDS: OnceLock<PathBuf> = OnceLock::new();
+    SOUNDS.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!("yoink-sounds-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, seconds) in [("1.wav", 4), ("2.wav", 1), ("3.wav", 4)] {
+            std::fs::write(dir.join(name), wav(seconds)).unwrap();
+        }
+        dir
+    })
+}
+
 fn app() -> App {
-    let dir = files();
+    app_in(files(), &["a.wav", "b.png", "c.obj", "d.txt"])
+}
+
+fn app_in(dir: &Path, names: &[&str]) -> App {
     let root = dir.to_string_lossy().into_owned();
-    let files = ["a.wav", "b.png", "c.obj", "d.txt"].map(|name| {
+    let files = names.iter().map(|name| {
         let path = dir.join(name).to_string_lossy().into_owned();
         Arc::new(File::new(path, 1000, 1_790_000_000))
     });
     let mut state = State::default();
     state.apply(Update::Library(Arc::new(Library::new(
         vec![root],
-        files.to_vec(),
+        files.collect(),
     ))));
     state.show(state.lib.search(&state.wanted()));
     // the workers are the app itself, built next to the test
@@ -329,4 +345,65 @@ fn a_screenshot_says_so_on_the_preview_until_the_next_file() {
     app.until("the model again", |app| live(app).1);
     app.run(0.1);
     assert!(app.rt.presented("note").is_none());
+}
+
+#[test]
+fn the_arrows_carry_on_listening_only_while_a_sound_plays() {
+    let mut app = app_in(sounds(), &["1.wav", "2.wav", "3.wav"]);
+    let sound = |app: &App| app.rt.state.previews.as_ref().unwrap().sound();
+    let loaded = |app: &mut App, name: &str| {
+        app.until(name, |app| {
+            sound(app).path.ends_with(name) && !sound(app).duration.is_zero()
+        });
+        app.run(0.2);
+    };
+    let playing = |app: &mut App, name: &str| {
+        app.until(name, |app| {
+            sound(app).path.ends_with(name) && sound(app).state == player::State::Playing
+        });
+    };
+    app.click("1.wav");
+    app.space();
+    loaded(&mut app, "1.wav");
+    assert_eq!(sound(&app).state, player::State::Stopped, "opening");
+    app.press(Key::Right);
+    loaded(&mut app, "2.wav");
+    assert_eq!(
+        sound(&app).state,
+        player::State::Stopped,
+        "it was not playing"
+    );
+    app.press(Key::Left);
+    loaded(&mut app, "1.wav");
+    app.press(Key::Enter);
+    playing(&mut app, "1.wav");
+    app.press(Key::Right);
+    playing(&mut app, "2.wav");
+    app.until("the end", |app| sound(app).state == player::State::Stopped);
+    app.press(Key::Right);
+    playing(&mut app, "3.wav");
+    app.until("some of it", |app| !sound(app).position.is_zero());
+    app.press(Key::Enter);
+    app.until("pause", |app| sound(app).state == player::State::Paused);
+    app.press(Key::Left);
+    loaded(&mut app, "2.wav");
+    assert_eq!(sound(&app).state, player::State::Stopped, "it was paused");
+}
+
+#[test]
+fn the_details_know_the_size_of_a_picture_and_the_triangles_of_a_model() {
+    let mut app = app();
+    app.click("b.png");
+    app.until("the size", |app| {
+        let s = &app.rt.state;
+        let file = s.selection.single().unwrap();
+        let facts = s.related.file_facts(file, &s.lib);
+        facts.iter().any(|(_, words)| words == "2000 × 1000")
+    });
+    app.click("c.obj");
+    app.until("the triangles", |app| {
+        let s = &app.rt.state;
+        let path = &s.selection.single().unwrap().path;
+        s.previews.as_ref().unwrap().triangles(path) == Some(1)
+    });
 }

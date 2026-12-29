@@ -4,9 +4,9 @@ use std::sync::Arc;
 
 use rune::{Env, Key, KeyEvent, Mods, Runtime};
 use yoink::indexer::Update;
-use yoink::library::{File, Library, Sort, SortBy};
+use yoink::library::{File, Kind, Library, Sort, SortBy};
 
-use crate::state::{Place, State};
+use crate::state::{CHIPS, Place, State};
 use crate::tests::{app, click, names, pick, press, runtime, selected, settle, type_text};
 use crate::{demo, grid, ui};
 
@@ -346,6 +346,15 @@ fn a_saved_search_is_a_live_collection() {
     settle(&mut rt);
     assert_eq!(names(&rt).len(), 2, "the saved search still applies");
     assert!(rt.state.hits.iter().all(|f| f.name().contains("rock")));
+
+    // the type chips narrow it like any other list
+    let textures = CHIPS.iter().position(|c| c.1.contains(&Kind::Texture));
+    rt.update(|s, _| {
+        s.clear_query();
+        s.toggle_chip(textures.unwrap());
+    });
+    settle(&mut rt);
+    assert_eq!(names(&rt).len(), 0, "the saved search only holds fbx files");
 }
 
 #[test]
@@ -385,6 +394,40 @@ fn right_click_selects_and_offers_actions() {
 }
 
 #[test]
+fn the_folder_in_the_details_opens_it_with_the_file_selected() {
+    let mut rt = app();
+    type_text(&mut rt, "albedo");
+    click(&mut rt, "knight_albedo_4k.png");
+    rt.update(|_, tx| tx.scroll_into_view("open-folder"));
+    settle(&mut rt);
+    rt.click("open-folder");
+    settle(&mut rt);
+    let knight = Place::Folder(r"D:\Library\Characters\Knight".into());
+    assert!(rt.state.place == knight);
+    assert!(rt.state.query.text.is_empty());
+    assert_eq!(selected(&rt), ["knight_albedo_4k.png"]);
+}
+
+#[test]
+fn the_menu_goes_to_the_folder_and_scrolls_to_the_file() {
+    let mut rt = app();
+    many(&mut rt, 500);
+    press(&mut rt, Key::Command('f'));
+    type_text(&mut rt, "f00400");
+    right_click(&mut rt, "f00400.png");
+    rt.click_by_role("menuitem", "Show in its folder");
+    // a far row is glided to over several frames
+    for _ in 0..60 {
+        settle(&mut rt);
+    }
+    assert!(rt.state.place == Place::Folder(r"D:\Library".into()));
+    assert_eq!(rt.state.hits.len(), 500);
+    assert_eq!(selected(&rt), ["f00400.png"]);
+    let (_, y) = rt.find(r"D:\Library\f00400.png").expect("built");
+    assert!(y > 0.0 && y < 800.0, "at {y}");
+}
+
+#[test]
 fn a_click_on_the_track_jumps_and_the_thumb_drags() {
     for list in [false, true] {
         let mut state = State::default();
@@ -411,4 +454,80 @@ fn a_click_on_the_track_jumps_and_the_thumb_drags() {
         assert!(built(&rt, "f42999.png"));
         assert_eq!(selected(&rt), ["f00000.png"]);
     }
+}
+
+#[test]
+fn home_end_and_the_page_keys_jump() {
+    let mut rt = app();
+    many(&mut rt, 500);
+    rt.update(|_, tx| tx.blur());
+    settle(&mut rt);
+    let mut now = 1.0;
+    let mut go = |rt: &mut Runtime<State>, key: Key, shift: bool| {
+        let mods = Mods {
+            shift,
+            ..Mods::NONE
+        };
+        rt.key(KeyEvent { key, mods });
+        // long enough for a far scroll to arrive
+        for _ in 0..120 {
+            now += 1.0 / 60.0;
+            rt.frame(now);
+        }
+    };
+    let shows = |rt: &Runtime<State>, name: &str| {
+        let (_, y) = rt.find(&format!(r"D:\Library\{name}")).expect("built");
+        assert!(y > 0.0 && y < 800.0, "{name} at {y}");
+    };
+    go(&mut rt, Key::End, false);
+    assert_eq!(selected(&rt), ["f00499.png"]);
+    shows(&rt, "f00499.png");
+    go(&mut rt, Key::Home, false);
+    assert_eq!(selected(&rt), ["f00000.png"]);
+    shows(&rt, "f00000.png");
+
+    let (columns, pitch) = grid::rows(&rt.state);
+    let page = (rt.state.views.bar.height() / pitch) as usize * columns;
+    assert!(page > columns, "{page}");
+    go(&mut rt, Key::PageDown, false);
+    let below = format!("f{page:05}.png");
+    assert_eq!(selected(&rt), [&below[..]]);
+    shows(&rt, &below);
+    go(&mut rt, Key::PageDown, true);
+    assert_eq!(rt.state.selection.len(), page + 1);
+    go(&mut rt, Key::PageUp, false);
+    assert_eq!(selected(&rt), std::slice::from_ref(&below));
+    go(&mut rt, Key::End, true);
+    assert_eq!(rt.state.selection.len(), 500 - page);
+}
+
+#[test]
+fn typing_in_the_grid_jumps_to_names() {
+    let mut rt = app();
+    let mut lib = Library::clone(&rt.state.lib);
+    let names = ["apple", "banana", "bark_01", "bark_02", "cliff"];
+    lib.files = names
+        .map(|n| Arc::new(File::new(format!(r"D:\Library\{n}.png"), 1, 0)))
+        .to_vec();
+    rt.update(|s, _| s.apply(Update::Library(Arc::new(lib))));
+    settle(&mut rt);
+    rt.update(|_, tx| tx.blur());
+    settle(&mut rt);
+    let types = |rt: &mut Runtime<State>, letter: &str, found: &str| {
+        press(rt, Key::Text(letter.into()));
+        assert_eq!(selected(rt), [format!("{found}.png")], "after {letter}");
+    };
+    types(&mut rt, "b", "banana");
+    types(&mut rt, "a", "banana");
+    types(&mut rt, "R", "bark_01");
+    // after a pause a new name starts, and one letter steps through its files
+    rt.frame(5.0);
+    types(&mut rt, "b", "bark_02");
+    types(&mut rt, "b", "banana");
+    types(&mut rt, "b", "bark_01");
+    // not behind a dialog
+    rt.update(|s, _| s.about = Some(crate::about::Page::About));
+    settle(&mut rt);
+    rt.frame(10.0);
+    types(&mut rt, "c", "bark_01");
 }

@@ -86,7 +86,7 @@ pub struct Found {
     gone: Vec<String>,
     /// what an unreal package says about itself
     package: Option<Arc<Package>>,
-    /// what Substance and Houdini files say about themselves
+    /// what the file says about itself, such as the size of an image
     facts: Vec<(&'static str, String)>,
 }
 
@@ -235,8 +235,14 @@ impl State {
             tx.scroll_into_view(file.path.as_str());
             return;
         }
+        self.show_in_folder(file);
+    }
+
+    /// opens the folder of a file, with that file selected and in view
+    pub fn show_in_folder(&mut self, file: &Arc<File>) {
         // nothing may hide it where we are going
         self.query.clear();
+        self.git_filter = None;
         self.chips = [false; CHIPS.len()];
         self.tagged.clear();
         self.views.extensions.on.clear();
@@ -247,6 +253,8 @@ impl State {
             self.set_place(Place::Folder(folder));
         }
         self.query_changed();
+        // the file is scrolled to, not the top
+        self.scroll_top = false;
         let only = std::slice::from_ref(file);
         self.selection.click(only, &file.path, false, false);
         self.cursor = Some(file.path.clone());
@@ -312,7 +320,7 @@ impl Related {
         self.of(file, lib)?.package.as_deref()
     }
 
-    /// facts of a Substance or Houdini file, once it has been read
+    /// facts of an image, Substance or Houdini file, once it has been read
     pub fn file_facts(&self, file: &Arc<File>, lib: &Arc<Library>) -> &[(&'static str, String)] {
         self.of(file, lib).map_or(&[], |f| f.facts.as_slice())
     }

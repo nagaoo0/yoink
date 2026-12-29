@@ -9,7 +9,7 @@ use crate::state::{Place, State};
 use crate::widgets::{button, filled_button, handle, hline, icon_button};
 use crate::{
     about, context, details, exporting, grid, intro, list, preview, sidebar, sources, tag_settings,
-    theme, toolbar, tray,
+    theme, toolbar, tray, undo,
 };
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
@@ -78,22 +78,43 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .children(intro::overlay(s, cx))
 }
 
+fn dialog_open(s: &State) -> bool {
+    s.confirm_delete.is_some()
+        || s.sources.remove.is_some()
+        || s.queued_open
+        || s.exporting.dialog.is_some()
+        || s.tag_settings.is_some()
+        || s.about.is_some()
+}
+
 pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     match &ev.key {
         // the large preview has the keys to itself
         _ if preview::is_open(s) => return false,
+        // and so does a dialog, whatever lies behind it
+        _ if dialog_open(s) && ev.key != Key::Escape => return false,
         Key::Text(t) if t == " " => return preview::open_current(s, tx),
         _ if ev.is_command('f') => tx.focus("search", true),
         Key::Text(t) if t == "/" => tx.focus("search", true),
         _ if ev.is_command('a') => s.select_all(),
         _ if ev.is_command('i') => s.toggle_details(),
         _ if ev.is_command('e') => s.export_last(tx),
-        Key::Left | Key::Right | Key::Up | Key::Down => {
+        // a text field has its own undo
+        _ if ev.is_command('z') && !ev.mods.shift && !tx.text_focused() => s.take_back(),
+        Key::Left
+        | Key::Right
+        | Key::Up
+        | Key::Down
+        | Key::Home
+        | Key::End
+        | Key::PageUp
+        | Key::PageDown => {
             let columns = grid::columns(s);
             s.arrow(&ev.key, ev.mods.shift, columns, tx);
         }
         Key::Escape => s.escape(),
         Key::Enter if s.selection.single().is_some() => s.reveal_selected(tx),
+        Key::Text(t) if !ev.mods.cmd && !ev.mods.alt => s.type_to(t, tx),
         _ => return false,
     }
     true
@@ -179,6 +200,7 @@ fn status_bar(s: &State) -> El {
         .fill(theme::panel())
         .child(line(count).key("count").color(theme::text_dim()))
         .children(exporting::result(s))
+        .children(undo::notice(s))
         .children(tray::notice(s))
         .child(spacer());
     if let Some((done, total)) = s.thumbs.as_ref().and_then(|t| t.progress()) {

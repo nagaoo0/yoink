@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::Arc;
+use std::thread;
 
 use std::time::Duration;
 
@@ -86,20 +87,42 @@ impl Store {
                 Ok((row.get(0)?, (row.get(1)?, row.get(2)?, row.get(3)?)))
             })?
             .collect::<Result<_>>()?;
-        let files = self
+        let mut rows: Vec<(String, i64, i64)> = self
             .0
             .prepare("select path, size, modified from files")?
-            .query_map((), |row| {
-                let size: i64 = row.get(1)?;
-                let mut file = File::new(row.get(0)?, size as u64, row.get(2)?);
-                if let Some((s, m, class)) = classes.remove(&file.path)
-                    && (s, m) == (size, file.modified)
+            .query_map((), |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect::<Result<_>>()?;
+
+        // splitting a million paths into words is the slow part, so every core takes a share
+        let cores = thread::available_parallelism().map_or(1, |n| n.get());
+        let share = rows.len().div_ceil(cores).max(1);
+        let mut files: Vec<File> = thread::scope(|scope| {
+            let parts: Vec<_> = rows
+                .chunks_mut(share)
+                .map(|part| {
+                    scope.spawn(|| {
+                        part.iter_mut()
+                            .map(|(path, size, modified)| {
+                                File::new(std::mem::take(path), *size as u64, *modified)
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            parts
+                .into_iter()
+                .flat_map(|part| part.join().unwrap())
+                .collect()
+        });
+        if !classes.is_empty() {
+            for file in &mut files {
+                if let Some((size, modified, class)) = classes.remove(&file.path)
+                    && (size as u64, modified) == (file.size, file.modified)
                 {
                     file.set_class(class);
                 }
-                Ok(file)
-            })?
-            .collect::<Result<_>>()?;
+            }
+        }
         Ok((roots, files))
     }
 

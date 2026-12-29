@@ -80,6 +80,19 @@ impl Cache {
         Ok(())
     }
 
+    /// once per `attempt`: files without a picture count as never tried
+    pub fn forget_failures(&self, attempt: u32) -> Result<()> {
+        let before: u32 = self
+            .0
+            .pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if before < attempt {
+            self.0
+                .execute("delete from thumbs where picture is null", ())?;
+            self.0.pragma_update(None, "user_version", attempt)?;
+        }
+        Ok(())
+    }
+
     /// size, modified and maker version of every row
     pub fn all(&self) -> Result<HashMap<String, (u64, i64, u32)>> {
         self.0
@@ -124,6 +137,12 @@ mod tests {
         assert_eq!(cache.get(&broken), Some(failure));
         assert_eq!(cache.get(&File::new("a.png".into(), 11, 20)), None);
         assert!(!cache.has(&File::new("a.png".into(), 10, 21)));
+        // a new attempt drops the failure, but only once
+        cache.forget_failures(1).unwrap();
+        assert!(cache.has(&file) && !cache.has(&broken));
+        cache.put(&broken, &Row::Failed("damaged".into())).unwrap();
+        cache.forget_failures(1).unwrap();
+        assert!(cache.has(&broken));
         cache
             .0
             .execute("update thumbs set version = version - 1", ())

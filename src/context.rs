@@ -35,6 +35,13 @@ fn reveal(s: &mut State, path: &str, tx: &mut Tx) {
     }
 }
 
+fn open_folder(s: &mut State, path: &str) {
+    match s.selection.get(path).cloned() {
+        Some(file) if !file.missing => s.show_in_folder(&file),
+        _ => s.error = Some("This file is missing, there is nothing to show.".into()),
+    }
+}
+
 // an item that closes the menu and then acts
 fn item(label: &str, act: impl Fn(&mut State, &mut Tx) + 'static) -> MenuItem {
     MenuItem::new(label).on_select_tx(move |s: &mut State, tx: &mut Tx| {
@@ -63,7 +70,7 @@ pub fn menu(s: &State, kit: &Kit, layer: &mut Vec<El>) {
     collections.push(MenuEntry::item(item("New collection", |s, _| {
         s.new_collection(s.selection.paths())
     })));
-    let (preview_of, shown) = (path.clone(), path.clone());
+    let (preview_of, shown, folder_of) = (path.clone(), path.clone(), path.clone());
     let copy = if s.selection.len() > 1 {
         "Copy paths"
     } else {
@@ -81,6 +88,9 @@ pub fn menu(s: &State, kit: &Kit, layer: &mut Vec<El>) {
             preview::open_current(s, tx);
         }))
         .item(item("Show in Explorer", move |s, tx| reveal(s, &shown, tx)))
+        .item(item("Show in its folder", move |s, _| {
+            open_folder(s, &folder_of)
+        }))
         .item(item(copy, State::copy_paths))
         .separator()
         .item(

@@ -46,10 +46,15 @@ fn tile_height(width: f32) -> f32 {
     theme::TILE_PAD
         + (width - 2.0 * theme::TILE_PAD)
         + theme::TILE_NAME_GAP
-        + theme::LABEL.line_height
+        + name_height()
         + theme::TILE_FACTS_GAP
         + theme::CAPTION.line_height
         + theme::TILE_BOTTOM
+}
+
+// room for two lines, so that tiles with short names line up with the rest
+fn name_height() -> f32 {
+    2.0 * theme::LABEL.line_height
 }
 
 fn unavailable(root: &str) -> String {
@@ -124,6 +129,10 @@ fn empty(s: &State) -> Option<El> {
                 format!("No files match \"{query}\"")
             };
             let mut none = note(title, "Check the spelling or clear the filters.");
+            if !query.is_empty() && s.place != Place::All {
+                let button = filled_button("search-everywhere", "Search everywhere");
+                none = none.child(button.on_press(|s: &mut State| s.set_place(Place::All)));
+            }
             if chips {
                 none = none.child(
                     filled_button("clear-from-note", "Clear filters").on_press(State::clear_chips),
@@ -253,8 +262,12 @@ fn tile(s: &State, i: usize, width: f32, height: f32, scale: f32) -> El {
     }
     let title = text(name.clone())
         .w_full()
+        .h(name_height())
         .px(theme::TILE_TEXT_INSET)
-        .truncate_middle()
+        // names joined by underscores have no spaces to break at
+        .wrap_anywhere()
+        .max_lines(2)
+        .elide_middle()
         .help_when_truncated(name.clone())
         .font(theme::LABEL)
         .color(theme::text());

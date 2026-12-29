@@ -12,6 +12,7 @@ use crate::format::grouped;
 use crate::related::section;
 use crate::state::State;
 use crate::theme;
+use crate::undo::Target;
 use crate::widgets::button;
 
 const SUGGESTIONS: usize = 6;
@@ -85,15 +86,12 @@ pub fn suggestions(s: &State) -> Vec<&str> {
 
 impl State {
     fn give_tags(&mut self, names: &str) {
-        let Some(indexer) = &self.indexer else {
-            return;
-        };
         let names = names.split(',').map(str::trim).filter(|n| !n.is_empty());
         let mut names = names.peekable();
         if names.peek().is_some() {
             let paths = self.selection.paths();
             for name in names {
-                indexer.tag(name, paths.clone());
+                self.change(Target::Tag(name.to_owned()), true, paths.clone());
             }
         }
     }
@@ -110,9 +108,8 @@ impl State {
     }
 
     fn untag_selection(&mut self, name: &str) {
-        if let Some(indexer) = &self.indexer {
-            indexer.untag(name, self.selection.paths());
-        }
+        let target = Target::Tag(name.to_owned());
+        self.change(target, false, self.selection.paths());
     }
 
     // up and down go round the suggestions and the field itself
