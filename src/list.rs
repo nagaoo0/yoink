@@ -149,10 +149,11 @@ pub fn list(s: &State, scale: f32) -> El {
         .virtual_rows(
             s.hits.len(),
             theme::LIST_ROW_H,
-            |s: &State, i| s.hits[i].path.as_str().into(),
-            move |s: &State, i| item(s, i, scale),
+            |_: &State, i| grid::place(i).into(),
+            move |s: &State, i| el().w_full().child(item(s, i, scale)),
         )
-        .virtual_rows_version(s.hits_version);
+        .virtual_rows_append_only()
+        .virtual_rows_version(0);
     let viewport = col()
         .w_full()
         .grow(1.0)

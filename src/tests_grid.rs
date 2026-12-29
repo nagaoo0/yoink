@@ -236,6 +236,8 @@ fn missing_members_stay_selected_and_are_left_out_of_drags() {
     let mut lib = Library::clone(&rt.state.lib);
     lib.files.retain(|f| f.path != ARMOR);
     rt.update(|s, _| s.apply(Update::Library(Arc::new(lib))));
+    // files stay where they are for a moment after a click
+    rt.frame(5.0);
     settle(&mut rt);
     assert_eq!(
         selected(&rt),

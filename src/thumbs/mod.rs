@@ -734,6 +734,11 @@ fn work(
     }
 }
 
+/// going through a big library takes a second, and another program may save files all day.
+/// what is in view does not wait for this, so the planner rests this many times as long
+const REST: u32 = 30;
+const LONGEST_REST: Duration = Duration::from_secs(60);
+
 // finds what a library is missing, and forgets files that have left it
 fn planner(shared: &Arc<Shared>) {
     // the others start once the database is set up, which only one should do at a time
@@ -766,6 +771,7 @@ fn planner(shared: &Arc<Shared>) {
         let shared = shared.clone();
         thread::spawn(move || loader(&shared));
     }
+    let mut rested = Instant::now();
     loop {
         let library = {
             let mut inner = shared.lock();
@@ -773,12 +779,21 @@ fn planner(shared: &Arc<Shared>) {
                 if inner.stop {
                     return;
                 }
-                if let Some(library) = inner.library.take() {
+                let left = rested.saturating_duration_since(Instant::now());
+                if left.is_zero()
+                    && let Some(library) = inner.library.take()
+                {
                     break library;
                 }
-                inner = shared.plan.wait(inner).unwrap_or_else(|e| e.into_inner());
+                inner = if left.is_zero() {
+                    shared.plan.wait(inner).unwrap_or_else(|e| e.into_inner())
+                } else {
+                    let woken = shared.plan.wait_timeout(inner, left);
+                    woken.unwrap_or_else(|e| e.into_inner()).0
+                };
             }
         };
+        let start = Instant::now();
         let rows = cache.all().unwrap_or_default();
         let mut total = 0;
         let rest = library
@@ -804,6 +819,7 @@ fn planner(shared: &Arc<Shared>) {
         shared.blend.notify_all();
         drop(inner);
         shared.changed();
+        rested = Instant::now() + (start.elapsed() * REST).min(LONGEST_REST);
 
         // removed at a quiet moment
         loop {

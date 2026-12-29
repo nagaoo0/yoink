@@ -475,7 +475,7 @@ fn close(s: &mut State, tx: &mut Tx) {
     p.viewer.resize(w, h, scale);
     // focus goes back by itself, unless the arrows have moved on
     if p.moved && s.hits.iter().any(|f| f.path == file.path) {
-        tx.scroll_into_view(file.path.as_str());
+        s.scroll_to(&file.path, tx);
         tx.focus_when_shown(file.path.as_str(), tx.focus_visible());
     }
 }
@@ -507,7 +507,7 @@ fn step(s: &mut State, by: isize, tx: &mut Tx) {
     } else {
         s.cursor = Some(next.path.clone());
     }
-    tx.scroll_into_view(next.path.as_str());
+    s.scroll_to(&next.path, tx);
 }
 
 // --- views

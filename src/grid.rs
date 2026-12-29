@@ -1,4 +1,4 @@
-use rune::{Color, DragItem, El, Key, KeyEvent, ScrollSpec, Tx, col, icon, row, text};
+use rune::{Color, DragItem, El, Key, KeyEvent, ScrollSpec, Tx, col, el, icon, row, text};
 use rune_kit::glyphs::WARNING;
 use yoink::library::File;
 
@@ -66,6 +66,11 @@ fn remove_button(root: &str) -> El {
     filled_button("remove-offline", "Remove from Yoink")
         .help("Files stay on disk.")
         .on_press(move |s: &mut State| s.remove_folder(&root))
+}
+
+/// the key of a place in the grid or the list, whichever file is there
+pub fn place(i: usize) -> String {
+    format!("place-{i}")
 }
 
 // said above the files of a folder that cannot be read, which stay listed
@@ -183,11 +188,14 @@ pub fn grid(s: &State, scale: f32) -> El {
         .virtual_grid(
             s.hits.len(),
             (width, height),
-            |s: &State, i| s.hits[i].path.as_str().into(),
-            move |s: &State, i| tile(s, i, width, height, scale),
+            |_: &State, i| place(i).into(),
+            move |s: &State, i| el().child(tile(s, i, width, height, scale)),
         )
         .virtual_grid_cols(cols)
-        .virtual_rows_version((s.hits_version, cols));
+        // with a place for a key a new order costs nothing. for the path of every file in a
+        // big library it's half a second
+        .virtual_rows_append_only()
+        .virtual_rows_version(cols);
     let viewport = col()
         .w_full()
         .grow(1.0)
@@ -351,13 +359,17 @@ pub fn file_item(s: &State, item: El, file: &File, scale: f32) -> El {
     } else {
         1.0
     };
-    item.opacity(faded)
+    item.key(file.path.as_str())
+        .opacity(faded)
         .role("button")
         .label(file.name().to_owned())
         .a11y_selected(s.selection.contains(&file.path))
         .focusable(true)
         .focus_ring(theme::MARK_W, theme::MARK_W, theme::focus())
-        .on_press(move |s: &mut State, tx: &mut Tx| s.click(&press, tx.mods()))
+        .on_press(move |s: &mut State, tx: &mut Tx| {
+            s.browse.pointed = Some(tx.clock());
+            s.click(&press, tx.mods());
+        })
         .on_double_press(move |s: &mut State, tx: &mut Tx| {
             s.click(&open, rune::Mods::NONE);
             s.reveal_selected(tx);
@@ -373,5 +385,8 @@ pub fn file_item(s: &State, item: El, file: &File, scale: f32) -> El {
         })
         .drag_out(move |s: &State| -> Option<DragItem> { s.tile_drag(&drag, scale) })
         .on_drag_start(move |s: &mut State, _| s.browse.dragging = Some(dragged.clone()))
-        .on_drag_end(|s: &mut State, _, _| s.browse.dragging = None)
+        .on_drag_end(|s: &mut State, _, tx: &mut Tx| {
+            s.browse.dragging = None;
+            s.poll(tx);
+        })
 }

@@ -1,6 +1,7 @@
 //! state of the grid and sidebar extras: sorting, dragging onto collections, offline folders
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use rune::{DragItem, Tx};
 use yoink::library::{Sort, SortBy};
@@ -26,6 +27,8 @@ pub struct Browse {
     pub sort_open: bool,
     // the tile being dragged
     pub dragging: Option<String>,
+    // when the pointer last moved over the files or pressed one
+    pub pointed: Option<f64>,
     // the collection a drag is over
     pub drop_over: Option<i64>,
     // where the cursor was in the hits, which saves looking for it
@@ -42,7 +45,28 @@ pub const SORTS: &[(SortBy, &str)] = &[
     (SortBy::Modified, "Date modified"),
 ];
 
+/// seconds after the pointer has moved in which changed files wait, so that a click hits
+/// what it was aimed at
+const AIM: f64 = 0.5;
+
 impl State {
+    /// whether the files have to stay where they are for now
+    pub fn hold_files(&self, tx: &mut Tx) -> bool {
+        // a tile that moves while it's dragged is never told that the drag ended
+        if self.browse.dragging.is_some() {
+            return true;
+        }
+        // what the user asked for comes at once
+        if self.scroll_top || self.related.reveal.is_some() {
+            return false;
+        }
+        let left = self.browse.pointed.map_or(0.0, |at| at + AIM - tx.clock());
+        if left > 0.0 {
+            tx.wake_after(Duration::from_secs_f64(left));
+        }
+        left > 0.0
+    }
+
     /// whether there is text to search for, typed or kept in a saved search
     pub fn searching(&self) -> bool {
         let saved = match self.place {

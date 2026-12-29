@@ -6,6 +6,7 @@ use rune::{Env, Key, KeyEvent, Mods, Runtime};
 use yoink::indexer::Update;
 use yoink::library::{File, Kind, Library, Sort, SortBy};
 
+use crate::format::size_label;
 use crate::state::{CHIPS, Place, State};
 use crate::tests::{app, click, names, pick, press, runtime, selected, settle, type_text};
 use crate::{demo, grid, ui};
@@ -501,6 +502,84 @@ fn home_end_and_the_page_keys_jump() {
     assert_eq!(selected(&rt), std::slice::from_ref(&below));
     go(&mut rt, Key::End, true);
     assert_eq!(rt.state.selection.len(), 500 - page);
+}
+
+#[test]
+fn an_update_shows_in_place_but_not_during_a_drag() {
+    for list in [false, true] {
+        let mut rt = app();
+        if list {
+            to_list(&mut rt);
+        }
+        let mut now = 0.0;
+        let mut show = |rt: &mut Runtime<State>, names: &[&str], size: u64| {
+            let mut lib = Library::clone(&rt.state.lib);
+            let files = names.iter().map(|n| format!(r"D:\Library\{n}.png"));
+            lib.files = files.map(|f| Arc::new(File::new(f, size, 0))).collect();
+            rt.update(|s, _| s.apply(Update::Library(Arc::new(lib))));
+            settle(rt);
+            // long enough for the layout to come to rest
+            for _ in 0..60 {
+                now += 1.0 / 60.0;
+                rt.frame(now);
+            }
+        };
+        let at = |rt: &Runtime<State>, name: &str| rt.find(&format!(r"D:\Library\{name}.png"));
+        show(&mut rt, &["a", "b"], 2048);
+        let places = [at(&rt, "a"), at(&rt, "b")];
+        assert!(places[0].is_some() && places[0] != places[1]);
+
+        // the same count, another size and another name
+        show(&mut rt, &["b", "c"], 5 << 20);
+        assert_eq!([at(&rt, "b"), at(&rt, "c")], places);
+        assert_eq!(at(&rt, "a"), None);
+        let size = size_label(5 << 20);
+        let sizes = rt.elements();
+        let sizes = sizes.iter().filter(|e| e.text.as_deref() == Some(&*size));
+        assert_eq!(sizes.count(), 2);
+
+        rt.update(|s, _| s.browse.dragging = Some(r"D:\Library\c.png".into()));
+        let mut lib = Library::clone(&rt.state.lib);
+        lib.files.remove(0);
+        rt.update(|s, _| s.apply(Update::Library(Arc::new(lib))));
+        while rt.state.search.is_pending() {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        rt.update(|s, tx| {
+            s.poll(tx);
+        });
+        assert_eq!(rt.state.hits.len(), 2);
+        rt.update(|s, _| s.browse.dragging = None);
+        settle(&mut rt);
+        assert_eq!(at(&rt, "c"), places[0]);
+        assert_eq!(at(&rt, "b"), None);
+    }
+}
+
+#[test]
+fn files_stay_under_the_pointer_until_it_rests() {
+    let mut rt = app();
+    many(&mut rt, 20);
+    let first = r"D:\Library\f00000.png";
+    let (x, y) = rt.find(first).unwrap();
+    rt.pointer_move(x, y);
+    let mut lib = Library::clone(&rt.state.lib);
+    lib.files.remove(0);
+    rt.update(|s, _| s.apply(Update::Library(Arc::new(lib))));
+    settle(&mut rt);
+    assert!(rt.find(first).is_some());
+    rt.click(first);
+    assert_eq!(selected(&rt), ["f00000.png"]);
+
+    rt.frame(5.0);
+    settle(&mut rt);
+    assert_eq!(rt.find(first), None);
+
+    // a search shows at once
+    rt.pointer_move(x, y + 1.0);
+    press(&mut rt, Key::Command('f'));
+    type_text(&mut rt, "f00007");
+    assert_eq!(names(&rt), ["f00007.png"]);
 }
 
 #[test]

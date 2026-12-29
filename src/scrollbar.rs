@@ -55,6 +55,10 @@ pub fn main_view(bar: &MainBar, key: &'static str, viewport: El) -> El {
     let (pos, drawn) = (bar.pos.clone(), bar.thumb.clone());
     let viewport = viewport
         .key(key)
+        .on_pointer_move_local(|s: &mut State, _, tx| {
+            s.browse.pointed = Some(tx.clock());
+            tx.live_only();
+        })
         .on_scroll_offset_state(move |s: &mut State, at, tx| {
             s.hold_thumbs();
             // nothing in the view depends on it

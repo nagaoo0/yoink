@@ -40,7 +40,7 @@ pub struct Related {
     // the file whose linked files are all shown
     all: Option<String>,
     // selected from a row, to scroll to once the grid shows it
-    reveal: Option<String>,
+    pub reveal: Option<String>,
     pub search: Latest<Option<Found>>,
     cache: VecDeque<Found>,
     // one lookup at a time per file, shared by requests that arrive while it runs
@@ -199,7 +199,7 @@ impl State {
         if !self.search.is_pending()
             && let Some(path) = self.related.reveal.take()
         {
-            tx.scroll_into_view(path.as_str());
+            self.scroll_to(&path, tx);
         }
         let Some(Some(found)) = self.related.search.take() else {
             return false;
@@ -212,7 +212,7 @@ impl State {
     pub fn show_linked(&mut self, file: &Arc<File>, tx: &mut Tx) {
         if self.hits.iter().any(|f| f.path == file.path) {
             self.click(&file.path, Mods::NONE);
-            tx.scroll_into_view(file.path.as_str());
+            self.scroll_to(&file.path, tx);
             return;
         }
         self.show_in_folder(file);

@@ -19,6 +19,10 @@ use crate::store::{Changes, Store};
 use crate::unreal;
 
 const BATCH: Duration = Duration::from_millis(200);
+/// a batch waits this many times as long as the last one took. with a million files each
+/// one is seconds of work, and another program may save files all day
+const REST: u32 = 8;
+const LONGEST_REST: Duration = Duration::from_secs(5);
 /// how often the roots are looked at, to notice one going away or coming back
 const RECHECK: Duration = Duration::from_secs(2);
 /// how long quitting waits for the worker before leaving it to the OS
@@ -596,6 +600,7 @@ impl Worker {
 
         let mut pending = Pending::default();
         let mut deadline: Option<Instant> = None;
+        let mut rested = Instant::now();
         loop {
             let now = Instant::now();
             if self.probe_at.is_some_and(|at| at <= now) {
@@ -607,6 +612,7 @@ impl Worker {
             if flush_at.is_some_and(|at| at <= now) {
                 deadline = None;
                 self.flush(std::mem::take(&mut pending));
+                rested = Instant::now() + (now.elapsed() * REST).min(LONGEST_REST);
                 continue;
             }
             let msg = match flush_at.into_iter().chain(self.probe_at).min() {
@@ -654,7 +660,7 @@ impl Worker {
                 }
                 Ok(Msg::Watch(root, event)) => {
                     self.collect(root, event, &mut pending);
-                    deadline.get_or_insert_with(|| Instant::now() + BATCH);
+                    deadline.get_or_insert_with(|| rested.max(Instant::now() + BATCH));
                 }
                 Ok(Msg::Scanned(dir, found)) => {
                     self.jobs.pop_front();

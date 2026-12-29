@@ -79,8 +79,6 @@ pub struct State {
     pub tree: TreeModel<String>,
     pub hits: Vec<Arc<File>>,
     pub counts: HashMap<Kind, usize>,
-    // bumped whenever hits are replaced, so the grid knows to re-read its keys
-    pub hits_version: u64,
     pub selection: Selection,
     pub related: Related,
     pub loaded: bool,
@@ -168,7 +166,6 @@ impl Default for State {
             tree: TreeModel::new(),
             hits: Vec::new(),
             counts: HashMap::new(),
-            hits_version: 0,
             selection: Selection::default(),
             related: Related::default(),
             loaded: false,
@@ -340,7 +337,9 @@ impl State {
             self.settings.git_allow_custom,
         );
         changed |= self.poll_looking();
-        if let Some(found) = self.search.take() {
+        if !self.hold_files(tx)
+            && let Some(found) = self.search.take()
+        {
             let hits = found.unwrap_or_else(|e| {
                 self.error = Some(e);
                 Hits::default()
@@ -402,10 +401,9 @@ impl State {
         if let Some(wanted) = self.git_filter {
             files.retain(|f| self.git.change_for(&f.path) == Some(wanted));
         }
-        self.hits = files;
+        free_later(std::mem::replace(&mut self.hits, files));
         self.counts = hits.counts;
         self.views.extensions.counts = hits.extensions;
-        self.hits_version += 1;
     }
 
     pub fn apply(&mut self, update: Update) {
@@ -423,7 +421,7 @@ impl State {
 
     fn set_library(&mut self, lib: Arc<Library>) {
         let folders_changed = folders_differ(&self.lib, &lib);
-        self.lib = lib;
+        free_later(std::mem::replace(&mut self.lib, lib));
         self.loaded = true;
         self.looking.stale = true;
         if let Some(thumbs) = &self.thumbs {
@@ -436,8 +434,7 @@ impl State {
                 .unwrap_or_else(|| folder_tree(&self.lib));
             keep_open(&self.tree, &mut tree, &self.lib);
             let old = std::mem::replace(&mut self.tree, tree);
-            // freeing a large one is slow too
-            std::thread::spawn(move || drop(old));
+            free_later(old);
             match &self.place {
                 Place::Folder(f) if self.tree.contains(f) => self.tree.select(f),
                 Place::Folder(_) => self.set_place(Place::All),
@@ -801,12 +798,18 @@ impl State {
         index_of(&self.hits, self.browse.cursor_at, path)
     }
 
+    pub fn scroll_to(&self, path: &str, tx: &mut Tx) {
+        if let Some(at) = index_of(&self.hits, self.browse.cursor_at, path) {
+            tx.scroll_into_view(grid::place(at));
+        }
+    }
+
     fn move_to(&mut self, at: usize, shift: bool, tx: &mut Tx) {
         let path = self.hits[at].path.clone();
         self.browse.cursor_at = at;
         self.selection.click_at(&self.hits, at, false, shift);
-        // the grid keys its tiles by path. a far one is only built once scrolled to
-        tx.scroll_into_view(path.as_str());
+        // a far tile is only built once scrolled to
+        tx.scroll_into_view(grid::place(at));
         tx.focus_when_shown(path.as_str(), true);
         self.cursor = Some(path);
     }
@@ -947,6 +950,15 @@ impl State {
 
 // seconds without a key after which typing starts a new name
 const TYPING_PAUSE: f64 = 1.0;
+
+// freeing a large list takes a while, also on the window's thread if that lets go of it last.
+// by the time this one does, the next frame has replaced what the window held
+fn free_later(old: impl Send + 'static) {
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        drop(old);
+    });
+}
 
 // `typed` is lower case. nothing is allocated: there may be a million names to go through
 fn starts_with(name: &str, typed: &str) -> bool {
