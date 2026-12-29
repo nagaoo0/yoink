@@ -633,6 +633,12 @@ fn undo(args: &[String], json_out: bool) -> Result<(), String> {
         "Undid move {}: {} item(s) put back.",
         answer["undo_id"], answer["restored"]
     );
+    for path in answer["skipped"].as_array().into_iter().flatten() {
+        println!(
+            "Left alone, another item is there now: {}",
+            path.as_str().unwrap_or("")
+        );
+    }
     Ok(())
 }
 

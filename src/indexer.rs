@@ -989,6 +989,7 @@ impl Worker {
                     batch.id
                 ));
             }
+            crate::moves::remove_made(&batch.made, &self.roots);
             // take back the log entry that did not happen
             log.pop();
             let _ = crate::moves::save_log(&self.data_dir(), &log);
@@ -1043,8 +1044,8 @@ impl Worker {
                 log[at].id
             ));
         }
-        let back = crate::moves::reverse(&log[at].moves);
-        let (todo, problems) = crate::moves::undo_plan(&back);
+        let mut back = crate::moves::reverse(&log[at].moves);
+        let (todo, skipped, problems) = crate::moves::undo_plan(&back);
         if !problems.is_empty() {
             return Err(format!(
                 "cannot undo move {}: {}",
@@ -1054,6 +1055,14 @@ impl Worker {
         }
         // noted first, so that a stop halfway is found at the next start
         let started_before = std::mem::replace(&mut log[at].undoing, true);
+        // some programs save by replacing the file
+        for entry in &mut log[at].moves {
+            if entry.created.is_some() {
+                entry.created = crate::moves::created(&entry.to).or(entry.created);
+            }
+        }
+        // another item is in the old place of these, so they and their lists stay
+        back.retain(|entry| !skipped.contains(entry));
         crate::moves::save_log(&self.data_dir(), &log)?;
         if let Err((e, all_back)) = crate::moves::carry_out(&todo, crate::moves::rename) {
             if all_back && !started_before {
@@ -1069,14 +1078,18 @@ impl Worker {
                 log[at].id
             ));
         }
+        crate::moves::remove_made(&log[at].made, &self.roots);
         log[at].undoing = false;
         log[at].undone = true;
         crate::moves::save_log(&self.data_dir(), &log)?;
+        // the creation times are for the log, not for whoever asked
+        back.iter_mut().for_each(|entry| entry.created = None);
         Ok(serde_json::json!({
             "ok": true,
             "undo_id": log[at].id,
             "restored": todo.len(),
             "entries": back,
+            "skipped": skipped.iter().map(|e| &e.to).collect::<Vec<_>>(),
         }))
     }
 
@@ -1124,10 +1137,11 @@ impl Worker {
                 let back = || crate::moves::Entry {
                     from: e.to.clone(),
                     to: e.from.clone(),
+                    created: e.created,
                 };
                 match (old, new) {
                     (false, true) => Some(e.clone()),
-                    (true, false) => Some(back()),
+                    (true, false) if e.is_item(&e.from) => Some(back()),
                     // only the capitals differ, the disk says which way it went
                     (true, true) if e.from.to_lowercase() == e.to.to_lowercase() => {
                         let now = crate::moves::disk_spelling(&e.from, &mut spellings);
@@ -1657,9 +1671,57 @@ impl Worker {
                 "Can't read {first}{more}, keeping what was indexed"
             ));
         }
+        let dropped: Vec<_> = gone
+            .iter()
+            .filter_map(|path| self.files.get(path).cloned())
+            .collect();
         for path in gone {
             self.drop_file(&path, changes);
         }
+        self.recased(&dropped, changes);
+    }
+
+    /// a path found under other capitals than the index has was renamed while nothing
+    /// watched; the lists follow, for the folders above it too
+    fn recased(&mut self, dropped: &[Arc<File>], changes: &Changes) {
+        if dropped.is_empty() || changes.put.is_empty() {
+            return;
+        }
+        let was: HashMap<String, &Arc<File>> = dropped
+            .iter()
+            .map(|file| (file.path.to_lowercase(), file))
+            .collect();
+        let mut moved = HashMap::new();
+        for file in &changes.put {
+            let same = |old: &&&Arc<File>| old.size == file.size && old.modified == file.modified;
+            let Some(old) = was.get(&file.path.to_lowercase()).filter(same) else {
+                continue;
+            };
+            let (mut from, mut to) = (String::new(), String::new());
+            for (a, b) in old.path.split('\\').zip(file.path.split('\\')) {
+                from.push_str(a);
+                to.push_str(b);
+                if from != to {
+                    moved.insert(from.clone(), to.clone());
+                }
+                from.push('\\');
+                to.push('\\');
+            }
+        }
+        // a folder that still has files is another one, where the disk tells capitals apart
+        moved.retain(|from, _| !self.has_below(from));
+        if !moved.is_empty() && self.move_lists(|path| moved.get(path).cloned()) {
+            let _ = self.save_moved();
+        }
+    }
+
+    /// whether any file is indexed below `dir`, without going through them
+    fn has_below(&self, dir: &str) -> bool {
+        let prefix = prefix(dir);
+        self.files
+            .range::<str, _>((Bound::Included(prefix.as_str()), Bound::Unbounded))
+            .next()
+            .is_some_and(|(path, _)| path.starts_with(&prefix))
     }
 
     fn below(&self, dir: &str) -> Vec<String> {
@@ -1756,7 +1818,9 @@ impl Worker {
         for (root, old, new) in &pending.renames {
             listed |= self.follow(root, old, new, &mut changes);
         }
-        for (root, old, new) in self.moved_across(&pending.paths) {
+        let mut moves = self.moved_across(&pending.paths);
+        moves.extend(self.moved_folders(&pending.paths));
+        for (root, old, new) in moves {
             listed |= self.follow(&root, &old, &new, &mut changes);
         }
         if listed {
@@ -1815,6 +1879,86 @@ impl Worker {
                 pairs.push((root.clone(), PathBuf::from(old), path.to_path_buf()));
             }
         }
+        pairs
+    }
+
+    /// a folder moved to another parent comes as one removed and one added folder. they
+    /// are the same when every indexed file of the old one is in the new one as it was
+    fn moved_folders(&self, paths: &BTreeMap<PathBuf, bool>) -> Vec<(String, PathBuf, PathBuf)> {
+        // only a folder with indexed files can be told again, so nothing else is looked up
+        let mut gone: BTreeMap<&Path, &str> = paths
+            .keys()
+            .filter_map(|path| Some((path.as_path(), path.to_str()?)))
+            .filter(|(path, text)| {
+                self.has_below(text)
+                    && fs::symlink_metadata(path).is_err_and(|e| e.kind() == ErrorKind::NotFound)
+            })
+            .collect();
+        if gone.is_empty() {
+            return Vec::new();
+        }
+        // an unplugged or renamed root makes everything look gone
+        let readable: Vec<String> = self
+            .roots
+            .iter()
+            .filter(|r| fs::read_dir(r).is_ok())
+            .map(|r| prefix(r))
+            .collect();
+        gone.retain(|_, text| readable.iter().any(|r| text.starts_with(r)));
+        let names: HashSet<_> = gone.keys().filter_map(|path| path.file_name()).collect();
+        let mut added: HashMap<_, Vec<&PathBuf>> = HashMap::new();
+        for (path, deep) in paths {
+            if let Some(name) = path.file_name()
+                && *deep
+                && names.contains(name)
+                && !gone.contains_key(path.as_path())
+                && fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
+            {
+                added.entry(name).or_default().push(path);
+            }
+        }
+        // folders of one name ask for the same files
+        let mut seen: HashMap<PathBuf, Option<(u64, i64)>> = HashMap::new();
+        let mut look = |at: PathBuf| {
+            *seen.entry(at).or_insert_with_key(|at| {
+                let meta = fs::symlink_metadata(at).ok().filter(|m| m.is_file())?;
+                let file = scan::file(String::new(), &meta);
+                Some((file.size, file.modified))
+            })
+        };
+        let mut pairs = Vec::new();
+        for (old, from) in gone {
+            let Some(named) = old.file_name().and_then(|name| added.get(name)) else {
+                continue;
+            };
+            let files = self.below(from);
+            // empty files are alike, so they prove nothing
+            if files.iter().all(|path| self.files[path].size == 0) {
+                continue;
+            }
+            let cut = prefix(from).len();
+            let mut fits = named.iter().filter(|new| {
+                files.iter().all(|path| {
+                    let was = &self.files[path];
+                    look(new.join(&path[cut..])) == Some((was.size, was.modified))
+                })
+            });
+            // and nothing to choose between two
+            if let (Some(new), None) = (fits.next(), fits.next())
+                && let Some(root) = self
+                    .roots
+                    .iter()
+                    .find(|r| new.to_string_lossy().starts_with(&prefix(r)))
+            {
+                pairs.push((root.clone(), old.to_path_buf(), (*new).clone()));
+            }
+        }
+        // one added folder cannot be two removed ones
+        let mut taken: HashMap<PathBuf, usize> = HashMap::new();
+        for pair in &pairs {
+            *taken.entry(pair.2.clone()).or_default() += 1;
+        }
+        pairs.retain(|pair| taken[&pair.2] == 1);
         pairs
     }
 
@@ -1997,6 +2141,7 @@ mod tests {
             .map(|from| crate::moves::Entry {
                 from: from.clone(),
                 to: from.replace(r"\Lib\", r"\Lib\sorted\"),
+                created: None,
             })
             .collect();
         let clock = Instant::now();
@@ -2006,6 +2151,202 @@ mod tests {
             clock.elapsed()
         );
         assert_eq!((changes.put.len(), files.len()), (5000, 1_000_000));
+    }
+
+    /// a worker with no thread, for timing one step over a made-up index
+    fn bare_worker(dir: &Path) -> Worker {
+        Worker {
+            data_dir: dir.join("data"),
+            own: String::new(),
+            roots: vec![r"D:\Lib".into()],
+            offline: BTreeSet::new(),
+            files: BTreeMap::new(),
+            lists: Lists::default(),
+            next_id: 1,
+            store: None,
+            watchers: HashMap::new(),
+            unwatchable: HashSet::new(),
+            jobs: VecDeque::new(),
+            scanning: None,
+            scanner: mpsc::channel().0,
+            classer: mpsc::channel().0,
+            probe_at: None,
+            events: mpsc::channel().0,
+            publish: Box::new(|_| {}),
+        }
+    }
+
+    #[test]
+    fn a_folder_that_still_has_files_is_not_taken_for_a_recased_one() {
+        let mut worker = bare_worker(&temp("cased"));
+        let file = |path: &str, size| File::new(path.into(), size, 1);
+        for (path, size) in [
+            (r"D:\Lib\Kit\a.png", 1),
+            (r"D:\Lib\Kit\b.png", 2),
+            (r"D:\Lib\Kit\c.png", 5),
+        ] {
+            worker.files.insert(path.into(), Arc::new(file(path, size)));
+        }
+        let tagged = |paths: [&str; 2]| Arc::new(BTreeSet::from(paths.map(str::to_owned)));
+        worker.lists.favourites = vec![r"D:\Lib\Kit".into()];
+        worker.lists.tags = vec![Tag {
+            name: "kept".into(),
+            files: tagged([r"D:\Lib\Kit\b.png", r"D:\Lib\Kit\c.png"]),
+        }];
+        let found = Scan {
+            files: vec![
+                file(r"D:\Lib\Kit\a.png", 1),
+                file(r"D:\Lib\kit\b.png", 3),
+                file(r"D:\Lib\kit\c.png", 5),
+            ],
+            failed: Vec::new(),
+        };
+        worker.sync(r"D:\Lib", found, &mut Changes::default());
+        assert_eq!(worker.lists.favourites, [r"D:\Lib\Kit"]);
+        let kept = tagged([r"D:\Lib\Kit\b.png", r"D:\Lib\kit\c.png"]);
+        assert_eq!(worker.lists.tags[0].files, kept);
+    }
+
+    /// indexes a file under `old` as it is found at `new`, and reports both folders
+    fn moved_in(
+        worker: &mut Worker,
+        old: &Path,
+        new: &Path,
+        name: &str,
+    ) -> BTreeMap<PathBuf, bool> {
+        let found = scan::file(String::new(), &fs::metadata(new.join(name)).unwrap());
+        let path = old.join(name).to_str().unwrap().to_owned();
+        let file = Arc::new(File::new(path.clone(), found.size, found.modified));
+        worker.files.insert(path, file);
+        BTreeMap::from([(old.to_owned(), false), (new.to_owned(), true)])
+    }
+
+    #[test]
+    fn an_empty_file_is_no_proof_of_a_moved_folder() {
+        let lib = temp("emptyproof").join("lib");
+        let new = lib.join(r"B\Kit");
+        fs::create_dir_all(&new).unwrap();
+        fs::write(new.join(".keep"), "").unwrap();
+        let mut worker = bare_worker(&lib);
+        worker.roots = vec![lib.to_str().unwrap().to_owned()];
+        let paths = moved_in(&mut worker, &lib.join(r"A\Kit"), &new, ".keep");
+        assert!(worker.moved_folders(&paths).is_empty());
+    }
+
+    #[test]
+    fn a_library_folder_that_cannot_be_read_has_not_moved_anything() {
+        let dir = temp("unplugged");
+        let (lib, away) = (dir.join("lib"), dir.join("away"));
+        let new = lib.join("Kit");
+        fs::create_dir_all(&new).unwrap();
+        fs::write(new.join("a.png"), "a").unwrap();
+        let mut worker = bare_worker(&dir);
+        worker.roots = [&lib, &away].map(|r| r.to_str().unwrap().to_owned()).into();
+        let paths = moved_in(&mut worker, &away.join("Kit"), &new, "a.png");
+        assert!(worker.moved_folders(&paths).is_empty());
+        fs::create_dir_all(&away).unwrap();
+        assert_eq!(worker.moved_folders(&paths).len(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[ignore = "a timing, run with --ignored --nocapture"]
+    fn four_thousand_new_folders_are_paired_quickly() {
+        let lib = temp("newfolders").join("lib");
+        let mut worker = bare_worker(&lib);
+        worker.roots = vec![lib.to_str().unwrap().to_owned()];
+        let mut paths = BTreeMap::new();
+        for i in 0..4000 {
+            let new = lib.join(format!("kit{i:04}"));
+            fs::create_dir_all(&new).unwrap();
+            for n in 0..10 {
+                fs::write(new.join(format!("{n}.png")), "x").unwrap();
+                paths.insert(new.join(format!("{n}.png")), true);
+            }
+            paths.insert(new, true);
+        }
+        let other = lib.join("other");
+        let path = other.join("x.png").to_str().unwrap().to_owned();
+        let file = Arc::new(File::new(path.clone(), 1, 1));
+        worker.files.insert(path, file);
+        let mut slowest = Duration::ZERO;
+        for label in ["nothing removed", "one folder removed"] {
+            let clock = Instant::now();
+            assert!(worker.moved_folders(&paths).is_empty());
+            println!("{label}: {:?}", clock.elapsed());
+            slowest = slowest.max(clock.elapsed());
+            paths.insert(other.clone(), false);
+        }
+        fs::remove_dir_all(lib).unwrap();
+        assert!(slowest < Duration::from_secs(2), "{slowest:?}");
+    }
+
+    #[test]
+    #[ignore = "a timing, run with --ignored --nocapture"]
+    fn two_hundred_folders_moved_in_a_million_files() {
+        let dir = temp("folders");
+        let lib = dir.join("lib");
+        let mut worker = bare_worker(&dir);
+        worker.roots = vec![lib.to_str().unwrap().to_owned()];
+        let mut add = |path: PathBuf, size, modified| {
+            let path = path.to_str().unwrap().to_owned();
+            let file = Arc::new(File::new(path.clone(), size, modified));
+            worker.files.insert(path, file);
+        };
+        let mut paths = BTreeMap::new();
+        for i in 0..200 {
+            let name = format!("kit{i:03}");
+            let new = lib.join("new").join(&name);
+            fs::create_dir_all(&new).unwrap();
+            for n in 0..50 {
+                let at = new.join(format!("{n}.png"));
+                fs::write(&at, "x").unwrap();
+                let found = scan::file(String::new(), &fs::metadata(&at).unwrap());
+                let old = lib.join("old").join(&name).join(format!("{n}.png"));
+                add(old, found.size, found.modified);
+            }
+            paths.insert(lib.join("old").join(&name), false);
+            paths.insert(new, true);
+        }
+        for i in 0..990_000 {
+            add(
+                lib.join(format!(r"pack{:03}\tex_{i}.png", i / 10_000)),
+                1,
+                1,
+            );
+        }
+        let clock = Instant::now();
+        let found = worker.moved_folders(&paths);
+        println!("200 folders of 50 files: {:?}", clock.elapsed());
+        assert_eq!(found.len(), 200);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[ignore = "a timing, run with --ignored --nocapture"]
+    fn a_scan_of_a_million_files_is_compared() {
+        let dir = temp("million");
+        let mut worker = bare_worker(&dir);
+        let scan_of = |folder: &str| scan::Scan {
+            files: (0..1_000_000)
+                .map(|i| {
+                    let pack = if i < 10_000 { folder } else { "pack" };
+                    File::new(format!(r"D:\Lib\{pack}{:03}\tex_{i}.png", i / 10_000), 1, 1)
+                })
+                .collect(),
+            failed: Vec::new(),
+        };
+        let mut time = |label: &str, found: scan::Scan| {
+            let mut changes = Changes::default();
+            let clock = Instant::now();
+            worker.sync(r"D:\Lib", found, &mut changes);
+            println!("{label}: {:?}", clock.elapsed());
+        };
+        time("first scan", scan_of("pack"));
+        for _ in 0..3 {
+            time("same again", scan_of("pack"));
+        }
+        time("10,000 with other capitals", scan_of("PACK"));
     }
 
     #[test]

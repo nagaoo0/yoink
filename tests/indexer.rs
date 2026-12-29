@@ -1690,3 +1690,288 @@ fn a_library_behind_a_junction_keeps_working() {
     app.stop();
     fs::remove_dir(temp.path("via")).unwrap();
 }
+
+fn tagged(app: &App, path: &str) -> bool {
+    app.lists.tags.iter().any(|t| t.files.contains(path))
+}
+
+fn indexed(app: &App, path: &str) -> bool {
+    app.library.files.iter().any(|f| f.path == path)
+}
+
+#[test]
+fn a_folder_moved_outside_yoink_takes_its_lists_along() {
+    let (temp, mut app, lib) = sorting_app(
+        "explorer",
+        &[
+            ("A/Kit/sub/a.png", "a"),
+            ("A/Kit/b.png", "bb"),
+            ("B/c.png", "c"),
+        ],
+    );
+    let at = |rel: &str| format!(r"{lib}\{rel}");
+    let handle = app.indexer.agent_handle();
+    handle.tag("kept", vec![at(r"A\Kit\sub\a.png")]).unwrap();
+    app.indexer.set_favourite(&at(r"A\Kit"), true);
+    fs::rename(temp.path("lib/A/Kit"), temp.path("lib/B/Kit")).unwrap();
+    let new = at(r"B\Kit\sub\a.png");
+    app.until(|a| indexed(a, &new) && tagged(a, &new));
+    app.until(|a| a.lists.favourites == [at(r"B\Kit")]);
+    app.stop();
+}
+
+#[test]
+fn a_folder_that_could_be_either_of_two_is_left_alone() {
+    let (temp, mut app, lib) = sorting_app("twins", &[("A/Kit/a.png", "a"), ("B/b.png", "b")]);
+    let at = |rel: &str| format!(r"{lib}\{rel}");
+    let old = at(r"A\Kit\a.png");
+    app.indexer
+        .agent_handle()
+        .tag("kept", vec![old.clone()])
+        .unwrap();
+    for copy in ["one/Kit", "two/Kit", "other/Kit"] {
+        fs::create_dir_all(temp.path(copy)).unwrap();
+    }
+    // copying keeps size and date
+    for copy in ["one/Kit/a.png", "two/Kit/a.png"] {
+        fs::copy(temp.path("lib/A/Kit/a.png"), temp.path(copy)).unwrap();
+    }
+    fs::rename(temp.path("lib/A/Kit"), temp.path("gone")).unwrap();
+    fs::rename(temp.path("one/Kit"), temp.path("lib/B/Kit")).unwrap();
+    fs::create_dir_all(temp.path("lib/C")).unwrap();
+    fs::rename(temp.path("two/Kit"), temp.path("lib/C/Kit")).unwrap();
+    let (b, c) = (at(r"B\Kit\a.png"), at(r"C\Kit\a.png"));
+    app.until(|a| indexed(a, &b) && indexed(a, &c) && !indexed(a, &old));
+    assert!(
+        tagged(&app, &old),
+        "{:?}",
+        app.lists.tags.iter().map(|t| &t.files).collect::<Vec<_>>()
+    );
+    // a folder of the same name with other content is not it
+    fs::write(temp.path("other/Kit/a.png"), "something else").unwrap();
+    fs::remove_dir_all(temp.path("lib/C/Kit")).unwrap();
+    app.until(|a| !indexed(a, &c));
+    app.indexer
+        .agent_handle()
+        .tag("more", vec![b.clone()])
+        .unwrap();
+    fs::rename(temp.path("lib/B/Kit"), temp.path("gone2")).unwrap();
+    fs::rename(temp.path("other/Kit"), temp.path("lib/C/Kit")).unwrap();
+    app.until(|a| indexed(a, &c) && !indexed(a, &b));
+    assert!(tagged(&app, &b));
+    app.stop();
+}
+
+#[test]
+fn capitals_changed_while_closed_keep_their_lists() {
+    let (temp, app, lib) = sorting_app("closedcase", &[("dir/one.png", "a"), ("two.png", "b")]);
+    let at = |rel: &str| format!(r"{lib}\{rel}");
+    let handle = app.indexer.agent_handle();
+    handle
+        .tag("kept", vec![at(r"dir\one.png"), at("two.png")])
+        .unwrap();
+    app.indexer.set_favourite(&at("dir"), true);
+    let mut app = app;
+    app.until(|a| !a.lists.favourites.is_empty());
+    app.stop();
+    fs::rename(temp.path("lib/dir"), temp.path("lib/Dir")).unwrap();
+    fs::rename(temp.path("lib/two.png"), temp.path("lib/Two.png")).unwrap();
+    let mut app = App::start(&temp);
+    app.until(|a| tagged(a, &at(r"Dir\one.png")) && tagged(a, &at("Two.png")));
+    app.until(|a| a.lists.favourites == [at("Dir")]);
+    app.stop();
+}
+
+/// writes a file that is another one than any that had this name before. windows hands a
+/// new file the creation time of one of the same name that left a moment ago
+fn another_file(path: &str, text: &str) {
+    use std::os::windows::fs::FileTimesExt;
+    fs::write(path, text).unwrap();
+    let before = std::time::SystemTime::now() - Duration::from_secs(3600);
+    let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+    file.set_times(fs::FileTimes::new().set_created(before))
+        .unwrap();
+}
+
+#[test]
+fn another_file_at_the_old_place_is_skipped_and_named() {
+    let (temp, mut app, lib) = sorting_app("other", &[("a.png", "a"), ("b.png", "bb")]);
+    let at = |rel: &str| format!(r"{lib}\{rel}");
+    let (a, b) = (at("a.png"), at("b.png"));
+    let (moved_a, moved_b) = (at(r"sorted\a.png"), at(r"sorted\b.png"));
+    app.indexer
+        .agent_handle()
+        .tag("kept", vec![a.clone(), b.clone()])
+        .unwrap();
+    run_move_all(
+        &app,
+        vec![(a.clone(), moved_a.clone()), (b.clone(), moved_b.clone())],
+    );
+    app.until(|app| tagged(app, &moved_a) && tagged(app, &moved_b));
+    app.stop();
+    fs::remove_file(&moved_a).unwrap();
+    another_file(&a, "a different file");
+    let mut app = App::start(&temp);
+    app.until(|app| indexed(app, &a) && !indexed(app, &moved_a));
+    assert!(tagged(&app, &moved_a), "the tags went to another file");
+    let answer = app.indexer.agent_handle().undo(Some(1)).unwrap();
+    assert_eq!(answer["skipped"], serde_json::json!([a]));
+    assert_eq!(answer["restored"], 1);
+    app.until(|app| tagged(app, &b));
+    assert!(tagged(&app, &moved_a) && !tagged(&app, &a));
+    assert_eq!(fs::read_to_string(&a).unwrap(), "a different file");
+    app.stop();
+}
+
+#[test]
+fn one_edited_file_does_not_block_the_rest_of_an_undo() {
+    let (temp, app, lib) = sorting_app("three", &[("a.png", "a"), ("b.png", "bb"), ("c.png", "c")]);
+    let at = |rel: &str| format!(r"{lib}\{rel}");
+    let names = ["a.png", "b.png", "c.png"];
+    let moves = names.map(|n| (at(n), at(&format!(r"sorted\{n}"))));
+    run_move_all(&app, moves.to_vec());
+    fs::rename(at(r"sorted\a.png"), at("a.png")).unwrap();
+    fs::write(at("a.png"), "edited by hand").unwrap();
+    let answer = app.indexer.agent_handle().undo(Some(1)).unwrap();
+    assert_eq!(answer["restored"], 2);
+    assert_eq!(answer["skipped"], serde_json::json!([]));
+    assert!(answer["entries"][0].get("created").is_none(), "{answer}");
+    assert!(names.iter().all(|n| temp.path("lib").join(n).is_file()));
+    app.stop();
+}
+
+#[test]
+fn undo_takes_away_the_empty_folders_the_move_made() {
+    let (temp, app, lib) = sorting_app(
+        "made",
+        &[("a.png", "a"), ("b.png", "b"), ("old/c.png", "c")],
+    );
+    let at = |rel: &str| format!(r"{lib}\{rel}");
+    let handle = app.indexer.agent_handle();
+    let moves = vec![
+        (at("a.png"), at(r"new\deep\a.png")),
+        (at("b.png"), at(r"kept\inner\b.png")),
+    ];
+    run_move_all(&app, moves);
+    temp.write("kept/mine.txt", "x");
+    handle.undo(Some(1)).unwrap();
+    assert!(!temp.path("lib/new").exists(), "empty folders stayed");
+    assert!(!temp.path("lib/kept/inner").exists());
+    assert!(temp.path("lib/kept/mine.txt").is_file() && temp.path("lib/old").is_dir());
+    { app }.stop();
+}
+
+#[test]
+fn a_move_that_is_put_back_leaves_no_folders() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let (temp, app, lib) = sorting_app("putback", &[("a.png", "a"), ("b.png", "b")]);
+    let at = |rel: &str| format!(r"{lib}\{rel}");
+    let handle = app.indexer.agent_handle();
+    let moves = vec![
+        (at("a.png"), at(r"x\y\a.png")),
+        (at("b.png"), at(r"z\b.png")),
+    ];
+    let plan = handle.move_files(moves.clone(), None).unwrap();
+    let code = Some(plan["code"].as_str().unwrap().to_owned());
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(at("b.png"))
+        .unwrap();
+    assert!(handle.move_files(moves, code).is_err());
+    drop(held);
+    assert!(temp.path("lib/a.png").is_file());
+    assert!(!temp.path("lib/x").exists() && !temp.path("lib/z").exists());
+    { app }.stop();
+}
+
+#[test]
+fn an_undo_that_stopped_halfway_finishes_with_an_edited_file() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let (temp, mut app, lib) = sorting_app("edithalf", &[("a.png", "a"), ("b.png", "bb")]);
+    let at = |rel: &str| format!(r"{lib}\{rel}");
+    let (a, b) = (at("a.png"), at("b.png"));
+    let (moved_a, moved_b) = (at(r"sorted\a.png"), at(r"sorted\b.png"));
+    let handle = app.indexer.agent_handle();
+    handle.tag("kept", vec![a.clone(), b.clone()]).unwrap();
+    run_move_all(
+        &app,
+        vec![(a.clone(), moved_a.clone()), (b.clone(), moved_b.clone())],
+    );
+    app.until(|app| tagged(app, &moved_a) && tagged(app, &moved_b));
+    fs::write(&moved_a, "edited after the move").unwrap();
+    // an undo that gets as far as noting itself in the log
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&moved_b)
+        .unwrap();
+    assert!(handle.undo(Some(1)).is_err());
+    drop(held);
+    app.stop();
+    // and one that stopped after the edited file went back
+    let file = temp.path("data/moves.json");
+    let mut log: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    log[0]["undoing"] = true.into();
+    fs::write(&file, log.to_string()).unwrap();
+    fs::rename(&moved_a, &a).unwrap();
+    fs::write(&a, "edited again before the restart").unwrap();
+    let mut app = App::start(&temp);
+    app.until(|app| tagged(app, &a));
+    app.indexer.agent_handle().undo(Some(1)).unwrap();
+    app.until(|app| tagged(app, &a) && tagged(app, &b));
+    assert_eq!(
+        fs::read_to_string(&a).unwrap(),
+        "edited again before the restart"
+    );
+    assert!(Path::new(&b).is_file() && !temp.path("lib/sorted").exists());
+    app.stop();
+}
+
+#[test]
+fn a_junction_where_the_move_made_a_folder_stays() {
+    let (temp, app, lib) = sorting_app("linked", &[("a.png", "a")]);
+    let at = |rel: &str| format!(r"{lib}\{rel}");
+    run_move(&app, &at("a.png"), &at(r"new\deep\a.png"));
+    let (link, real) = (temp.path("lib/new/deep"), temp.path("real"));
+    fs::rename(&link, &real).unwrap();
+    junction(&link, &real);
+    app.indexer.agent_handle().undo(Some(1)).unwrap();
+    assert!(temp.path("lib/a.png").is_file());
+    assert!(link.is_symlink(), "the junction was removed");
+    app.stop();
+}
+
+#[test]
+fn undo_keeps_a_folder_that_became_a_library_folder() {
+    let (temp, mut app, lib) = sorting_app("becameroot", &[("a.png", "a")]);
+    let at = |rel: &str| format!(r"{lib}\{rel}");
+    run_move(&app, &at("a.png"), &at(r"new\a.png"));
+    app.indexer.remove_folder(&lib);
+    app.wait_for(&[]);
+    app.add(&temp.path("lib/new"));
+    app.indexer.agent_handle().undo(Some(1)).unwrap();
+    assert!(temp.path("lib/a.png").is_file());
+    assert!(
+        temp.path("lib/new").is_dir(),
+        "a library folder was removed"
+    );
+    app.stop();
+}
+
+#[test]
+fn undo_removes_nothing_through_a_junction() {
+    let (temp, app, lib) = sorting_app("throughlink", &[("a.png", "a")]);
+    let at = |rel: &str| format!(r"{lib}\{rel}");
+    run_move(&app, &at("a.png"), &at(r"new\deep\a.png"));
+    let (link, outside) = (temp.path("lib/new"), temp.path("outside"));
+    fs::rename(&link, &outside).unwrap();
+    junction(&link, &outside);
+    app.indexer.agent_handle().undo(Some(1)).unwrap();
+    assert!(temp.path("lib/a.png").is_file());
+    assert!(
+        temp.path("outside/deep").is_dir(),
+        "removed outside the library"
+    );
+    app.stop();
+}

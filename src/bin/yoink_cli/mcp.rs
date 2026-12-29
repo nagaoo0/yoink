@@ -367,9 +367,10 @@ impl YoinkServer {
     }
 
     /// Puts back everything the move with this number changed. Without a number it changes
-    /// nothing and answers with the number of the last move. Fails without changing anything when
-    /// a file has been moved again since. Needs Yoink running with 'Let coding agents make
-    /// changes' on.
+    /// nothing and answers with the number of the last move. An item no longer at its new place,
+    /// while something else is at its old one, is left out and named under `skipped`. Nothing is
+    /// undone when a file has been moved again since, or when both places of an item are taken.
+    /// Needs Yoink running with 'Let coding agents make changes' on.
     #[tool]
     fn undo(&self, Parameters(params): Parameters<UndoParams>) -> Result<String, String> {
         let answer = tools::undo(&self.data_dir, params.id)?;

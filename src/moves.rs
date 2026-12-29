@@ -4,6 +4,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, mpsc};
 use std::thread;
@@ -23,6 +24,20 @@ use crate::unreal::{self, is_package};
 pub struct Entry {
     pub from: String,
     pub to: String,
+    /// the creation time of the item, which tells it from another one; old logs have none
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created: Option<u64>,
+}
+
+pub fn created(path: &str) -> Option<u64> {
+    fs::symlink_metadata(path).ok().map(|m| m.creation_time())
+}
+
+impl Entry {
+    /// whether what is at `path` can be the item this entry moved
+    pub fn is_item(&self, path: &str) -> bool {
+        self.created.is_none_or(|c| created(path) == Some(c))
+    }
 }
 
 #[derive(Serialize)]
@@ -48,6 +63,9 @@ pub struct Batch {
     /// an undo of this one was started
     #[serde(default)]
     pub undoing: bool,
+    /// folders this move had to create, deepest first
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub made: Vec<String>,
 }
 
 fn now() -> i64 {
@@ -577,7 +595,11 @@ pub fn plan(library: &Library, raw: &[(String, String)]) -> Plan {
         if source.is_dir() && inside(&to, &from) {
             problems.push(format!("{from} cannot be moved into itself ({to})"));
         }
-        entries.push(Entry { from, to });
+        entries.push(Entry {
+            from,
+            to,
+            created: None,
+        });
     }
     finish(library, entries, problems, clashes)
 }
@@ -915,8 +937,18 @@ pub(crate) fn already_made(log: &[Batch], code: &str, raw: &[(String, String)]) 
     done.then_some(last.id)
 }
 
-pub fn next_batch(log: &[Batch], moves: Vec<Entry>) -> Batch {
+pub fn next_batch(log: &[Batch], mut moves: Vec<Entry>) -> Batch {
+    let mut made = Vec::new();
+    for entry in &mut moves {
+        entry.created = created(&entry.from);
+        let missing = Path::new(&entry.to).ancestors().skip(1);
+        let missing = missing.take_while(|p| !p.exists()).filter_map(Path::to_str);
+        made.extend(missing.map(str::to_owned));
+    }
+    made.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    made.dedup();
     Batch {
+        made,
         id: log.iter().map(|b| b.id).max().unwrap_or(0) + 1,
         time: now(),
         moves,
@@ -932,8 +964,24 @@ pub fn reverse(entries: &[Entry]) -> Vec<Entry> {
         .map(|e| Entry {
             from: e.to.clone(),
             to: e.from.clone(),
+            created: e.created,
         })
         .collect()
+}
+
+/// removes the folders a move made, as far as they are empty
+pub fn remove_made(made: &[String], roots: &[String]) {
+    for dir in made {
+        let lower = dir.to_lowercase();
+        let holds_a_root = roots
+            .iter()
+            .any(|root| root.to_lowercase() == lower || below(root, dir).is_some());
+        // and only where the log says it is, not wherever a junction leads
+        if !holds_a_root && really_inside(dir, roots) && real_name(dir, roots).is_ok() {
+            // this refuses a folder that holds anything
+            let _ = fs::remove_dir(dir);
+        }
+    }
 }
 
 /// renames each entry. after a failure the ones already done are put back; the flag
@@ -974,10 +1022,12 @@ pub fn newer_on_top(log: &[Batch], at: usize) -> Option<i64> {
         .map(|b| b.id)
 }
 
-/// which of the way back still has to be done, and what stands in the way of it.
+/// which of the way back still has to be done, which entries to leave because another item
+/// is in their old place, and what stands in the way of the rest.
 /// a batch that stopped halfway has entries that are home already
-pub fn undo_plan(back: &[Entry]) -> (Vec<Entry>, Vec<String>) {
+pub fn undo_plan(back: &[Entry]) -> (Vec<Entry>, Vec<Entry>, Vec<String>) {
     let mut todo = Vec::new();
+    let mut skipped = Vec::new();
     let mut problems = Vec::new();
     for entry in back {
         let (here, home) = (
@@ -990,12 +1040,13 @@ pub fn undo_plan(back: &[Entry]) -> (Vec<Entry>, Vec<String>) {
         match (here, home) {
             (true, false) => todo.push(entry.clone()),
             (true, true) if only_case => todo.push(entry.clone()),
-            (false, true) => {}
+            (false, true) if entry.is_item(&entry.to) => {}
+            (false, true) => skipped.push(entry.clone()),
             (true, true) => problems.push(format!("{} already exists again", entry.to)),
             (false, false) => problems.push(format!("{} is no longer there", entry.from)),
         }
     }
-    (todo, problems)
+    (todo, skipped, problems)
 }
 
 #[cfg(test)]
@@ -1006,7 +1057,26 @@ mod tests {
         Entry {
             from: from.into(),
             to: to.into(),
+            created: None,
         }
+    }
+
+    #[test]
+    fn a_folder_made_anew_is_not_the_one_that_was_moved() {
+        let dir = std::env::temp_dir().join(format!("yoink-anew-{}", std::process::id()));
+        fs::create_dir_all(dir.join("Kit")).unwrap();
+        let home = dir.join("Kit").to_string_lossy().into_owned();
+        let log = serde_json::json!({"from": dir.join("away").to_string_lossy(), "to": home});
+        let old: Entry = serde_json::from_value(log).unwrap();
+        let new = Entry {
+            created: Some(1),
+            ..old.clone()
+        };
+        // an entry of an old log has nothing to tell by
+        let (todo, skipped, problems) = undo_plan(&[old, new.clone()]);
+        assert!(todo.is_empty() && problems.is_empty());
+        assert_eq!(skipped, [new]);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
