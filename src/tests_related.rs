@@ -20,6 +20,8 @@ impl Window {
         let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("target/ui-test-related")
             .join(format!("{test}-{}", std::process::id()));
+        // wine leaves out the drive
+        let base = std::path::absolute(base).unwrap();
         let assets = base.join("assets");
         for (name, content) in files {
             let path = assets.join(name);
@@ -105,7 +107,7 @@ fn tags_are_given_filtered_by_and_taken_off() {
     press(rt, Key::Tab);
     let mut now = None;
     rt.update(|_, tx| now = tx.focused().map(str::to_owned));
-    assert_eq!(now.as_deref(), Some("link-file"));
+    assert_eq!(now.as_deref(), Some("set-licence"));
     type_text(rt, "z");
     assert!(rt.state.related.tag.text.is_empty());
     w.close();
@@ -256,6 +258,8 @@ fn linked_files_can_be_followed_linked_and_unlinked() {
     settle(rt);
     click(rt, "brick.png");
     pick(rt, "lamp.fbx", true, false);
+    rt.update(|_, tx| tx.scroll_into_view("link-two"));
+    settle(rt);
     click(rt, "Link these two files");
     let brick = format!(r"{root}\Chair\textures\brick.png");
     wait(rt, "two", |s| s.lists.links.of(&brick).any(|(_, on)| on));

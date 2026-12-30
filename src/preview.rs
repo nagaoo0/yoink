@@ -19,6 +19,8 @@ use yoink::viewer::{self, Viewer};
 
 use crate::format::{date_label, size_label};
 use crate::grid::extension;
+use crate::hover::Hover;
+use crate::model_tools::{self, Tools};
 use crate::state::State;
 use crate::theme;
 use crate::video_view::{self, Clip};
@@ -28,17 +30,19 @@ use crate::widgets::{button, checker, filled_button, thumbnail};
 const PICTURE_SIDE: u32 = 8192;
 /// how long the selection rests before its model, sound or video is loaded, seconds
 const REST: f64 = 0.3;
-const WHEEL_STEP: f32 = 1.2;
-const MAX_ZOOM: f32 = 32.0;
+pub(crate) const WHEEL_STEP: f32 = 1.2;
+pub(crate) const MAX_ZOOM: f32 = 32.0;
 /// pointer travel one press of an arrow key stands for
-const KEY_STEP: f32 = 20.0;
+pub(crate) const KEY_STEP: f32 = 20.0;
 pub(crate) const SEEK_STEP: f32 = 0.05;
 /// where the waveform begins and ends in its thumbnail, as fractions of the width
-const WAVE: (f32, f32) = (24.0 / 512.0, 488.0 / 512.0);
+pub(crate) const WAVE: (f32, f32) = (24.0 / 512.0, 488.0 / 512.0);
 
 pub struct Previews {
-    viewer: Viewer,
+    pub(crate) viewer: Viewer,
     player: Player,
+    /// of the thumbnail under the pointer
+    pub(crate) hover: Hover,
     loader: Loader,
     /// the file shown large
     pub(crate) large: Option<Arc<File>>,
@@ -69,12 +73,9 @@ pub struct Previews {
     dragged: [f32; 2],
     /// the arrows moved on, so focus belongs on another tile than the one it came from
     moved: bool,
-    /// 0 textured, 1 clay, 2 uv checker, 3 wireframe
-    mode: u8,
-    grid: bool,
-    stats: bool,
+    pub(crate) tools: Tools,
     /// how saving a screenshot went, until another file is shown
-    said: Option<String>,
+    pub(crate) said: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -86,7 +87,7 @@ pub(crate) enum Media {
     Other,
 }
 
-fn media(file: &File) -> Media {
+pub(crate) fn media(file: &File) -> Media {
     if yoink::lfs::stand_in(Path::new(&file.path), file.size).is_some() {
         return Media::Other;
     }
@@ -119,19 +120,20 @@ fn same(a: &Option<Arc<File>>, b: &Option<Arc<File>>) -> bool {
 
 impl Previews {
     pub fn new(exe: PathBuf, wake: Waker) -> Previews {
-        Previews::with(exe, Player::new(wake.clone()), wake)
+        Previews::with(exe, Player::new, wake)
     }
 
     /// without an audio device
     #[cfg(test)]
     pub fn silent(exe: PathBuf, wake: Waker) -> Previews {
-        Previews::with(exe, Player::silent(wake.clone()), wake)
+        Previews::with(exe, Player::silent, wake)
     }
 
-    fn with(exe: PathBuf, player: Player, wake: Waker) -> Previews {
+    fn with(exe: PathBuf, player: fn(Waker) -> Player, wake: Waker) -> Previews {
         Previews {
             viewer: Viewer::new(exe.clone(), wake.clone()),
-            player,
+            player: player(wake.clone()),
+            hover: Hover::new(exe.clone(), player(wake.clone()), wake.clone()),
             loader: Loader::start(exe, wake.clone()),
             large: None,
             subject: None,
@@ -150,25 +152,9 @@ impl Previews {
             zoomed: None,
             dragged: [0.0; 2],
             moved: false,
-            mode: 0,
-            grid: false,
-            stats: false,
+            tools: Tools::default(),
             said: None,
         }
-    }
-
-    pub fn set_mode(&mut self, mode: u8) {
-        self.mode = mode;
-        self.viewer.set_mode(mode);
-    }
-
-    pub fn toggle_grid(&mut self) {
-        self.grid = !self.grid;
-        self.viewer.set_grid(self.grid);
-    }
-
-    pub fn toggle_stats(&mut self) {
-        self.stats = !self.stats;
     }
 
     pub fn save_screenshot(&self, data_dir: Option<&Path>, file: &File) -> Result<String, String> {
@@ -207,6 +193,8 @@ impl Previews {
         self.live = false;
         self.zoomed = None;
         self.said = None;
+        self.tools
+            .forget(subject.as_ref().is_some_and(|f| media(f) == Media::Model));
         let rest = if self.large.is_some() { 0.0 } else { REST };
         self.due = subject
             .as_ref()
@@ -225,7 +213,14 @@ impl Previews {
 
     /// lets go of the model, the sound, the video and the pictures; the next poll loads them again
     pub fn rest(&mut self) {
+        self.hover.stop();
         self.switch(None, 0.0);
+    }
+
+    pub(crate) fn start_hover(&mut self, file: &Arc<File>, side: u32, scale: f32) {
+        let listening = self.player.status().state == player::State::Playing
+            || self.clip.as_ref().is_some_and(Clip::is_playing);
+        self.hover.start(file, side, scale, &self.wake, listening);
     }
 
     fn drop_picture(&mut self) {
@@ -255,8 +250,9 @@ impl Previews {
         self.live = true;
         if self.viewer.status().path != Path::new(&file.path) {
             self.viewer.open(Path::new(&file.path));
-            self.viewer.set_mode(self.mode);
-            self.viewer.set_grid(self.grid);
+            self.viewer.set_mode(self.tools.mode);
+            self.viewer.set_wire(self.tools.wire);
+            self.viewer.set_grid(self.tools.grid);
             self.due = None;
         }
         Some(&self.viewer)
@@ -350,16 +346,12 @@ impl Previews {
             self.zoomed = None;
             return;
         }
-        let pan = std::array::from_fn(|i| at[i] - (at[i] - pan[i]) * zoom / old);
+        let pan = zoomed_about(at, pan, zoom / old);
         self.zoomed = Some((zoom, self.held(size, zoom, pan)));
     }
 
-    // the picture's edges do not come further in than the stage's
     fn held(&self, size: [u32; 2], zoom: f32, pan: [f32; 2]) -> [f32; 2] {
-        std::array::from_fn(|i| {
-            let reach = ((size[i] as f32 * zoom / self.scale - self.stage[i]) / 2.0).max(0.0);
-            pan[i].clamp(-reach, reach)
-        })
+        held(size.map(|v| v as f32 * zoom / self.scale), self.stage, pan)
     }
 
     fn zoom_steps(&mut self, steps: f32, at: [f32; 2]) {
@@ -370,10 +362,24 @@ impl Previews {
     }
 }
 
+/// the offset of a picture that keeps what is `at` in place when its size changes `by` times
+pub(crate) fn zoomed_about(at: [f32; 2], pan: [f32; 2], by: f32) -> [f32; 2] {
+    std::array::from_fn(|i| at[i] - (at[i] - pan[i]) * by)
+}
+
+// the picture's edges do not come further in than the stage's
+pub(crate) fn held(shown: [f32; 2], stage: [f32; 2], pan: [f32; 2]) -> [f32; 2] {
+    std::array::from_fn(|i| {
+        let reach = ((shown[i] - stage[i]) / 2.0).max(0.0);
+        pan[i].clamp(-reach, reach)
+    })
+}
+
 /// takes in what has happened since the last time, after every handler and wake
 pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
     let shown = s.details_shown();
     let selected = s.selection.single().filter(|_| shown).cloned();
+    let no_hover = s.browse.dragging.is_some() || s.settings.hover_off;
     let Some(p) = &mut s.previews else {
         return false;
     };
@@ -403,6 +409,7 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
         p.picture = Some(answer);
         changed = true;
     }
+    changed |= p.sync_tools(&s.settings);
     changed |= p.viewer.take_changed();
     let sound = p.player.status();
     if sound != p.sound {
@@ -412,6 +419,11 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
     if let Some(clip) = &mut p.clip {
         changed |= clip.poll(tx);
     }
+    changed |= if no_hover {
+        p.hover.stop()
+    } else {
+        p.hover.poll(tx)
+    };
     changed
 }
 
@@ -471,6 +483,9 @@ fn close(s: &mut State, tx: &mut Tx) {
         clip.pause();
     }
     p.sounding = false;
+    p.viewer.pause();
+    p.tools.sheet = None;
+    p.tools.lights = None;
     let (w, h, scale) = p.small;
     p.viewer.resize(w, h, scale);
     // focus goes back by itself, unless the arrows have moved on
@@ -562,6 +577,8 @@ pub(crate) fn along_bottom(child: El) -> El {
 fn model(s: &State, p: &Previews, file: &Arc<File>, large: bool) -> El {
     let status = p.viewer.status();
     let mine = status.path == Path::new(&file.path) && (large || p.live);
+    let ready = mine && status.state == viewer::State::Ready;
+    let sheet = large && p.tools.sheet.is_some();
     let mut surface = col()
         .key(if large { stage(Media::Model) } else { "view3d" })
         .role("group")
@@ -583,17 +600,30 @@ fn model(s: &State, p: &Previews, file: &Arc<File>, large: bool) -> El {
             }
         })
         .pointer_buttons([PointerButton::Middle])
-        .on_drag(|s: &mut State, drag: &mut Drag, tx: &mut Tx| {
+        .on_drag(move |s: &mut State, drag: &mut Drag, tx: &mut Tx| {
             let Some(p) = &mut s.previews else { return };
             if drag.phase == Phase::Down {
                 p.dragged = [0.0; 2];
             }
             let [dx, dy] = [drag.dx - p.dragged[0], drag.dy - p.dragged[1]];
             if [dx, dy] == [0.0; 2] {
+                // saved when the drag ends, not at every step of it
+                if drag.phase == Phase::Up && drag.press_mods.cmd && !sheet {
+                    s.save_settings();
+                }
                 return;
             }
             p.dragged = [drag.dx, drag.dy];
-            let pan = drag.press_mods.shift || tx.button() == PointerButton::Middle;
+            let pan = sheet || drag.press_mods.shift || tx.button() == PointerButton::Middle;
+            // ctrl turns the light round the model instead
+            if drag.press_mods.cmd && !pan && s.settings.light.is_some() {
+                let turn = s.settings.light_turn - dx * viewer::DEGREES_PER_PX;
+                s.settings.light_turn = turn.rem_euclid(360.0);
+                if drag.phase == Phase::Up {
+                    s.save_settings();
+                }
+                return;
+            }
             if let Some(viewer) = p.wake_viewer() {
                 if pan {
                     viewer.pan(dx, dy);
@@ -614,7 +644,7 @@ fn model(s: &State, p: &Previews, file: &Arc<File>, large: bool) -> El {
                 p.viewer.reset();
             }
         })
-        .on_key(|s: &mut State, ev: &KeyEvent, _: &mut Tx| {
+        .on_key(move |s: &mut State, ev: &KeyEvent, _: &mut Tx| {
             let mut d = [0.0, 0.0];
             let mut zoom = 0.0;
             match &ev.key {
@@ -650,7 +680,7 @@ fn model(s: &State, p: &Previews, file: &Arc<File>, large: bool) -> El {
                 viewer.zoom(zoom);
             } else if d == [0.0; 2] {
                 viewer.reset();
-            } else if ev.mods.shift {
+            } else if ev.mods.shift || sheet {
                 viewer.pan(d[0], d[1]);
             } else {
                 viewer.orbit(d[0], d[1]);
@@ -664,7 +694,6 @@ fn model(s: &State, p: &Previews, file: &Arc<File>, large: bool) -> El {
         surface = surface.pixels_fit(&status.picture, SurfaceFit::Fit);
     }
     let mut view = col()
-        .w_full()
         .h_full()
         .hover_group()
         .child(thumb(s, file))
@@ -672,113 +701,57 @@ fn model(s: &State, p: &Previews, file: &Arc<File>, large: bool) -> El {
     let note = match &status.state {
         viewer::State::Loading if mine => Some("Loading".to_owned()),
         viewer::State::Failed(reason) if mine => Some(reason.clone()),
+        _ if ready && sheet && status.bare => Some("No UVs to show".to_owned()),
         _ => p.said.clone(),
     };
+    // what lies along the lower edge, one above the other
+    let mut foot = col()
+        .pin(Some(theme::GAP), None, Some(theme::GAP), Some(theme::GAP))
+        .gap(theme::GAP_TIGHT);
+    if ready && p.tools.stats {
+        let words: String = status
+            .stats
+            .iter()
+            // lines break only after a dot
+            .map(|(name, value)| format!("{value}\u{a0}{name}"))
+            .collect::<Vec<_>>()
+            .join("\u{a0}\u{a0}·  ");
+        if !words.is_empty() {
+            foot = foot.child(row().key("stats").child(spacer()).child(pill(words).wrap()));
+        }
+    }
+    if ready && large && !sheet && p.tools.real {
+        foot = foot.child(model_tools::real_size(p, &status.info));
+    }
     if let Some(note) = note {
-        view = view.child(along_bottom(pill(note).truncate_middle()).key(if large {
-            "note"
-        } else {
-            "small-note"
-        }));
+        let key = if large { "note" } else { "small-note" };
+        foot = foot.child(row().key(key).center().child(pill(note).truncate_middle()));
     } else if !large {
         view = view.child(along_bottom(
             pill("Drag to turn".into()).group_opacity(0.0, 1.0),
         ));
     }
-    let mut bar = row().gap(theme::GAP_TIGHT).flex_wrap();
+    let bar = model_tools::bar(p, file, large, ready.then_some(&status));
+    let view =
+        view.child(foot)
+            .child(bar.pin(Some(theme::GAP), Some(theme::GAP), Some(theme::GAP), None));
     if !large {
-        let file = file.clone();
-        bar = bar.child(
-            filled_button("open-large", "Full screen")
-                .h(theme::CHIP_H)
-                .on_press(move |s: &mut State| {
-                    open(s, file.clone());
-                }),
-        );
+        return view.w_full();
     }
-    if mine && status.state == viewer::State::Ready {
-        let chip_button = |key: &str, label: &str, on: bool| {
-            button(key, label)
-                .h(theme::CHIP_H)
-                .px(theme::CHIP_PAD)
-                .fill(if on {
-                    theme::line_strong()
-                } else {
-                    theme::control()
-                })
-                .child(
-                    text(label.to_owned())
-                        .font(theme::LABEL)
-                        .color(theme::text()),
-                )
-        };
-        for (mode, key, label) in [
-            (0u8, "view-textured", "Textured"),
-            (1, "view-clay", "Clay"),
-            (2, "view-uv", "UV"),
-            (3, "view-wire", "Wireframe"),
-        ] {
-            let on = p.mode == mode;
-            bar = bar.child(chip_button(key, label, on).on_press(move |s: &mut State| {
-                if let Some(p) = &mut s.previews {
-                    p.set_mode(mode);
-                }
-            }));
-        }
-        bar = bar.child(
-            chip_button("view-grid", "Grid", p.grid).on_press(|s: &mut State| {
-                if let Some(p) = &mut s.previews {
-                    p.toggle_grid();
-                }
-            }),
-        );
-        let file = file.clone();
-        bar = bar
-            .child(
-                chip_button("view-stats", "Stats", p.stats).on_press(|s: &mut State| {
-                    if let Some(p) = &mut s.previews {
-                        p.toggle_stats();
-                    }
-                }),
-            )
-            .child(
-                chip_button("view-screenshot", "Screenshot", false).on_press(
-                    move |s: &mut State| {
-                        let Some(p) = &mut s.previews else { return };
-                        let saved = p.save_screenshot(s.data_dir.as_deref(), &file);
-                        p.said = Some(match saved {
-                            Ok(path) => format!("Screenshot saved to {path}"),
-                            Err(e) => e,
-                        });
-                    },
-                ),
-            );
-        if p.stats {
-            let words: String = status
-                .stats
-                .iter()
-                // lines break only after a dot
-                .map(|(name, value)| format!("{value}\u{a0}{name}"))
-                .collect::<Vec<_>>()
-                .join("\u{a0}\u{a0}·  ");
-            if !words.is_empty() {
-                // above the words along the lower edge
-                let up = if p.said.is_some() {
-                    theme::CHIP_H
-                } else {
-                    theme::GAP
-                };
-                view = view.child(
-                    row()
-                        .key("stats")
-                        .pin(Some(theme::GAP), None, Some(theme::GAP), Some(up))
-                        .child(spacer())
-                        .child(pill(words).wrap()),
-                );
-            }
-        }
+    let mut top = row()
+        .w_full()
+        .h(0.0)
+        .grow(1.0)
+        .gap(theme::GAP_WIDE)
+        .child(view.w(0.0).grow(1.0));
+    if mine && !sheet {
+        top = top.children(model_tools::light_panel(s, p, &status));
     }
-    view.child(bar.pin(Some(theme::GAP), Some(theme::GAP), Some(theme::GAP), None))
+    let mut all = col().w_full().h_full().gap(theme::GAP).child(top);
+    if ready && !sheet && !status.info.clips.is_empty() {
+        all = all.children(model_tools::player(p, &status));
+    }
+    all
 }
 
 pub(crate) fn time(d: Duration) -> String {
@@ -966,25 +939,11 @@ fn picture(s: &State, p: &Previews, file: &Arc<File>) -> El {
         Some(Ok(full)) => {
             let (zoom, pan) = p.placed(full.size);
             let [w, h] = full.size.map(|v| v as f32 * zoom / p.scale);
-            let mut image = el()
-                .absolute(
-                    (p.stage[0] - w) / 2.0 + pan[0],
-                    (p.stage[1] - h) / 2.0 + pan[1],
-                )
-                .size(w, h);
-            if full.see_through {
-                image = image
-                    .pixels_tile(checker(), [16.0, 16.0])
-                    .image_filter(ImageFilter::Nearest);
-            }
-            let mut pixels = el()
-                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .pixels(&full.pixels);
-            // far in, every pixel of the file is a square
-            if zoom >= 2.0 {
-                pixels = pixels.image_filter(ImageFilter::Nearest);
-            }
-            stage.child(image.child(pixels))
+            let at = [
+                (p.stage[0] - w) / 2.0 + pan[0],
+                (p.stage[1] - h) / 2.0 + pan[1],
+            ];
+            stage.child(full_picture(full, at, [w, h], zoom))
         }
         other => {
             let why = match other {
@@ -995,6 +954,24 @@ fn picture(s: &State, p: &Previews, file: &Arc<File>) -> El {
             stage.child(along_bottom(pill(why).truncate_middle()))
         }
     }
+}
+
+/// the decoded picture placed on its stage. `zoom` is in device pixels per pixel of the file
+pub(crate) fn full_picture(full: &Full, [x, y]: [f32; 2], [w, h]: [f32; 2], zoom: f32) -> El {
+    let mut image = el().absolute(x, y).size(w, h);
+    if full.see_through {
+        image = image
+            .pixels_tile(checker(), [16.0, 16.0])
+            .image_filter(ImageFilter::Nearest);
+    }
+    let mut pixels = el()
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .pixels(&full.pixels);
+    // far in, every pixel of the file is a square
+    if zoom >= 2.0 {
+        pixels = pixels.image_filter(ImageFilter::Nearest);
+    }
+    image.child(pixels)
 }
 
 // what the header of the large preview says about the file
@@ -1086,15 +1063,41 @@ pub fn large(s: &State) -> Option<El> {
 }
 
 fn dialog_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    let playable = s
+    let kind = s
         .previews
         .as_ref()
-        .and_then(|p| p.large.as_ref())
-        .is_some_and(|f| matches!(media(f), Media::Sound | Media::Video));
+        .and_then(|p| p.large.as_deref())
+        .map(media);
+    let playable = matches!(kind, Some(Media::Sound | Media::Video));
+    let animated = kind == Some(Media::Model)
+        && matches!(tx.focused(), Some("stage-3d" | "anim-track"))
+        && s.previews
+            .as_ref()
+            .is_some_and(|p| p.tools.sheet.is_none() && !p.viewer.status().info.clips.is_empty());
     match ev.key {
+        // the panel goes first
+        Key::Escape => {
+            let Some(p) = &mut s.previews else {
+                return false;
+            };
+            if p.tools.lights.take().is_none() {
+                return false;
+            }
+            tx.focus(stage(Media::Model), tx.focus_visible());
+        }
+        // typing, and the arrows of a slider, are theirs
+        _ if tx.text_focused() => return false,
+        Key::Left | Key::Right if matches!(tx.focused(), Some("light-turn" | "anim-track")) => {
+            return false;
+        }
         _ if is_space(ev) => close(s, tx),
         Key::Left if !ev.mods.shift => step(s, -1, tx),
         Key::Right if !ev.mods.shift => step(s, 1, tx),
+        Key::Enter if animated => {
+            if let Some(p) = &mut s.previews {
+                p.toggle_model();
+            }
+        }
         Key::Enter if playable && !matches!(tx.focused(), Some("preview-close" | "mute")) => {
             if let Some(p) = &mut s.previews {
                 p.toggle();
@@ -1107,23 +1110,23 @@ fn dialog_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 
 // --- the large picture, decoded in a child process
 
-struct Full {
+pub(crate) struct Full {
     pixels: Pixels,
     /// of the file, which may be larger than the pixels
-    size: [u32; 2],
+    pub(crate) size: [u32; 2],
     see_through: bool,
 }
 
 type Answered = Arc<Mutex<Option<(u64, Result<Full, String>)>>>;
 
-struct Loader {
+pub(crate) struct Loader {
     requests: Sender<(u64, String)>,
     answer: Answered,
     number: u64,
 }
 
 impl Loader {
-    fn start(exe: PathBuf, wake: Waker) -> Loader {
+    pub(crate) fn start(exe: PathBuf, wake: Waker) -> Loader {
         let (requests, inbox) = mpsc::channel();
         let answer = Answered::default();
         let theirs = answer.clone();
@@ -1136,13 +1139,13 @@ impl Loader {
     }
 
     /// an empty path asks for nothing and lets the child go
-    fn ask(&mut self, path: &str) {
+    pub(crate) fn ask(&mut self, path: &str) {
         self.number += 1;
         let _ = self.requests.send((self.number, path.to_owned()));
     }
 
     /// the answer to the newest request, once
-    fn take(&mut self) -> Option<Result<Full, String>> {
+    pub(crate) fn take(&mut self) -> Option<Result<Full, String>> {
         let mut answer = self.answer.lock().unwrap_or_else(PoisonError::into_inner);
         let (number, full) = answer.take()?;
         (number == self.number).then_some(full)

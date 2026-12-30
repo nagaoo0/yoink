@@ -9,7 +9,7 @@ use std::sync::Arc;
 use memchr::{memchr, memmem};
 
 use crate::library::{File, Kind, Library};
-use crate::unreal;
+use crate::{packed, unreal};
 
 const MAX_LINKS: usize = 50;
 
@@ -635,8 +635,14 @@ fn resolve<'a>(library: &'a Library, file: &File, stored: &[String]) -> Vec<Opti
     if stored.is_empty() {
         return Vec::new();
     }
+    // files only link to files in the same zip, or to none that is packed
+    let zip = |path| packed::zip_in(&library.files, path);
+    let own = zip(&file.path);
     if unreal::is_package(&file.path) {
-        let one = |p: &String| unreal::resolve(&p.replace('\\', "/"), &file.path, &library.files);
+        let one = |p: &String| {
+            let found = unreal::resolve(&p.replace('\\', "/"), &file.path, &library.files);
+            found.filter(|f| zip(&f.path) == own)
+        };
         return stored.iter().map(one).collect();
     }
     let dir = folder(&file.path);
@@ -650,7 +656,7 @@ fn resolve<'a>(library: &'a Library, file: &File, stored: &[String]) -> Vec<Opti
     for other in &library.files {
         for ((full, name), best) in wanted.iter().zip(&mut best) {
             // the name first: most files differ in length and are never looked into
-            if !same(other.name(), name) {
+            if !same(other.name(), name) || zip(&other.path) != own {
                 continue;
             }
             let rank = if same(&other.path, full) {
@@ -699,6 +705,8 @@ fn named_alike<'a>(library: &'a Library, file: &File) -> Vec<&'a Arc<File>> {
         }
         if let Some(d) = last.1
             && self::stem(other.name()) == stem
+            && packed::zip_in(&library.files, &other.path)
+                == packed::zip_in(&library.files, &file.path)
         {
             found.push((d, other));
         }

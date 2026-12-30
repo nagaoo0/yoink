@@ -12,9 +12,10 @@ use serde::Serialize;
 use crate::format::{date_label, size_label};
 use crate::indexer::Lists;
 use crate::library::{File, Kind, Library, Query, Sort, SortBy, Synonyms};
+use crate::origins::Sell;
 use crate::store::Store;
 use crate::tagging::Tagging;
-use crate::{duplicates, links, thumbs};
+use crate::{duplicates, links, packed, thumbs};
 
 /// the index and the lists as they were when read
 pub struct Snapshot {
@@ -78,6 +79,7 @@ pub fn parse_sort(name: &str) -> Option<SortBy> {
         "extension" | "ext" => SortBy::Extension,
         "size" => SortBy::Size,
         "modified" | "date" => SortBy::Modified,
+        "rating" => SortBy::Rating,
         _ => return None,
     })
 }
@@ -236,6 +238,8 @@ pub fn search(snapshot: &Snapshot, request: &SearchRequest) -> Result<SearchResu
         show_code,
         tags: lists.tags.clone(),
         tagged,
+        origin: None,
+        records: Arc::default(),
         sort: Sort {
             by: sort_by,
             descending: request.descending,
@@ -243,6 +247,9 @@ pub fn search(snapshot: &Snapshot, request: &SearchRequest) -> Result<SearchResu
         hidden_extensions: Vec::new(),
         hidden: Default::default(),
         synonyms: synonyms.clone(),
+        marks: lists.marks.clone(),
+        stars: 0,
+        labels: Vec::new(),
     };
     let hits = library.search(&query);
     let total = hits.files.len();
@@ -252,7 +259,7 @@ pub fn search(snapshot: &Snapshot, request: &SearchRequest) -> Result<SearchResu
         .skip(offset)
         .take(limit)
         .filter_map(|f| {
-            let exists = Path::new(&f.path).is_file();
+            let exists = packed::exists(Path::new(&f.path));
             exists.then(|| FileInfo::from_file(f, true))
         })
         .collect();
@@ -294,6 +301,12 @@ pub struct ShowResult {
     pub linked: Vec<LinkedInfo>,
     pub missing: Vec<String>,
     pub favourite: bool,
+    pub licence: String,
+    pub source: String,
+    /// whether work made with it may be sold: "yes", "with credit", "no" or "unknown"
+    pub sell: &'static str,
+    /// where it was sent, the latest first
+    pub sent_to: Vec<String>,
 }
 
 pub fn show(snapshot: &Snapshot, wanted: &str) -> Result<ShowResult, String> {
@@ -303,7 +316,7 @@ pub fn show(snapshot: &Snapshot, wanted: &str) -> Result<ShowResult, String> {
             "'{wanted}' is not in the Yoink index. Run a search to find its path, or add its folder in Yoink."
         )
     })?;
-    let exists = Path::new(&file.path).is_file();
+    let exists = packed::exists(Path::new(&file.path));
     let tags: Vec<String> = lists
         .tags
         .iter()
@@ -340,6 +353,9 @@ pub fn show(snapshot: &Snapshot, wanted: &str) -> Result<ShowResult, String> {
             });
         }
     }
+    let origin = lists.records.origin(&file.path);
+    let origin = origin.map_or_else(Default::default, |(_, o)| o.clone());
+    let sent_to = lists.records.sent_to(&file.path);
     Ok(ShowResult {
         path: file.path.clone(),
         name: file.name().to_owned(),
@@ -355,6 +371,15 @@ pub fn show(snapshot: &Snapshot, wanted: &str) -> Result<ShowResult, String> {
         linked,
         missing,
         favourite: lists.favourites.iter().any(|f| f == &file.path),
+        licence: origin.licence,
+        source: origin.source,
+        sell: match origin.sell {
+            Sell::Yes => "yes",
+            Sell::Credit => "with credit",
+            Sell::No => "no",
+            Sell::Unknown => "unknown",
+        },
+        sent_to: sent_to.into_iter().map(|(to, _)| to.to_owned()).collect(),
     })
 }
 
@@ -434,7 +459,7 @@ pub fn export(
         tagged: 0,
     };
     for file in &library.files {
-        if !below(&file.path) || !Path::new(&file.path).is_file() {
+        if !below(&file.path) || !packed::exists(Path::new(&file.path)) {
             continue;
         }
         let (root, relative) = root_of(&library.roots, &file.path);
@@ -507,7 +532,7 @@ pub struct Preview {
 pub fn preview(snapshot: &Snapshot, wanted: &str) -> Result<Preview, String> {
     let file = resolve(&snapshot.library, wanted)
         .ok_or_else(|| format!("'{wanted}' is not in the Yoink index"))?;
-    if !Path::new(&file.path).is_file() {
+    if !packed::exists(Path::new(&file.path)) {
         return Err(format!("{} is missing on disk", file.path));
     }
     let picture = thumbs::make(Path::new(&file.path))
@@ -889,9 +914,9 @@ pub fn send_assets(files: &[String], to: &str) -> Result<String, String> {
             let editors = crate::export::unreal_editors()?;
             crate::export::send_to_unreal(&editors[0], &sources)
         }
-        "houdini" => crate::export::App::Houdini.send(&sources.files),
-        "maya" => crate::export::App::Maya.send(&sources.files),
-        "painter" => crate::export::App::Painter.send(&sources.files),
+        "houdini" => crate::export::App::Houdini.send(&sources.files, None),
+        "maya" => crate::export::App::Maya.send(&sources.files, None),
+        "painter" => crate::export::App::Painter.send(&sources.files, None),
         other => Err(format!(
             "unknown send target '{other}'; use blender, unreal, houdini, maya or painter"
         )),

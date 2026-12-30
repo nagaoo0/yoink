@@ -8,6 +8,7 @@ use rune_kit::{Kit, MenuItem, context_menu};
 
 use crate::format::grouped;
 use crate::state::{State, folder_name, parent_folder};
+use crate::team_view;
 use crate::theme;
 use crate::widgets::filled_button;
 
@@ -80,7 +81,7 @@ impl State {
         }
     }
 
-    /// how many files of this source have a tag or are in a collection
+    /// how many files of this source are tagged, rated, labelled or in a collection
     pub fn marked_below(&self, root: &str) -> usize {
         let root = root.trim_end_matches('\\');
         let below = |p: &&String| {
@@ -89,7 +90,8 @@ impl State {
         };
         let tags = self.lists.tags.iter().flat_map(|t| t.files.iter());
         let collections = self.lists.collections.iter().flat_map(|c| c.files.iter());
-        let marked: HashSet<&String> = tags.chain(collections).filter(below).collect();
+        let given = tags.chain(collections).chain(self.lists.marks.keys());
+        let marked: HashSet<&String> = given.filter(below).collect();
         marked.len()
     }
 
@@ -106,14 +108,14 @@ impl State {
         self.sources.menu = Some((root.to_owned(), press));
     }
 
-    fn rescan_folder(&mut self, root: &str) {
+    pub(crate) fn rescan_folder(&mut self, root: &str) {
         if let Some(indexer) = &self.indexer {
             indexer.rescan(root);
         }
     }
 
-    fn show_folder(&mut self, root: &str, tx: &mut Tx) {
-        if let Err(e) = tx.reveal_path(root) {
+    pub(crate) fn show_folder(&mut self, root: &str, tx: &mut Tx) {
+        if let Err(e) = tx.reveal_path(yoink::packed::container(root)) {
             self.error = Some(format!("Could not open Explorer: {e}"));
         }
     }
@@ -131,17 +133,30 @@ fn item(label: &str, root: &str, act: fn(&mut State, &str, &mut Tx)) -> MenuItem
 /// the right click menu of a source folder; the element goes anywhere in the window
 pub fn menu(s: &State, kit: &Kit, layer: &mut Vec<El>) -> Option<El> {
     let (root, press) = s.sources.menu.as_ref()?;
-    let menu = context_menu("source-menu", col(), Some(*press))
+    // a shared folder that is no longer a source of its own has no rescan or removal
+    let source = s.lib.roots.contains(root);
+    let (label, act) = team_view::action(s, root);
+    let target = root.clone();
+    let team = MenuItem::new(label).on_select(move |s: &mut State| {
+        s.sources.menu = None;
+        act(s, &target);
+    });
+    let mut menu = context_menu("source-menu", col(), Some(*press))
         .label(folder_name(root).to_owned())
-        .on_close(|s: &mut State| s.sources.menu = None)
-        .item(item("Rescan", root, |s, root, _| s.rescan_folder(root)))
+        .on_close(|s: &mut State| s.sources.menu = None);
+    if source {
+        menu = menu.item(item("Rescan", root, |s, root, _| s.rescan_folder(root)));
+    }
+    menu = menu
         .item(item("Show in Explorer", root, State::show_folder))
-        .separator()
-        .item(item(
+        .item(team);
+    if source {
+        menu = menu.separator().item(item(
             "Remove from Yoink (keeps files)",
             root,
             |s, root, _| s.ask_remove(root),
         ));
+    }
     Some(menu.build(kit, layer))
 }
 
@@ -150,12 +165,12 @@ pub fn confirm(s: &State) -> Option<El> {
     let root = s.sources.remove.clone()?;
     let n = s.marked_below(&root);
     let files = if n == 1 {
-        "file in it has"
+        "file in it is"
     } else {
-        "files in it have"
+        "files in it are"
     };
     let note = format!(
-        "{} {files} tags or are in collections. The folder only leaves Yoink: every file stays on disk, and adding it again brings the tags and collections back.",
+        "{} {files} tagged, rated, labelled or in a collection. The folder only leaves Yoink: every file stays on disk, and adding it again brings all of that back.",
         grouped(n)
     );
     let dialog = col()

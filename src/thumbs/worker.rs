@@ -16,6 +16,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::measure::Measured;
+use crate::packed;
 
 use windows_sys::Win32::Foundation::FILETIME;
 use windows_sys::Win32::System::Diagnostics::Debug::{
@@ -85,14 +86,25 @@ pub(crate) fn quiet_crashes() {
 fn answer(path: &Path, what: &str) -> (u8, Vec<u8>) {
     // a drive that is gone or a file another program has locked
     let readable = || {
-        std::fs::File::open(path)
-            .and_then(|mut f| f.read(&mut [0]))
-            .is_ok()
+        std::fs::File::open(
+            path.to_str()
+                .map_or(path, |p| Path::new(packed::container(p))),
+        )
+        .and_then(|mut f| f.read(&mut [0]))
+        .is_ok()
     };
     let unavailable = || (UNAVAILABLE, b"could not open the file".to_vec());
     if !readable() {
         return unavailable();
     }
+    let real = match packed::open(path) {
+        Ok(real) => real,
+        Err(e) if e.kind() == io::ErrorKind::StorageFull => {
+            return (UNAVAILABLE, e.to_string().into_bytes());
+        }
+        Err(e) => return (FAILED, e.to_string().into_bytes()),
+    };
+    let path = real.path();
     let made = if what == MEASURE {
         super::measure::measure(path)
             .and_then(|m| serde_json::to_vec(&m).map_err(|e| e.to_string()))

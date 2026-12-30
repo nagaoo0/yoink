@@ -6,6 +6,7 @@ use rune::{Color, TextStyle};
 use rune_kit::{Kit, PaletteSeed};
 use serde::{Deserialize, Serialize};
 use yoink::library::Kind;
+use yoink::marks::Label;
 
 macro_rules! colors {
     ($($name:ident $hex:literal)*) => {$(
@@ -96,6 +97,17 @@ pub fn kind_color(kind: Kind) -> Color {
     })
 }
 
+/// muted, so that none of them reads as the highlight
+pub fn label_color(label: Label) -> Color {
+    Color::srgb(match label {
+        Label::Red => 0xc4625c,
+        Label::Yellow => 0xb8993c,
+        Label::Green => 0x4e9a78,
+        Label::Blue => 0x5b87ba,
+        Label::Purple => 0x9674ba,
+    })
+}
+
 pub const GAP_TIGHT: f32 = 4.0;
 pub const GAP: f32 = 8.0;
 pub const GAP_WIDE: f32 = 12.0;
@@ -107,6 +119,15 @@ pub const LINE_W: f32 = 1.0;
 /// selection border, current row bar and focus ring
 pub const MARK_W: f32 = 2.0;
 
+/// the row of tabs, the narrowest and widest a tab gets and the fade where more are
+pub const TABS_H: f32 = 36.0;
+pub const TAB_MIN_W: f32 = 112.0;
+pub const TAB_MAX_W: f32 = 200.0;
+pub const TAB_FADE_W: f32 = 24.0;
+/// the command menu: its width, the height of its list and how far down it opens
+pub const COMMANDS_W: f32 = 520.0;
+pub const COMMANDS_LIST_H: f32 = 312.0;
+pub const COMMANDS_TOP: f32 = 72.0;
 pub const TOPBAR_H: f32 = 48.0;
 pub const SEARCH_H: f32 = 32.0;
 pub const SEARCH_MAX_W: f32 = 760.0;
@@ -132,6 +153,13 @@ pub const ICON: f32 = 14.0;
 pub const MARK: f32 = 20.0;
 pub const ICON_SMALL: f32 = 12.0;
 
+/// a rating on a tile or in a list row: its stars, label dot and the pill behind them
+pub const MARK_STAR: f32 = 10.0;
+pub const LABEL_DOT: f32 = 8.0;
+pub const PILL_H: f32 = 16.0;
+/// a star or a label dot to press
+pub const PICK_W: f32 = 22.0;
+
 /// the scroll bar of the main view: what takes the pointer, what is drawn
 pub const SCROLL_W: f32 = 12.0;
 pub const SCROLL_THUMB: f32 = 8.0;
@@ -144,6 +172,7 @@ pub const LIST_THUMB: f32 = 28.0;
 pub const COLUMN_TYPE_W: f32 = 80.0;
 pub const COLUMN_EXTENSION_W: f32 = 80.0;
 pub const COLUMN_SIZE_W: f32 = 68.0;
+pub const COLUMN_RATING_W: f32 = 76.0;
 pub const COLUMN_MODIFIED_W: f32 = 124.0;
 pub const LIST_TYPE_FROM: f32 = 480.0;
 pub const LIST_MODIFIED_FROM: f32 = 640.0;
@@ -173,6 +202,8 @@ pub const PREVIEW_MAX: f32 = 640.0;
 /// the play head on a waveform, and the play button under it
 pub const PLAYHEAD_W: f32 = 2.0;
 pub const PLAY_W: f32 = 64.0;
+/// the light panel beside a large 3d preview
+pub const LIGHT_W: f32 = 260.0;
 /// a video's scrub bar: the height that takes the pointer, and of the line in it
 pub const SCRUB_H: f32 = 16.0;
 pub const TRACK_H: f32 = 4.0;
@@ -195,7 +226,8 @@ pub const DIALOG_W: f32 = 320.0;
 pub const QUEUE_W: f32 = 560.0;
 pub const QUEUE_MAX_H: f32 = 380.0;
 pub const QUEUE_THUMB: f32 = 56.0;
-/// the Duplicates window: its largest size and the margin round it, its list of sets
+/// the Duplicates and Downloads inbox windows: their largest size, the margin round them
+/// and the list on the left
 pub const DUPLICATES_W: f32 = 1100.0;
 pub const DUPLICATES_H: f32 = 760.0;
 pub const DUPLICATES_MARGIN: f32 = 24.0;
@@ -203,11 +235,16 @@ pub const DUPLICATES_LIST_W: f32 = 300.0;
 pub const DUPLICATE_ROW_H: f32 = 56.0;
 pub const DUPLICATE_THUMB: f32 = 48.0;
 pub const DUPLICATE_PREVIEW: f32 = 128.0;
+/// a suggested folder in the inbox, with why it fits
+pub const PLACE_ROW_H: f32 = 36.0;
 /// the material window: its largest size, the margin round it and the column beside the sphere
 pub const MATERIAL_W: f32 = 816.0;
 pub const MATERIAL_H: f32 = 584.0;
 pub const MATERIAL_MARGIN: f32 = 24.0;
 pub const MATERIAL_SIDE_W: f32 = 260.0;
+/// the margin round the Compare window, and what takes the pointer on its slider
+pub const COMPARE_MARGIN: f32 = 24.0;
+pub const COMPARE_GRIP_W: f32 = 16.0;
 pub const CHECKBOX: f32 = 16.0;
 pub const ABOUT_W: f32 = 420.0;
 pub const ABOUT_TEXT_W: f32 = 640.0;
@@ -238,6 +275,11 @@ pub const TILE_TEXT_INSET: f32 = 4.0;
 pub const TILE_NAME_GAP: f32 = 6.0;
 pub const TILE_FACTS_GAP: f32 = 2.0;
 pub const TILE_BOTTOM: f32 = 6.0;
+/// the count on the front of a stack, and the plates that show above a closed one
+pub const BADGE_H: f32 = 18.0;
+pub const PLATE_H: f32 = 2.0;
+pub const PLATE_GAP: f32 = 2.0;
+pub const PLATE_INSET: f32 = 6.0;
 
 const NUMBERS: &str = "'tnum' 1";
 

@@ -19,7 +19,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 
 use crate::library::{File, Library};
-use crate::{indexer, lfs, moves, scan};
+use crate::{indexer, lfs, moves, packed, scan};
 
 /// files that are byte for byte the same, sorted by path
 pub struct Group {
@@ -47,6 +47,8 @@ pub fn same_size(library: &Library, min_size: u64) -> Vec<Vec<Arc<File>>> {
         .iter()
         .enumerate()
         .filter(|(_, f)| !f.missing && f.size >= min_size.max(1))
+        // copies in a zip cannot be deleted on their own
+        .filter(|(_, f)| packed::zip_in(&library.files, &f.path).is_none())
         .map(|(i, f)| (f.size, i))
         .collect();
     sized.sort_unstable();

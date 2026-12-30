@@ -7,8 +7,11 @@ use std::sync::Arc;
 
 use image::RgbaImage;
 
+use super::extras::Guest;
+use super::motion::{self, Motion};
 use super::render::{self, View};
 use super::surface::Surface;
+use crate::materials::Role;
 
 /// "no normal" or "no uv" in a triangle corner
 pub const NONE: u32 = u32::MAX;
@@ -33,6 +36,16 @@ pub struct Mesh {
     pub(super) fit: Vec<u32>,
     pub(super) center: [f32; 3],
     pub(super) radius: f32,
+    /// by triangle, bit k is set when the edge from corner k to the next is only there to cut a
+    /// polygon into triangles. empty when nothing is known
+    pub(super) cuts: Vec<u8>,
+    /// by material, all its maps for the light of a sky. may be shorter than `materials`
+    pub(super) worn: Vec<Option<Arc<Surface>>>,
+    /// metres to a unit, when the file says
+    pub unit: Option<f32>,
+    pub(super) motion: Option<Motion>,
+    /// the person beside the model
+    pub(super) guest: Option<Guest>,
 }
 
 pub struct Triangle {
@@ -63,11 +76,20 @@ pub fn thumbnail(path: &Path) -> Result<RgbaImage, String> {
 }
 
 pub fn load(path: &Path) -> Result<Mesh, String> {
+    model(path, false, false)
+}
+
+/// with its animations, and for the light of a sky all `maps` of its materials
+pub fn load_whole(path: &Path, maps: bool) -> Result<Mesh, String> {
+    model(path, true, maps)
+}
+
+fn model(path: &Path, whole: bool, maps: bool) -> Result<Mesh, String> {
     let extension = path.extension().unwrap_or_default().to_ascii_lowercase();
     let mesh = match extension.to_str().unwrap_or_default() {
         "obj" if starts_binary(path) => Err("a compiled program file, not a model".into()),
-        "fbx" | "obj" => load_ufbx(path),
-        "gltf" | "glb" => load_gltf(path),
+        "fbx" | "obj" => load_ufbx(path, whole, maps),
+        "gltf" | "glb" => load_gltf(path, whole, maps),
         "stl" => load_stl(&read(path)?),
         "ply" => load_ply(&read(path)?),
         "dae" => super::dae::load(path),
@@ -104,12 +126,27 @@ impl Mesh {
             fit: Vec::new(),
             center: [0.0; 3],
             radius: 1.0,
+            cuts: Vec::new(),
+            worn: Vec::new(),
+            unit: None,
+            motion: None,
+            guest: None,
         }
     }
 
     pub(super) fn add_material(&mut self, material: Material) -> u32 {
         self.materials.push(material);
         self.materials.len() as u32 - 1
+    }
+
+    /// a material, with all its maps if it has more than a colour
+    fn add_worn(&mut self, material: Material, worn: Option<Surface>) -> u32 {
+        let at = self.add_material(material);
+        if let Some(worn) = worn {
+            self.worn.resize(at as usize + 1, None);
+            self.worn[at as usize] = Some(Arc::new(worn));
+        }
+        at
     }
 
     /// false once there is enough, and triangles with indices out of range are dropped
@@ -352,6 +389,11 @@ pub(super) fn normalize(v: [f32; 3]) -> [f32; 3] {
 // fbx and obj
 
 pub(super) fn ufbx_scene(path: &Path) -> Result<ufbx::SceneRoot, String> {
+    open_ufbx(path, false)
+}
+
+/// `whole` also reads what moves the model
+fn open_ufbx(path: &Path, whole: bool) -> Result<ufbx::SceneRoot, String> {
     let name = path.to_str().ok_or("the file name cannot be opened")?;
     let beside = |file: &str, _: &ufbx::OpenFileInfo| {
         let file = may_open(file, name).then(|| std::fs::File::open(file).ok())?;
@@ -361,12 +403,13 @@ pub(super) fn ufbx_scene(path: &Path) -> Result<ufbx::SceneRoot, String> {
         // the model was chosen by the user, only the files it names are checked
         open_main_file_with_default: true,
         open_file_cb: ufbx::OpenFileCb::Ref(&beside),
-        ignore_animation: true,
+        ignore_animation: !whole,
+        evaluate_skinning: whole,
         // for the .mtl beside an obj
         load_external_files: true,
         ignore_missing_external_files: true,
         obj_search_mtl_by_filename: true,
-        skip_skin_vertices: true,
+        skip_skin_vertices: !whole,
         // big files on a cold disk are slow in small pieces
         read_buffer_size: 1 << 20,
         target_axes: ufbx::CoordinateAxes::right_handed_y_up(),
@@ -378,13 +421,55 @@ pub(super) fn ufbx_scene(path: &Path) -> Result<ufbx::SceneRoot, String> {
     })
 }
 
-fn load_ufbx(path: &Path) -> Result<Mesh, String> {
-    let scene = ufbx_scene(path)?;
+type Ufbx3 = fn(ufbx::Vec3) -> [f32; 3];
+const VEC3: Ufbx3 = |v| [v.x as f32, v.y as f32, v.z as f32];
+
+/// in the world, one for each of the values the corners point at. a skin that
+/// was evaluated is there already
+pub(super) fn fbx_positions<'a>(
+    node: &'a ufbx::Node,
+    source: &'a ufbx::Mesh,
+) -> impl Iterator<Item = [f32; 3]> + 'a {
+    let to_world = source.skinned_is_local.then_some(&node.geometry_to_world);
+    source
+        .skinned_position
+        .values
+        .iter()
+        .map(move |&p| VEC3(to_world.map_or(p, |m| ufbx::transform_position(m, p))))
+}
+
+pub(super) fn fbx_normals<'a>(
+    node: &'a ufbx::Node,
+    source: &'a ufbx::Mesh,
+) -> impl Iterator<Item = [f32; 3]> + 'a {
+    let to_world = source
+        .skinned_is_local
+        .then(|| ufbx::matrix_for_normals(&node.geometry_to_world));
+    let values: &[ufbx::Vec3] = match source.skinned_normal.exists {
+        true => &source.skinned_normal.values,
+        false => &[],
+    };
+    values.iter().map(move |&n| {
+        let n = to_world.map_or(n, |m| ufbx::transform_direction(&m, n));
+        normalize(VEC3(n))
+    })
+}
+
+/// bit k is set when corners k and the next are not neighbours round a face of `count`
+fn cut_bits(corners: [usize; 3], count: usize) -> u8 {
+    (0..3).fold(0, |bits, k| {
+        let step = (corners[(k + 1) % 3] + count - corners[k]) % count;
+        bits | u8::from(step != 1 && step != count - 1) << k
+    })
+}
+
+fn load_ufbx(path: &Path, whole: bool, maps: bool) -> Result<Mesh, String> {
+    let scene = open_ufbx(path, whole)?;
     let mut mesh = Mesh::new();
     let mut textures = Textures::beside(path);
     let mut materials = HashMap::new();
-    let vec3 = |v: ufbx::Vec3| [v.x as f32, v.y as f32, v.z as f32];
     let mut corners = Vec::new();
+    let mut parts = Vec::new();
 
     'nodes: for node in &scene.nodes {
         let Some(source) = &node.mesh else { continue };
@@ -398,32 +483,23 @@ fn load_ufbx(path: &Path) -> Result<Mesh, String> {
                 *materials
                     .entry(material.element.element_id)
                     .or_insert_with(|| {
-                        let material = ufbx_material(material, &mut textures);
-                        mesh.add_material(material)
+                        let (material, worn) = ufbx_material(material, &mut textures, maps);
+                        mesh.add_worn(material, worn)
                     })
             })
             .collect();
 
-        let to_world = &node.geometry_to_world;
-        let for_normals = ufbx::matrix_for_normals(to_world);
         let first_position = mesh.positions.len() as u32;
         let first_normal = mesh.normals.len() as u32;
         let first_uv = mesh.uvs.len() as u32;
-        mesh.positions.extend(
-            source
-                .vertex_position
-                .values
-                .iter()
-                .map(|&p| vec3(ufbx::transform_position(to_world, p))),
-        );
-        if source.vertex_normal.exists {
-            mesh.normals.extend(
-                source
-                    .vertex_normal
-                    .values
-                    .iter()
-                    .map(|&n| normalize(vec3(ufbx::transform_direction(&for_normals, n)))),
-            );
+        mesh.positions.extend(fbx_positions(node, source));
+        mesh.normals.extend(fbx_normals(node, source));
+        if whole {
+            parts.push(motion::FbxPart {
+                node: node.element.typed_id as usize,
+                positions: first_position as usize..mesh.positions.len(),
+                normals: first_normal as usize..mesh.normals.len(),
+            });
         }
         if source.vertex_uv.exists {
             let values = source.vertex_uv.values.iter();
@@ -449,51 +525,54 @@ fn load_ufbx(path: &Path) -> Result<Mesh, String> {
                     })
                 };
                 let triangle = Triangle {
-                    positions: pick(true, &source.vertex_position.indices, first_position),
+                    positions: pick(true, &source.skinned_position.indices, first_position),
                     normals: pick(
-                        source.vertex_normal.exists,
-                        &source.vertex_normal.indices,
+                        source.skinned_normal.exists,
+                        &source.skinned_normal.indices,
                         first_normal,
                     ),
                     uvs: pick(source.vertex_uv.exists, &source.vertex_uv.indices, first_uv),
                     material: material.copied().unwrap_or(0),
                 };
-                if !mesh.push(triangle) {
+                let before = mesh.triangles.len();
+                let more = mesh.push(triangle);
+                if whole && mesh.triangles.len() > before {
+                    let at = |k: usize| corner[k].saturating_sub(face.index_begin) as usize;
+                    let around = face.num_indices as usize;
+                    mesh.cuts.push(cut_bits([at(0), at(1), at(2)], around));
+                }
+                if !more {
                     break 'nodes;
                 }
             }
         }
     }
+    let meters = scene.settings.unit_meters as f32;
+    let obj = path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("obj"));
+    mesh.unit = (!obj && meters > 0.0 && meters.is_finite()).then_some(meters);
+    if whole {
+        mesh.motion = Motion::fbx(scene, parts, &mesh);
+    }
     Ok(mesh)
 }
 
-fn ufbx_material(material: &ufbx::Material, textures: &mut Textures) -> Material {
+fn ufbx_material(
+    material: &ufbx::Material,
+    textures: &mut Textures,
+    maps: bool,
+) -> (Material, Option<Surface>) {
     let map = [&material.pbr.base_color, &material.fbx.diffuse_color]
         .into_iter()
         .find(|map| map.texture.is_some())
         .unwrap_or(&material.pbr.base_color);
-    let texture = map.texture.as_ref().and_then(|texture| {
-        // a layered texture holds its files one level down
-        let texture = match texture.file_textures.len() {
-            0 => &**texture,
-            _ => &texture.file_textures[0],
-        };
-        if !texture.content.is_empty()
-            && let Some(picture) = decode(&texture.content)
-        {
-            return Some(picture);
-        }
-        textures.find(&[
-            &texture.filename,
-            &texture.relative_filename,
-            &texture.absolute_filename,
-        ])
-    });
+    let texture = ufbx_texture(map, textures);
     let color = map.has_value.then(|| {
         let v = map.value_vec4;
         [v.x as f32, v.y as f32, v.z as f32]
     });
-    Material {
+    let material_read = Material {
         color: match texture {
             Some(_) => [1.0; 3],
             None => plain(color),
@@ -501,12 +580,101 @@ fn ufbx_material(material: &ufbx::Material, textures: &mut Textures) -> Material
         texture,
         cutout: false,
         surface: None,
+    };
+    let worn = maps
+        .then(|| ufbx_worn(&material.pbr, &material_read, textures))
+        .flatten();
+    (material_read, worn)
+}
+
+fn ufbx_texture(map: &ufbx::MaterialMap, textures: &mut Textures) -> Option<Arc<RgbaImage>> {
+    let texture = map.texture.as_ref()?;
+    // a layered texture holds its files one level down
+    let texture = match texture.file_textures.len() {
+        0 => &**texture,
+        _ => &texture.file_textures[0],
+    };
+    if !texture.content.is_empty()
+        && let Some(picture) = decode(&texture.content)
+    {
+        return Some(picture);
     }
+    textures.find(&[
+        &texture.filename,
+        &texture.relative_filename,
+        &texture.absolute_filename,
+    ])
+}
+
+/// all the maps of a material, or none when a colour says it all
+fn ufbx_worn(
+    pbr: &ufbx::MaterialPbrMaps,
+    material: &Material,
+    textures: &mut Textures,
+) -> Option<Surface> {
+    let rough = ufbx_texture(&pbr.roughness, textures);
+    let metal = ufbx_texture(&pbr.metalness, textures);
+    let normal = ufbx_texture(&pbr.normal_map, textures).filter(|map| holds_normals(map));
+    let ao = ufbx_texture(&pbr.ambient_occlusion, textures);
+    let glow = ufbx_texture(&pbr.emission_color, textures);
+    // a map takes the place of the number beside it
+    let number = |map: &ufbx::MaterialMap, textured: bool| {
+        (map.has_value && !textured).then(|| share(map.value_vec4.x as f32))
+    };
+    let rough_factor = number(&pbr.roughness, rough.is_some());
+    let metal_factor = number(&pbr.metalness, metal.is_some());
+    let strength = number(&pbr.emission_factor, false);
+    let light = match &glow {
+        Some(_) => strength.map(|v| [v; 3]),
+        None => pbr.emission_color.has_value.then(|| {
+            let v = pbr.emission_color.value_vec4;
+            [v.x, v.y, v.z].map(|c| share(c as f32) * strength.unwrap_or(1.0))
+        }),
+    };
+    let maps = [
+        (Role::Roughness, rough),
+        (Role::Metal, metal),
+        (Role::Normal, normal),
+        (Role::Occlusion, ao),
+        (Role::Emissive, glow),
+    ];
+    if maps.iter().all(|(_, map)| map.is_none())
+        && metal_factor.unwrap_or(0.0) == 0.0
+        && light.unwrap_or_default() == [0.0; 3]
+    {
+        return None;
+    }
+    let color = material.texture.clone().map(|map| (Role::Color, map));
+    let maps = maps
+        .into_iter()
+        .filter_map(|(role, map)| Some((role, map?)));
+    let mut worn = Surface::new(maps.chain(color));
+    worn.base = Some(material.color);
+    worn.rough = rough_factor;
+    worn.metal = metal_factor;
+    worn.glow = light;
+    Some(worn)
+}
+
+/// 0 to 1, nonsense as 0
+fn share(v: f32) -> f32 {
+    if v > 0.0 { v.min(1.0) } else { 0.0 }
+}
+
+/// obj files mostly name a height map as the bump map, which is grey where normals are blue
+fn holds_normals(map: &RgbaImage) -> bool {
+    let (mut red, mut blue, mut count) = (0, 0, 0);
+    for texel in map.pixels().step_by(31) {
+        red += u64::from(texel[0]);
+        blue += u64::from(texel[2]);
+        count += 1;
+    }
+    blue > red + 20 * count
 }
 
 // gltf and glb
 
-fn load_gltf(path: &Path) -> Result<Mesh, String> {
+fn load_gltf(path: &Path, whole: bool, maps: bool) -> Result<Mesh, String> {
     const BROKEN: &str = "not a readable glTF file";
     let file = std::fs::File::open(path).map_err(|_| "the file could not be read")?;
     let gltf::Gltf { document, mut blob } =
@@ -551,55 +719,124 @@ fn load_gltf(path: &Path) -> Result<Mesh, String> {
     }
 
     let mut mesh = Mesh::new();
+    mesh.unit = Some(1.0);
     let mut textures = Textures::beside(path);
+    // by image, as materials and their maps share them
+    let mut images = HashMap::new();
+    let mut picture = |texture: gltf::Texture| {
+        let image = texture.source();
+        images
+            .entry(image.index())
+            .or_insert_with(|| match image.source() {
+                gltf::image::Source::View { view, .. } => {
+                    let buffer = buffers.get(view.buffer().index())?;
+                    decode(buffer.get(view.offset()..view.offset() + view.length())?)
+                }
+                gltf::image::Source::Uri { uri, .. } if uri.starts_with("data:") => {
+                    decode(&fetch(uri)?)
+                }
+                gltf::image::Source::Uri { uri, .. } => textures.find(&[&percent_decode(uri)]),
+            })
+            .clone()
+    };
     let materials: Vec<u32> = document
         .materials()
         .map(|material| {
             let pbr = material.pbr_metallic_roughness();
             let factor = pbr.base_color_factor();
             let factor = [factor[0], factor[1], factor[2]];
-            let texture =
-                pbr.base_color_texture()
-                    .and_then(|info| match info.texture().source().source() {
-                        gltf::image::Source::View { view, .. } => {
-                            let buffer = buffers.get(view.buffer().index())?;
-                            decode(buffer.get(view.offset()..view.offset() + view.length())?)
-                        }
-                        gltf::image::Source::Uri { uri, .. } if uri.starts_with("data:") => {
-                            decode(&fetch(uri)?)
-                        }
-                        gltf::image::Source::Uri { uri, .. } => {
-                            textures.find(&[&percent_decode(uri)])
-                        }
+            let texture = pbr
+                .base_color_texture()
+                .and_then(|info| picture(info.texture()));
+            let cutout = material.alpha_mode() == gltf::material::AlphaMode::Mask;
+            let worn = maps
+                .then(|| {
+                    let maps = [
+                        (
+                            Role::Orm,
+                            pbr.metallic_roughness_texture()
+                                .and_then(|info| picture(info.texture())),
+                        ),
+                        (
+                            Role::Normal,
+                            material
+                                .normal_texture()
+                                .and_then(|info| picture(info.texture())),
+                        ),
+                        (
+                            Role::Occlusion,
+                            material
+                                .occlusion_texture()
+                                .and_then(|info| picture(info.texture())),
+                        ),
+                        (
+                            Role::Emissive,
+                            material
+                                .emissive_texture()
+                                .and_then(|info| picture(info.texture())),
+                        ),
+                    ];
+                    let metal = share(pbr.metallic_factor());
+                    let glow = material.emissive_factor().map(share);
+                    if maps.iter().all(|(_, map)| map.is_none()) && metal == 0.0 && glow == [0.0; 3]
+                    {
+                        return None;
+                    }
+                    let color = texture.clone().map(|map| (Role::Color, map));
+                    let maps = maps
+                        .into_iter()
+                        .filter_map(|(role, map)| Some((role, map?)));
+                    let mut worn = Surface::new(maps.chain(color));
+                    // an untextured white that nobody chose stays grey, a white metal stays white
+                    worn.base = Some(match texture.is_none() && metal == 0.0 {
+                        true => plain(Some(factor)),
+                        false => factor.map(share),
                     });
-            mesh.add_material(Material {
+                    worn.rough = Some(share(pbr.roughness_factor()));
+                    worn.metal = Some(metal);
+                    worn.glow = Some(glow);
+                    worn.cutout = cutout;
+                    worn.no_packed_ao = true;
+                    Some(worn)
+                })
+                .flatten();
+            let material = Material {
                 color: match texture {
                     Some(_) => factor,
                     None => plain(Some(factor)),
                 },
                 texture,
-                cutout: material.alpha_mode() == gltf::material::AlphaMode::Mask,
+                cutout,
                 surface: None,
-            })
+            };
+            mesh.add_worn(material, worn)
         })
         .collect();
 
-    let mut stack: Vec<(gltf::Node, Matrix)> = match document
+    // each node as often as it is placed, parents first, and what was drawn for it
+    let mut placed = Vec::new();
+    let mut drawn = Vec::new();
+    let mut stack: Vec<(gltf::Node, Matrix, Option<usize>)> = match document
         .default_scene()
         .or_else(|| document.scenes().next())
     {
-        Some(scene) => scene.nodes().map(|node| (node, IDENTITY)).collect(),
-        None => document.nodes().map(|node| (node, IDENTITY)).collect(),
+        Some(scene) => scene.nodes().map(|node| (node, IDENTITY, None)).collect(),
+        None => document
+            .nodes()
+            .map(|node| (node, IDENTITY, None))
+            .collect(),
     };
     // a broken file can make its nodes go round in a circle
     let mut visits = 100_000;
-    while let Some((node, parent)) = stack.pop() {
+    'nodes: while let Some((node, parent, above)) = stack.pop() {
         visits -= 1;
         if visits == 0 {
             break;
         }
         let world = multiply(&parent, &node.transform().matrix());
-        stack.extend(node.children().map(|child| (child, world)));
+        let here = Some(placed.len());
+        placed.push((node.index(), above));
+        stack.extend(node.children().map(|child| (child, world, here)));
         let Some(source) = node.mesh() else { continue };
         if is_collision(node.name().unwrap_or_default())
             || is_collision(source.name().unwrap_or_default())
@@ -607,7 +844,7 @@ fn load_gltf(path: &Path) -> Result<Mesh, String> {
             continue;
         }
         let for_normals = normal_matrix(&world);
-        for primitive in source.primitives() {
+        for (number, primitive) in source.primitives().enumerate() {
             use gltf::mesh::Mode;
             let reader = primitive.reader(|b| buffers.get(b.index()).map(Vec::as_slice));
             let Some(positions) = reader.read_positions() else {
@@ -623,6 +860,14 @@ fn load_gltf(path: &Path) -> Result<Mesh, String> {
                     .extend(normals.map(|n| normalize(point(&for_normals, n))));
             }
             let has_normals = mesh.normals.len() as u32 - first_normal == count;
+            if whole {
+                drawn.push(motion::GltfPart {
+                    placed: placed.len() - 1,
+                    primitive: number,
+                    positions: first as usize..mesh.positions.len(),
+                    normals: has_normals.then_some(first_normal as usize),
+                });
+            }
 
             let material = primitive.material();
             let set = material
@@ -672,10 +917,13 @@ fn load_gltf(path: &Path) -> Result<Mesh, String> {
                     material,
                 });
                 if !go_on {
-                    return Ok(mesh);
+                    break 'nodes;
                 }
             }
         }
+    }
+    if whole {
+        Motion::gltf(&document, &buffers, placed, drawn, &mut mesh);
     }
     Ok(mesh)
 }
@@ -944,6 +1192,7 @@ fn load_ply(data: &[u8]) -> Result<Mesh, String> {
                         // polygons become fans
                         for k in 2..list.len() {
                             let corner = [list[0], list[k - 1], list[k]].map(|i| i as u32);
+                            let before = mesh.triangles.len();
                             mesh.push(Triangle {
                                 positions: corner,
                                 normals: match mesh.normals.is_empty() {
@@ -956,6 +1205,9 @@ fn load_ply(data: &[u8]) -> Result<Mesh, String> {
                                 },
                                 material: 0,
                             });
+                            if mesh.triangles.len() > before {
+                                mesh.cuts.push(cut_bits([0, k - 1, k], list.len()));
+                            }
                         }
                     }
                     continue;
@@ -1207,5 +1459,45 @@ pub(super) mod tests {
             data.extend(chunk);
         }
         check("cube.glb", &data);
+    }
+
+    #[test]
+    fn only_the_live_preview_reads_all_maps_of_a_material() {
+        let folder = std::env::temp_dir().join(format!("yoink-{}-worn", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        RgbaImage::from_pixel(4, 4, image::Rgba([0, 64, 255, 255]))
+            .save(folder.join("orm.png"))
+            .unwrap();
+        let corners = [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let bin: Vec<u8> = corners
+            .iter()
+            .flatten()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        std::fs::write(folder.join("a.bin"), bin).unwrap();
+        let json = r#"{"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],
+            "nodes":[{"mesh":0}],
+            "meshes":[{"primitives":[{"attributes":{"POSITION":0},"material":0},
+                {"attributes":{"POSITION":0},"material":1}]}],
+            "materials":[{"pbrMetallicRoughness":{"roughnessFactor":0.5,
+                "metallicRoughnessTexture":{"index":0}}},
+                {"pbrMetallicRoughness":{"metallicFactor":0}}],
+            "textures":[{"source":0}],"images":[{"uri":"orm.png"}],
+            "buffers":[{"uri":"a.bin","byteLength":36}],
+            "bufferViews":[{"buffer":0,"byteLength":36}],
+            "accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3",
+                "min":[0,0,0],"max":[1,1,0]}]}"#;
+        let path = folder.join("a.gltf");
+        std::fs::write(&path, json).unwrap();
+        let (whole, small) = (load_whole(&path, true), load(&path));
+        std::fs::remove_dir_all(&folder).unwrap();
+        let (whole, small) = (whole.unwrap(), small.unwrap());
+        assert!(small.worn.is_empty());
+        // material 0 is the one for faces that have none, the plain one needs no maps
+        let worn: Vec<bool> = whole.worn.iter().map(Option::is_some).collect();
+        assert_eq!(worn, [false, true]);
+        let surface = whole.worn[1].as_ref().unwrap();
+        assert_eq!(surface.count(), 1);
+        assert_eq!((surface.rough, surface.metal), (Some(0.5), Some(1.0)));
     }
 }

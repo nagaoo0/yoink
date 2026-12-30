@@ -123,7 +123,7 @@ fn installed_apps_are_offered_and_remembered() {
     assert!(rt.find("to-maya").is_none() && rt.find("to-painter").is_some());
     rt.click("to-houdini");
     settle(&mut rt);
-    assert_eq!(worker.job(), Some(Job::App(App::Houdini, files(&rt))));
+    assert_eq!(worker.job(), Some(Job::App(App::Houdini, files(&rt), None)));
     assert_eq!(rt.state.settings.target, "Houdini");
     worker.answer(&mut rt, Done::Sent(Ok("1 file sent to Houdini".into())));
     assert!(rt.find_by_role("button", "Export 2 to Houdini").is_ok());
@@ -252,11 +252,13 @@ fn taken_names_are_asked_about_and_skip_is_first() {
         files: files.clone(),
         how,
         roots: vec![r"D:\Library".into()],
+        preset: None,
+        made: None,
     };
     let taken = |rt: &mut Runtime<State>| {
         rt.update(|s, _| s.copy_into(folder.clone(), files.clone(), None));
         assert_eq!(worker.job(), Some(job(None)));
-        let done = Done::Conflicts(folder.clone(), files.clone(), 3);
+        let done = Done::Conflicts(folder.clone(), files.clone(), 3, None);
         worker.answer(rt, done);
     };
     taken(&mut rt);
@@ -336,6 +338,7 @@ fn missing_files_are_left_out() {
     let lists = Lists {
         collections: vec![Collection {
             query: None,
+            shared: false,
             id: 1,
             name: "Some gone".into(),
             files: Arc::new([there, gone[0], gone[1]].map(String::from).into()),
@@ -379,9 +382,11 @@ fn copying_asks_before_replacing_and_refuses_the_library() {
             files: vec![file.clone()],
             how,
             roots: vec![library.clone()],
+            preset: None,
+            made: None,
         })
     };
-    assert!(matches!(copy(&out, None), Done::Conflicts(_, _, 1)));
+    assert!(matches!(copy(&out, None), Done::Conflicts(_, _, 1, None)));
     assert_eq!(std::fs::read_to_string(out.join("a.txt")).unwrap(), "old");
     assert!(matches!(
         copy(&out, Some(OnConflict::KeepBoth)),

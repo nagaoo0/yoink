@@ -5,6 +5,9 @@ use std::sync::Arc;
 use memchr::memmem::Finder;
 
 use crate::indexer::Tag;
+use crate::marks::{Label, Marks};
+use crate::origins::{OriginFilter, Records};
+use crate::stacks::Stacks;
 use crate::tagging::VocabEntry;
 use crate::unreal;
 
@@ -159,7 +162,7 @@ const SPELLINGS: &[(&str, &str)] = &[
 
 /// splits at separators, camelCase, acronym ends and letter/digit changes, lowercases,
 /// and pads with one space: "SM_WoodenCrate_01" -> " sm wooden crate 01 "
-fn tokens_of(text: &str) -> String {
+pub(crate) fn tokens_of(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 2);
     out.push(' ');
     let mut in_token = false;
@@ -203,7 +206,7 @@ fn tokens_of(text: &str) -> String {
     out
 }
 
-fn canonical_spelling(word: &str) -> &str {
+pub(crate) fn canonical_spelling(word: &str) -> &str {
     for &(us, uk) in SPELLINGS {
         if word == uk {
             return us;
@@ -817,6 +820,12 @@ pub struct Query {
     pub tags: Vec<Tag>,
     /// names of chosen tags, a file needs all of them
     pub tagged: Vec<String>,
+    /// a choice by licence or by where files were sent
+    #[serde(default)]
+    pub origin: Option<OriginFilter>,
+    /// what `origin` is looked up in
+    #[serde(skip)]
+    pub records: Arc<Records>,
     pub sort: Sort,
     /// lowercase extensions without the dot that are left out of results and counts
     #[serde(skip)]
@@ -827,6 +836,15 @@ pub struct Query {
     /// synonyms from the tag vocabulary and common alternate spellings
     #[serde(skip)]
     pub synonyms: Arc<Synonyms>,
+    /// stars and labels, to filter and sort by
+    #[serde(skip)]
+    pub marks: Arc<Marks>,
+    /// at least this many, 0 means all. saved searches from before have neither of these
+    #[serde(default)]
+    pub stars: u8,
+    /// a file needs one of these, empty means all
+    #[serde(default)]
+    pub labels: Vec<Label>,
 }
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -846,6 +864,8 @@ pub enum SortBy {
     Extension,
     Size,
     Modified,
+    /// by stars
+    Rating,
 }
 
 #[derive(Clone, Default)]
@@ -855,6 +875,7 @@ pub struct Hits {
     pub counts: HashMap<Kind, usize>,
     /// matches per extension, ignoring the extensions filter, sorted by name
     pub extensions: Vec<(String, usize)>,
+    pub stacks: Stacks,
 }
 
 /// one condition of a search: the text in the path, or a tag on the file
@@ -999,13 +1020,7 @@ impl Library {
             let mut marks = Vec::new();
             for entry in tags.iter().filter(|t| wanted(&t.name, &t.tokens)) {
                 marks.resize(files.len(), false);
-                let mut at = 0;
-                for path in entry.tag.files.iter() {
-                    at = seek(files, at, path);
-                    if files.get(at).is_some_and(|f| f.path == *path) {
-                        marks[at] = true;
-                    }
-                }
+                mark_paths(files, &mut marks, entry.tag.files.iter());
             }
             marks
         };
@@ -1094,6 +1109,24 @@ impl Library {
             });
         }
 
+        if q.stars > 0 || !q.labels.is_empty() {
+            let wanted = q.marks.iter().filter(|(_, m)| {
+                let labelled = m.label.is_some_and(|l| q.labels.contains(&l));
+                m.stars >= q.stars && (q.labels.is_empty() || labelled)
+            });
+            let mut marked = vec![false; files.len()];
+            mark_paths(files, &mut marked, wanted.map(|(path, _)| path));
+            words.push(Word {
+                primaries: vec![Primary {
+                    text: None,
+                    tagged: marked,
+                }],
+                synonyms: Vec::new(),
+                syn_tagged: Vec::new(),
+                fuzzy: None,
+            });
+        }
+
         let relevance = q.sort.by == SortBy::Relevance;
         let run = |active: &[bool], extras: &HashMap<usize, FuzzyExtra>| -> Hits {
             let mut first = Vec::new();
@@ -1101,6 +1134,7 @@ impl Library {
             // indexed by kind, much cheaper than a map lookup per file
             let mut counts = [(Kind::Other, 0); KINDS];
             let mut per_extension: HashMap<&str, usize> = HashMap::new();
+            let mut wanted = q.origin.as_ref().map(|o| q.records.matcher(o));
             for (i, file) in files.iter().enumerate() {
                 if !q.show_code && file.kind == Kind::Code {
                     continue;
@@ -1140,7 +1174,7 @@ impl Library {
                         word.matches_exact(file, i)
                     }
                 });
-                if !matches {
+                if !matches || wanted.as_mut().is_some_and(|fits| !fits(file)) {
                     continue;
                 }
                 // an unreal package is also an engine file
@@ -1185,6 +1219,9 @@ impl Library {
                 SortBy::Extension => first = sorted(&first, |f| f.extension()),
                 SortBy::Size => first = sorted(&first, |f| f.size),
                 SortBy::Modified => first = sorted(&first, |f| f.modified),
+                SortBy::Rating => {
+                    first = sorted(&first, |f| q.marks.get(&f.path).map_or(0, |m| m.stars))
+                }
             }
             if q.sort.descending {
                 first.reverse();
@@ -1198,6 +1235,7 @@ impl Library {
                 files: first,
                 counts: counts.into_iter().filter(|c| c.1 > 0).collect(),
                 extensions,
+                stacks: Stacks::default(),
             }
         };
 
@@ -1320,6 +1358,21 @@ fn seek(files: &[Arc<File>], at: usize, path: &str) -> usize {
     at + files[at..end].partition_point(|f| *f.path < *path)
 }
 
+// sets `found` for those of `files` that are among `paths`, both sorted by path
+fn mark_paths<'a>(
+    files: &[Arc<File>],
+    found: &mut [bool],
+    paths: impl Iterator<Item = &'a String>,
+) {
+    let mut at = 0;
+    for path in paths {
+        at = seek(files, at, path);
+        if files.get(at).is_some_and(|f| f.path == *path) {
+            found[at] = true;
+        }
+    }
+}
+
 /// by `key`, then names in natural order ignoring case, then paths
 fn sorted<'a, K: Ord>(files: &'a [Arc<File>], key: impl Fn(&'a File) -> K) -> Vec<Arc<File>> {
     // the start of the name sits next to the key, so most comparisons read no further
@@ -1402,7 +1455,7 @@ fn natural(a: &[u8], b: &[u8]) -> Ordering {
 }
 
 // a drive root keeps its backslash
-fn parent(path: &str) -> &str {
+pub(crate) fn parent(path: &str) -> &str {
     let Some(i) = path.rfind('\\') else {
         return path;
     };

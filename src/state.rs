@@ -7,7 +7,11 @@ use std::sync::{Arc, Mutex};
 use rune::{DragItem, Key, Latest, Mods, TextEdit, Tx, Waker};
 use rune_kit::{TreeModel, natural_cmp};
 use yoink::indexer::{self, Collection, Indexer, Lists, Update};
-use yoink::library::{File, Hits, Kind, Library, Query, Synonyms};
+use yoink::library::{File, Hits, Kind, Library, Query, SortBy, Synonyms};
+use yoink::marks::Label;
+use yoink::origins::OriginFilter;
+use yoink::packed;
+use yoink::stacks;
 use yoink::tagging::Tagging;
 use yoink::thumbs::Thumbs;
 
@@ -17,11 +21,13 @@ use crate::grid;
 use crate::intro::Intro;
 use crate::list::Views;
 use crate::looking::Looking;
+use crate::origin_view::OriginView;
 use crate::preview::{self, Previews};
 use crate::related::Related;
 use crate::selection::{Selection, index_of};
 use crate::settings::Settings;
 use crate::sources::{Sources, root_name};
+use crate::team_view::TeamView;
 use crate::theme::{self, Highlight};
 use crate::tray::Background;
 use crate::undo::{Target, Undo};
@@ -86,6 +92,7 @@ pub struct State {
     pub error: Option<String>,
     pub settings: Settings,
     pub intro: Intro,
+    pub tour: crate::tour::Tour,
     pub update: Updates,
     // none in a demo scene, which saves nothing
     pub(crate) data_dir: Option<PathBuf>,
@@ -109,16 +116,27 @@ pub struct State {
     typed: (String, f64),
     // names of the tags chosen as a filter
     pub tagged: Vec<String>,
+    /// the rating filter, at least this many stars, and the labels chosen
+    pub stars: u8,
+    pub labels: Vec<Label>,
+    /// which stars and labels any file has, for the chips
+    pub used: crate::marking::Used,
+    /// show only files with this licence state, or that were sent to one place
+    pub origin_filter: Option<OriginFilter>,
+    pub origin_view: OriginView,
     // sorting, dragging and the rest of the grid's own state
     pub browse: Browse,
     // the list view, the extension filter, the right click menu and the scroll bar
     pub views: Views,
     pub undo: Undo,
     pub sources: Sources,
+    pub team: TeamView,
     // places visited, and where in them we are
     pub history: Vec<Place>,
     pub at: usize,
     pub rename: Option<Rename>,
+    pub tabs: crate::tabs::Tabs,
+    pub commands: crate::commands::Commands,
     pub confirm_delete: Option<i64>,
     pub about: Option<crate::about::Page>,
     /// the Settings window, holding the settings as they are being edited
@@ -127,6 +145,10 @@ pub struct State {
     created: Option<String>,
     // set by a new query or place, not by a live update
     pub(crate) scroll_top: bool,
+    /// and where to scroll to once its hits land
+    pub scroll_at: f32,
+    // before the indexer: a move still tags its files while this is dropped
+    pub inbox: crate::inbox_view::Inbox,
     pub indexer: Option<Indexer>,
     pub thumbs: Option<Thumbs>,
     pub previews: Option<Previews>,
@@ -136,6 +158,9 @@ pub struct State {
     pub health: crate::health_view::Health,
     pub quick: crate::quick::Quick,
     pub materials: crate::material_view::Materials,
+    pub compare: Option<crate::compare::Compare>,
+    /// reads for the Compare window instead of this program, for tests
+    pub compare_exe: Option<PathBuf>,
     /// the queue row waiting for its second press, as it was at the first
     pub armed_delete: Option<crate::queued::Armed>,
     /// height of the preview at the top of the details panel, changed by dragging its edge
@@ -151,6 +176,8 @@ pub struct State {
     next_tree: Option<TreeModel<String>>,
     // wakes the window when a background check, like the AI connection test, has news
     pub(crate) waker: Option<Waker>,
+    /// why a drag did not start, for the next poll
+    drag_refused: Cell<Option<String>>,
 }
 
 impl Default for State {
@@ -173,6 +200,7 @@ impl Default for State {
             error: None,
             settings: Settings::default(),
             intro: Intro::default(),
+            tour: Default::default(),
             update: Updates::default(),
             data_dir: None,
             search: Latest::default(),
@@ -188,27 +216,39 @@ impl Default for State {
             cursor: None,
             typed: (String::new(), 0.0),
             tagged: Vec::new(),
+            stars: 0,
+            labels: Vec::new(),
+            used: Default::default(),
+            origin_filter: None,
+            origin_view: OriginView::default(),
             browse: Browse::default(),
             views: Views::default(),
             undo: Undo::default(),
             sources: Sources::default(),
+            team: TeamView::default(),
             history: vec![Place::All],
             at: 0,
             rename: None,
+            tabs: Default::default(),
+            commands: Default::default(),
             confirm_delete: None,
             about: None,
             tag_settings: None,
             created: None,
             scroll_top: false,
+            scroll_at: 0.0,
             indexer: None,
             thumbs: None,
             previews: None,
             background: Background::default(),
             queued_open: false,
+            inbox: Default::default(),
             duplicates: Default::default(),
             health: Default::default(),
             quick: Default::default(),
             materials: Default::default(),
+            compare: None,
+            compare_exe: None,
             armed_delete: None,
             preview_h: theme::PREVIEW_H,
             git: crate::git::Git::default(),
@@ -218,6 +258,7 @@ impl Default for State {
             updates: None,
             next_tree: None,
             waker: None,
+            drag_refused: Cell::default(),
         }
     }
 }
@@ -231,6 +272,7 @@ impl State {
         if !self.loaded {
             self.open(indexer::data_dir(), waker.clone());
             self.start_intro(waker);
+            self.tour.due = !self.settings.toured;
             update::clean_up();
         }
     }
@@ -242,12 +284,15 @@ impl State {
         yoink::scan::set_ignored(self.settings.ignored_folders.clone());
         yoink::thumbs::set_max_makers(self.settings.max_thumb_makers as usize);
         theme::set_highlight(self.settings.highlight);
+        packed::set_on(!self.settings.zips_off);
         self.browse.sort = saved_sort(&self.settings);
         self.data_dir = Some(data_dir.clone());
         self.looking.open(&data_dir);
+        self.team = TeamView::load(&data_dir);
         self.git.set_waker(waker.clone());
         self.duplicates.set_waker(waker.clone());
         self.health.set_waker(waker.clone());
+        self.inbox.set_waker(waker.clone());
         let (tx, rx) = mpsc::channel();
         self.updates = Some(rx);
         self.exporting.start(waker.clone());
@@ -272,6 +317,9 @@ impl State {
         }));
         if self.settings.agents_on {
             self.start_agent();
+        }
+        if self.settings.inbox_on {
+            self.watch_downloads();
         }
         self.update.installed = update::installed();
         self.auto_check();
@@ -348,14 +396,22 @@ impl State {
             if std::mem::take(&mut self.scroll_top) && !self.background.hidden() {
                 // instant only here: rune debug builds assert when a live update is painted this way
                 tx.instant();
-                tx.scroll_to("grid-scroll", 0.0, 0.0);
+                tx.scroll_to("grid-scroll", 0.0, self.scroll_at);
+                self.reveal_tab(tx);
             }
             changed = true;
         }
+        if let Some(e) = self.drag_refused.take() {
+            self.error = Some(e);
+            changed = true;
+        }
         changed |= self.related_poll(tx);
+        self.drop_stale_editor();
         changed |= self.poll_duplicates();
         changed |= self.poll_health();
+        changed |= self.poll_inbox();
         changed |= self.quick_poll();
+        changed |= self.poll_team();
         changed |= self.poll_ai_probe();
         changed |= self.poll_update(tx);
         if let Some(thumbs) = &self.thumbs {
@@ -368,7 +424,9 @@ impl State {
         if !self.background.hidden() {
             changed |= preview::poll(self, tx);
             changed |= self.materials.take_changed();
+            changed |= self.compare.as_mut().is_some_and(|c| c.poll());
             changed |= self.poll_intro(tx);
+            changed |= self.poll_tour();
         }
         self.update_tooltip();
         changed
@@ -404,6 +462,7 @@ impl State {
         free_later(std::mem::replace(&mut self.hits, files));
         self.counts = hits.counts;
         self.views.extensions.counts = hits.extensions;
+        self.show_stacks(hits.stacks);
     }
 
     pub fn apply(&mut self, update: Update) {
@@ -414,6 +473,8 @@ impl State {
             Update::Error(e) => {
                 self.error = Some(e);
                 self.created = None;
+                // an index that can't be opened looks like an empty library
+                self.tour.due &= self.loaded;
                 self.loaded = true;
             }
         }
@@ -441,13 +502,23 @@ impl State {
                 _ => {}
             }
         }
+        self.refresh_selection();
+        self.check_copies();
+        self.search();
+    }
+
+    pub(crate) fn refresh_selection(&mut self) {
         let members = match self.place {
             Place::Collection(id) => self.collection(id).map(|c| c.files.clone()),
             _ => None,
         };
         self.selection.refresh(&self.lib.files, members.as_deref());
-        self.check_copies();
-        self.search();
+    }
+
+    /// a tag that is gone cannot be unchosen in the sidebar
+    pub(crate) fn drop_gone_tags(&mut self) {
+        let names = &self.lists.tags;
+        self.tagged.retain(|t| names.iter().any(|n| &n.name == t));
     }
 
     fn set_lists(&mut self, lists: Arc<Lists>) {
@@ -456,13 +527,19 @@ impl State {
             pairs.collect::<Vec<(String, Arc<BTreeSet<String>>)>>()
         };
         let tags_changed = tags(&self.lists) != tags(&lists);
+        let marks_changed = !Arc::ptr_eq(&self.lists.marks, &lists.marks);
+        if marks_changed {
+            self.used = crate::marking::Used::of(&lists.marks);
+        }
+        let records_changed = !Arc::ptr_eq(&self.lists.records, &lists.records);
+        self.drop_gone_collections(&lists);
         self.lists = lists;
-        // a tag that is gone cannot be unchosen in the sidebar
-        let names = &self.lists.tags;
         let had_tag = !self.tagged.is_empty();
-        self.tagged.retain(|t| names.iter().any(|n| &n.name == t));
+        self.drop_gone_tags();
         let searched =
             tags_changed && !(self.query.text.is_empty() && !had_tag && self.tagged.is_empty());
+        let by_mark = self.stars > 0 || !self.labels.is_empty() || self.sort().by == SortBy::Rating;
+        let searched = searched || marks_changed && by_mark;
         if let Some(name) = &self.created
             && let Some(new) = self.lists.collections.iter().find(|c| &c.name == name)
         {
@@ -480,6 +557,7 @@ impl State {
         {
             self.rename = None;
         }
+        let searched = searched || records_changed && self.origin_filter.is_some();
         match self.place {
             Place::Collection(id) if self.collection(id).is_none() => self.set_place(Place::All),
             Place::Collection(_) => self.search(),
@@ -519,7 +597,14 @@ impl State {
             if !self.views.extensions.on.is_empty() {
                 q.extensions = self.views.extensions.on.clone();
             }
+            q.origin = self.origin_filter.clone().or(q.origin);
+            q.records = self.lists.records.clone();
             q.tags = self.lists.tags.clone();
+            q.marks = self.lists.marks.clone();
+            q.stars = q.stars.max(self.stars);
+            if !self.labels.is_empty() {
+                q.labels = self.labels.clone();
+            }
             q.hidden_extensions = self.settings.hidden_extensions.clone();
             q.hidden = self.git.hidden.clone();
             q.sort = self.sort();
@@ -540,19 +625,30 @@ impl State {
             show_code: self.show_code,
             tags: self.lists.tags.clone(),
             tagged: self.tagged.clone(),
+            origin: self.origin_filter.clone(),
+            records: self.lists.records.clone(),
             sort: self.sort(),
             extensions: self.views.extensions.on.clone(),
             hidden_extensions: self.settings.hidden_extensions.clone(),
             hidden: self.git.hidden.clone(),
             synonyms: self.synonyms.clone(),
+            marks: self.lists.marks.clone(),
+            stars: self.stars,
+            labels: self.labels.clone(),
         }
     }
 
     fn search(&self) {
         let ask = self.look_ask();
         let input = (self.lib.clone(), self.wanted());
-        self.search
-            .request(input, move |(lib, query)| ask.search(&lib, query));
+        let stacked = self.wants_stacks();
+        self.search.request(input, move |(lib, query)| {
+            let mut hits = ask.search(&lib, query)?;
+            if stacked {
+                stacks::stack(&mut hits, &lib);
+            }
+            Ok(hits)
+        });
     }
 
     /// keeps the thumbnail makers out of the way of scrolling and typing
@@ -568,6 +664,7 @@ impl State {
         }
         self.hold_thumbs();
         self.scroll_top = true;
+        self.scroll_at = 0.0;
         self.search();
     }
 
@@ -587,8 +684,11 @@ impl State {
     pub fn clear_chips(&mut self) {
         self.chips = [false; CHIPS.len()];
         self.tagged.clear();
+        self.stars = 0;
+        self.labels.clear();
         self.views.extensions.on.clear();
         self.git_filter = None;
+        self.origin_filter = None;
         self.drop_similar();
         self.query_changed();
     }
@@ -615,11 +715,14 @@ impl State {
             id,
             name: "Saved search".into(),
             files,
+            shared: false,
             query: Some(yoink::library::Query {
                 tags: Vec::new(),
                 only: None,
+                marks: Default::default(),
                 hidden_extensions: Vec::new(),
                 hidden: Default::default(),
+                records: Default::default(),
                 sort: Default::default(),
                 ..query
             }),
@@ -635,7 +738,10 @@ impl State {
     /// only these are ever read from disk while drawing: small, and in a repo git could check
     fn maybe_pointer(&self, file: &File) -> bool {
         let repo = |path| self.git.info(path).map(|(repo, _)| repo);
-        file.size <= 1024 && !file.missing && repo(&file.path).is_some_and(|r| r.status.is_ok())
+        file.size <= 1024
+            && !file.missing
+            && packed::zip_in(&self.lib.files, &file.path).is_none()
+            && repo(&file.path).is_some_and(|r| r.status.is_ok())
     }
 
     /// the real size of a file that git lfs has not downloaded yet
@@ -698,12 +804,17 @@ impl State {
             return;
         };
         self.at = place.0;
-        let gone = match &place.1 {
+        let gone = self.gone(&place.1);
+        self.show_place(if gone { Place::All } else { place.1 });
+    }
+
+    /// whether a place visited earlier is no longer there
+    pub(crate) fn gone(&self, place: &Place) -> bool {
+        match place {
             Place::All => false,
             Place::Folder(f) => !self.tree.contains(f),
             Place::Collection(id) => self.collection(*id).is_none(),
-        };
-        self.show_place(if gone { Place::All } else { place.1 });
+        }
     }
 
     pub fn up(&mut self) {
@@ -717,16 +828,22 @@ impl State {
         self.set_place(place);
     }
 
-    fn show_place(&mut self, place: Place) {
-        match &place {
+    /// opens the tree down to the place shown and selects it there
+    pub(crate) fn mark_in_tree(&mut self) {
+        match &self.place {
             Place::Folder(f) => {
                 self.tree.expand_to(f);
                 self.tree.select(f);
             }
             _ => self.tree.clear_selection(),
         }
-        if self.place != place {
-            self.place = place;
+    }
+
+    fn show_place(&mut self, place: Place) {
+        let changed = self.place != place;
+        self.place = place;
+        self.mark_in_tree();
+        if changed {
             self.selection.clear();
             self.cursor = None;
             self.adding = false;
@@ -798,7 +915,10 @@ impl State {
         index_of(&self.hits, self.browse.cursor_at, path)
     }
 
-    pub fn scroll_to(&self, path: &str, tx: &mut Tx) {
+    pub fn scroll_to(&mut self, path: &str, tx: &mut Tx) {
+        if index_of(&self.hits, self.browse.cursor_at, path).is_none() {
+            self.unhide(path);
+        }
         if let Some(at) = index_of(&self.hits, self.browse.cursor_at, path) {
             tx.scroll_into_view(grid::place(at));
         }
@@ -820,7 +940,7 @@ impl State {
 
     /// the selection goes first, then the search
     pub fn escape(&mut self) {
-        if self.confirm_delete.take().is_some() {
+        if self.confirm_delete.take().is_some() || self.cancel_licence() {
         } else if self.selection.is_empty() {
             if self.drop_similar() {
                 self.query_changed();
@@ -839,9 +959,60 @@ impl State {
         };
         if file.missing {
             self.error = Some("This file is missing, there is nothing to show.".into());
-        } else if let Err(e) = tx.reveal_path(&file.path) {
+        } else if let Err(e) = tx.reveal_path(packed::container(&file.path)) {
             self.error = Some(format!("Could not open Explorer: {e}"));
         }
+    }
+
+    /// a zip opens as a folder, anything else is shown in Explorer
+    pub fn open_file(&mut self, tx: &mut Tx) {
+        match self.selection.single() {
+            Some(file) if self.holds_files(&file.path) => {
+                let zip = file.path.clone();
+                self.set_place(Place::Folder(zip));
+            }
+            _ => self.reveal_selected(tx),
+        }
+    }
+
+    /// whether this is a zip with files listed below it
+    pub fn holds_files(&self, path: &str) -> bool {
+        packed::is_zip(path)
+            && self
+                .lib
+                .dirs
+                .binary_search_by(|d| d.as_str().cmp(path))
+                .is_ok()
+    }
+
+    /// what a drag to another program carries for these files. packed ones are unpacked
+    /// now, on the window's thread, so only if that is quick
+    pub fn drag_files(&self, paths: &[String]) -> Vec<PathBuf> {
+        let files: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
+        let listed = &self.lib.files;
+        let sizes: Vec<u64> = paths
+            .iter()
+            .filter(|p| packed::zip_in(listed, p).is_some())
+            .filter_map(|p| {
+                let at = listed.binary_search_by(|f| f.path.as_str().cmp(p));
+                at.ok().map(|i| listed[i].size)
+            })
+            .collect();
+        if sizes.is_empty() {
+            return files;
+        }
+        let kept = if sizes.len() > DRAG_FILES || sizes.iter().sum::<u64>() > DRAG_BYTES {
+            Err("Too much to drag out of a ZIP. Use Copy to folder instead.".into())
+        } else {
+            packed::keep(&files).map_err(|e| format!("Cannot drag out of the ZIP: {e}"))
+        };
+        kept.unwrap_or_else(|e| {
+            self.drag_refused.set(Some(e));
+            if let Some(wake) = &self.waker {
+                wake();
+            }
+            Vec::new()
+        })
     }
 
     /// dragging a selected tile takes the whole selection, any other tile only itself
@@ -849,16 +1020,16 @@ impl State {
         // the default item offers copy only; never add move, these are the user's originals.
         // our own collections take the drop too
         let item = DragItem::new().within_app();
-        if self.selection.contains(path) {
-            self.selection
-                .present_paths()
-                .into_iter()
-                .fold(item, DragItem::file)
+        let paths = if self.selection.contains(path) {
+            self.selection.present_paths()
         } else if self.hits.iter().any(|f| f.missing && f.path == path) {
-            item
+            Vec::new()
         } else {
-            item.file(path)
-        }
+            vec![path.to_owned()]
+        };
+        self.drag_files(&paths)
+            .into_iter()
+            .fold(item, DragItem::file)
     }
 
     pub fn add_folders(&mut self, paths: Vec<PathBuf>) {
@@ -948,12 +1119,16 @@ impl State {
     }
 }
 
+/// the most packed files a drag unpacks
+const DRAG_FILES: usize = 200;
+const DRAG_BYTES: u64 = 256 << 20;
+
 // seconds without a key after which typing starts a new name
 const TYPING_PAUSE: f64 = 1.0;
 
 // freeing a large list takes a while, also on the window's thread if that lets go of it last.
 // by the time this one does, the next frame has replaced what the window held
-fn free_later(old: impl Send + 'static) {
+pub(crate) fn free_later(old: impl Send + 'static) {
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_secs(1));
         drop(old);

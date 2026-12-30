@@ -8,7 +8,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use crate::links;
+use crate::{links, packed};
 
 const KEEP: Duration = Duration::from_secs(7 * 24 * 3600);
 
@@ -17,7 +17,7 @@ pub struct Stage {
     folder: PathBuf,
     /// per source its copy, under the same file name
     pub files: Vec<PathBuf>,
-    /// every copied file as (original, copy)
+    /// every copy that is still the same as its original, as (original, copy)
     entries: Vec<(PathBuf, PathBuf)>,
 }
 
@@ -29,7 +29,18 @@ impl Stage {
         let folder = root.join(format!("{:032x}", super::unique()));
         let mut files = Vec::new();
         let mut copies = Vec::new();
-        for (i, source) in sources.iter().enumerate() {
+        let mut entries = Vec::new();
+        // packed ones are unpacked first, and held until everything is copied
+        let real = sources
+            .iter()
+            .map(|source| {
+                packed::open_whole(source).map_err(|e| {
+                    format!("Cannot copy {} for the export: {e}", super::name_of(source))
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        for (i, real) in real.iter().enumerate() {
+            let source = real.path();
             let size = fs::metadata(source).map_or(0, |m| m.len());
             if let Some(real) = crate::lfs::stand_in(source, size) {
                 return Err(format!(
@@ -40,6 +51,10 @@ impl Stage {
             }
             let (main, mut more) = plan(source, &folder.join(i.to_string()));
             files.push(main);
+            entries.extend(
+                more.iter()
+                    .map(|(from, to)| (real.original(from), to.clone())),
+            );
             copies.append(&mut more);
         }
         let needed: u64 = copies
@@ -50,7 +65,7 @@ impl Stage {
         let stage = Stage {
             folder,
             files,
-            entries: copies.clone(),
+            entries,
         };
         let done = free_space(&stage.folder)
             .filter(|free| *free < needed)
@@ -81,6 +96,14 @@ impl Stage {
 
     pub fn entries(&self) -> &[(PathBuf, PathBuf)] {
         &self.entries
+    }
+
+    /// a copy was rewritten, maybe under a new name: it no longer stands for its original
+    pub fn changed(&mut self, copy: &Path, now: PathBuf) {
+        self.entries.retain(|(_, c)| c != copy);
+        if let Some(file) = self.files.iter_mut().find(|f| *f == copy) {
+            *file = now;
+        }
     }
 }
 
@@ -226,7 +249,7 @@ fn tidy(path: &Path) -> PathBuf {
     out
 }
 
-fn free_space(folder: &Path) -> Option<u64> {
+pub(crate) fn free_space(folder: &Path) -> Option<u64> {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetDiskFreeSpaceExW(

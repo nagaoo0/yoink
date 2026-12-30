@@ -8,8 +8,9 @@ use crate::format::grouped;
 use crate::state::{Place, State};
 use crate::widgets::{button, filled_button, handle, hline, icon_button};
 use crate::{
-    about, context, details, exporting, grid, intro, list, looking, material_view, preview,
-    sidebar, sources, tag_settings, theme, toolbar, tray, undo, update,
+    about, commands, compare, context, details, exporting, grid, intro, list, looking, marking,
+    material_view, origin_view, preview, sidebar, sources, stacking, tabs, tag_settings, team_view,
+    theme, toolbar, tour, tray, undo, update,
 };
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
@@ -58,54 +59,88 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .fill(theme::window())
         .on_key_preview(preview::on_tile_space)
         .on_drop_files(|s: &mut State, paths, _| s.drop_folders(paths))
+        .children(tabs::strip(s, cx))
         .child(toolbar::top_bar(s, &kit))
         .child(hline())
         .child(body)
         .child(hline())
         .child(status_bar(s));
     if let Some(c) = s.confirm_delete.and_then(|id| s.collection(id)) {
-        root = root.child(confirm_delete(&c.name));
+        root = root.child(confirm_delete(&c.name, c.shared));
     }
     root = root
         .children(sources::menu(s, &kit, &mut layer))
-        .children(sources::confirm(s));
-    root.children(layer)
+        .children(sources::confirm(s))
+        .children(team_view::dialog(s, &kit));
+    root.children(tour::overlay(s, cx))
+        .children(layer)
+        .children(origin_view::overlay(s))
         .children(preview::large(s))
         .children(crate::queued::overlay(s))
         .children(crate::duplicates_view::overlay(s, cx.env().scale))
         .children(crate::health_view::overlay(s, cx.env().scale))
+        .children(crate::inbox_view::overlay(s, cx.env().scale))
         .children(material_view::overlay(s))
+        .children(compare::overlay(s))
         .children(exporting::overlay(s))
         .children(tag_settings::overlay(s))
         .children(about::overlay(s))
+        .children(commands::overlay(s, &kit))
         .children(intro::overlay(s, cx))
 }
 
-fn dialog_open(s: &State) -> bool {
+pub(crate) fn dialog_open(s: &State) -> bool {
     s.views.menu.is_some()
         || s.confirm_delete.is_some()
         || s.sources.remove.is_some()
+        || s.team.dialog.is_some()
         || s.queued_open
         || s.duplicates.open
         || s.health.open
+        || s.inbox.open
         || s.materials.window.is_some()
+        || s.compare.is_some()
         || s.exporting.dialog.is_some()
+        || s.exporting.editing.is_some()
         || s.tag_settings.is_some()
         || s.about.is_some()
+        || s.commands.open
 }
 
 pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     match &ev.key {
         // the large preview has the keys to itself
         _ if preview::is_open(s) => return false,
+        // the command menu's own keys, which also close it
+        _ if ev.is_command('k') || ev.is_command('p') && ev.mods.shift => {
+            if s.commands.open {
+                s.close_commands();
+            } else if !dialog_open(s) {
+                s.open_commands();
+            }
+        }
         // and so does a menu or a dialog, whatever lies behind it
         _ if dialog_open(s) && ev.key != Key::Escape => return false,
         Key::Text(t) if t == " " => return preview::open_current(s, tx),
+        Key::Tab if ev.mods.ctrl => {
+            tx.instant();
+            s.step_tab(if ev.mods.shift { -1 } else { 1 });
+        }
+        _ if ev.is_command('t') && ev.mods.shift => {
+            tx.instant();
+            s.reopen_tab();
+        }
+        _ if ev.is_command('t') => s.new_tab(tx),
+        _ if ev.is_command('w') => {
+            tx.instant();
+            s.close_tab(s.tabs.active());
+        }
         _ if ev.is_command('f') => tx.focus("search", true),
         Key::Text(t) if t == "/" => tx.focus("search", true),
         _ if ev.is_command('a') => s.select_all(),
         _ if ev.is_command('i') => s.toggle_details(),
         _ if ev.is_command('e') => s.export_last(tx),
+        _ if marking::on_key(s, ev, tx) => {}
         // a text field has its own undo
         _ if ev.is_command('z') && !ev.mods.shift && !tx.text_focused() => s.take_back(),
         Key::Left
@@ -120,7 +155,7 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             s.arrow(&ev.key, ev.mods.shift, columns, tx);
         }
         Key::Escape => s.escape(),
-        Key::Enter if s.selection.single().is_some() => s.reveal_selected(tx),
+        Key::Enter if s.selection.single().is_some() => s.open_selected(tx),
         Key::Text(t) if !ev.mods.cmd && !ev.mods.alt => s.type_to(t, tx),
         _ => return false,
     }
@@ -128,7 +163,7 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 fn path_bar(s: &State, kit: &Kit, layer: &mut Vec<El>) -> El {
-    let nav = row()
+    let mut nav = row()
         .shrink_by(0.0)
         .child(
             icon_button("back", "Back", &CHEVRON_LEFT, 0.0).on_press(|s: &mut State| s.travel(-1)),
@@ -138,6 +173,10 @@ fn path_bar(s: &State, kit: &Kit, layer: &mut Vec<El>) -> El {
                 .on_press(|s: &mut State| s.travel(1)),
         )
         .child(icon_button("up", "Up", &CHEVRON_LEFT, FRAC_PI_2).on_press(State::up));
+    // with more tabs the strip has this button
+    if s.tabs.len() < 2 {
+        nav = nav.child(tabs::plus_button());
+    }
     let mut place = row()
         .w(0.0)
         .grow(1.0)
@@ -175,6 +214,7 @@ fn path_bar(s: &State, kit: &Kit, layer: &mut Vec<El>) -> El {
         .child(nav)
         .child(place)
         .child(code)
+        .child(stacking::switch(s))
         .child(list::switch(s))
         .child(toolbar::sort_menu(s, kit, layer));
     // rows have one size
@@ -182,6 +222,19 @@ fn path_bar(s: &State, kit: &Kit, layer: &mut Vec<El>) -> El {
         bar = bar.child(size);
     }
     bar
+}
+
+pub fn count(s: &State) -> String {
+    let hidden = s.hidden_files();
+    let n = s.hits.len() + hidden;
+    let mut count = format!("{} {}", grouped(n), if n == 1 { "file" } else { "files" });
+    if hidden > 0 {
+        count.push_str(&format!(", {} inside stacks", grouped(hidden)));
+    }
+    if !s.selection.is_empty() {
+        count.push_str(&format!(", {} selected", grouped(s.selection.len())));
+    }
+    count
 }
 
 fn status_bar(s: &State) -> El {
@@ -192,11 +245,6 @@ fn status_bar(s: &State) -> El {
             .min_w(0.0)
             .truncate_middle()
     };
-    let n = s.hits.len();
-    let mut count = format!("{} {}", grouped(n), if n == 1 { "file" } else { "files" });
-    if !s.selection.is_empty() {
-        count.push_str(&format!(", {} selected", grouped(s.selection.len())));
-    }
     let mut bar = row()
         .w_full()
         .h(theme::STATUS_H)
@@ -205,7 +253,7 @@ fn status_bar(s: &State) -> El {
         .gap(theme::GAP_WIDE)
         .center_y()
         .fill(theme::panel())
-        .child(line(count).key("count").color(theme::text_dim()))
+        .child(line(count(s)).key("count").color(theme::text_dim()))
         .children(exporting::result(s))
         .children(undo::notice(s))
         .children(tray::notice(s))
@@ -237,7 +285,12 @@ fn status_bar(s: &State) -> El {
     bar
 }
 
-fn confirm_delete(name: &str) -> El {
+fn confirm_delete(name: &str, shared: bool) -> El {
+    let note = if shared {
+        "It is deleted for everyone. Your files stay on disk."
+    } else {
+        "Only the collection goes. Your files stay on disk."
+    };
     let dialog = col()
         .key("dialog")
         .role("dialog")
@@ -257,7 +310,7 @@ fn confirm_delete(name: &str) -> El {
                 .truncate_middle(),
         )
         .child(
-            text("Only the collection goes. Your files stay on disk.")
+            text(note)
                 .w_full()
                 .wrap()
                 .font(theme::BODY)

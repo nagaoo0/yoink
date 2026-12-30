@@ -4,10 +4,14 @@ use std::sync::{Mutex, OnceLock};
 use std::thread;
 
 use image::RgbaImage;
+use serde::{Deserialize, Serialize};
 
-use super::mesh::{Mesh, NONE, Triangle, cross, dot, normalize};
+use super::mesh::{Material, Mesh, NONE, cross, dot, normalize};
+use super::sky::{Around, Sky, Spot};
 use super::surface;
 
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct View {
     /// degrees round the model, 0 is the front, positive moves towards its +x side
     pub yaw: f32,
@@ -21,10 +25,16 @@ pub struct View {
     pub samples: u32,
     /// size by the sphere around the model, so it does not change while orbiting
     pub steady: bool,
-    /// 0 textured, 1 clay, 2 uv checker, 3 wireframe
+    /// 0 textured, 1 clay, 2 uv checker, 3 the bare texture without light
     pub mode: u32,
-    /// a floor grid and the three axes under the model
+    /// the edges of the polygons on top
+    pub wire: bool,
+    /// a floor grid under the model, its x and z axes coloured
     pub grid: bool,
+    /// degrees the sky is turned round the model
+    pub spin: f32,
+    /// the sky behind the model too, not only its light
+    pub backdrop: bool,
 }
 
 impl Default for View {
@@ -37,7 +47,10 @@ impl Default for View {
             samples: 2,
             steady: false,
             mode: 0,
+            wire: false,
             grid: false,
+            spin: 0.0,
+            backdrop: false,
         }
     }
 }
@@ -102,11 +115,18 @@ impl Camera {
 }
 
 pub fn render(mesh: &Mesh, view: &View, width: u32, height: u32) -> RgbaImage {
-    render_on(mesh, view, width, height, 1)
+    render_on(mesh, view, None, width, height, 1)
 }
 
-/// the same picture, drawn in horizontal bands by up to `threads` threads
-pub fn render_on(mesh: &Mesh, view: &View, width: u32, height: u32, threads: usize) -> RgbaImage {
+/// the same picture, lit by `sky` if there is one, in horizontal bands by up to `threads` threads
+pub fn render_on(
+    mesh: &Mesh,
+    view: &View,
+    sky: Option<&Sky>,
+    width: u32,
+    height: u32,
+    threads: usize,
+) -> RgbaImage {
     if width == 0 || height == 0 {
         return RgbaImage::new(width, height);
     }
@@ -172,56 +192,6 @@ pub fn render_on(mesh: &Mesh, view: &View, width: u32, height: u32, threads: usi
         }
     });
 
-    if view.mode == 3 {
-        let mut out = vec![0u8; width as usize * height as usize * 4];
-        let (wi, hi) = (width as i32, height as i32);
-        for p in out.chunks_mut(4) {
-            p[3] = 255;
-        }
-        let mut line = |a: [f32; 2], b: [f32; 2], color: [u8; 4]| {
-            // walking there pixel by pixel would never end. nan fails the test too
-            if !a.iter().chain(&b).all(|v| v.abs() <= 100_000.0) {
-                return;
-            }
-            let (mut x0, mut y0) = (a[0].round() as i32, a[1].round() as i32);
-            let (x1, y1) = (b[0].round() as i32, b[1].round() as i32);
-            let dx = (x1 - x0).abs();
-            let sx = if x0 < x1 { 1 } else { -1 };
-            let dy = -(y1 - y0).abs();
-            let sy = if y0 < y1 { 1 } else { -1 };
-            let mut err = dx + dy;
-            loop {
-                if x0 >= 0 && y0 >= 0 && x0 < wi && y0 < hi {
-                    let at = ((y0 * wi + x0) * 4) as usize;
-                    out[at..at + 4].copy_from_slice(&color);
-                }
-                if x0 == x1 && y0 == y1 {
-                    break;
-                }
-                let e2 = 2 * err;
-                if e2 >= dy {
-                    err += dy;
-                    x0 += sx;
-                }
-                if e2 <= dx {
-                    err += dx;
-                    y0 += sy;
-                }
-            }
-        };
-        for triangle in &mesh.triangles {
-            let c = triangle.positions.map(|i| points[i as usize]);
-            if c.iter().all(|p| p[2] > 0.0) {
-                // the points are in the super-sampled space, the picture is not
-                let px = |p: [f32; 3]| [p[0] / samples as f32, p[1] / samples as f32];
-                for k in 0..3 {
-                    line(px(c[k]), px(c[(k + 1) % 3]), [230, 230, 230, 255]);
-                }
-            }
-        }
-        return RgbaImage::from_raw(width, height, out)
-            .unwrap_or_else(|| RgbaImage::new(width, height));
-    }
     // more bands than threads, as the model is rarely spread evenly
     let bands = if threads == 1 { 1 } else { threads * 4 };
     let rows = (height as usize).div_ceil(bands);
@@ -257,6 +227,29 @@ pub fn render_on(mesh: &Mesh, view: &View, width: u32, height: u32, threads: usi
         .map(|i| (to_srgb(i as f32 / 4095.0) * 255.0).round() as u8)
         .collect();
     let background = [to_linear(BACKGROUND); 3];
+    let around = sky.map(|sky| sky.around([camera.right, camera.up, camera.back], view.spin));
+    let pale: Vec<bool> = match view.wire {
+        true => mesh.materials.iter().map(|m| pale(m, view.mode)).collect(),
+        false => Vec::new(),
+    };
+    let frame = Frame {
+        mesh,
+        camera: &camera,
+        points: &points,
+        mode: view.mode,
+        wire: view.wire.then_some((samples as f32, pale.as_slice())),
+        around: around.as_ref(),
+    };
+    // a plain picture does not pay for the rest
+    let plain = frame.wire.is_none() && frame.around.is_none() && view.mode != 3;
+    // from a sample to the image plane and back again
+    let plane = Plane {
+        middle,
+        origin,
+        scale,
+    };
+    let behind = around.as_ref().filter(|_| view.backdrop && view.mode != 3);
+    let floor = (view.grid && view.mode != 3).then(|| Floor::under(mesh));
     let mut pixels = vec![255u8; width as usize * height as usize * 4];
     let queue = Mutex::new(pixels.chunks_mut(rows * width as usize * 4).enumerate());
     let work = || {
@@ -279,9 +272,18 @@ pub fn render_on(mesh: &Mesh, view: &View, width: u32, height: u32, threads: usi
             target.color.resize(size, background);
             for list in &lists {
                 for &i in &list[band] {
-                    let triangle = &mesh.triangles[i as usize];
-                    draw(mesh, &camera, &points, triangle, &mut target, view.mode);
+                    if plain {
+                        draw::<false>(&frame, i as usize, &mut target);
+                    } else {
+                        draw::<true>(&frame, i as usize, &mut target);
+                    }
                 }
+            }
+            if let Some(around) = behind {
+                backdrop(around, &plane, samples, &mut target);
+            }
+            if let Some(floor) = &floor {
+                floor.draw(&camera, &plane, samples as f32, &mut target);
             }
             resolve(&target, samples, &table, out);
         }
@@ -292,145 +294,178 @@ pub fn render_on(mesh: &Mesh, view: &View, width: u32, height: u32, threads: usi
         }
         work();
     });
-    let mut picture = RgbaImage::from_raw(width, height, pixels).unwrap();
-    if view.grid && view.mode != 3 {
-        draw_grid(mesh, &camera, view, &points, width, height, &mut picture);
-    }
-    picture
+    RgbaImage::from_raw(width, height, pixels).unwrap()
 }
 
-/// a floor grid under the model and a coloured axis from the origin
-fn draw_grid(
-    mesh: &Mesh,
-    camera: &Camera,
-    view: &View,
-    _points: &[[f32; 3]],
-    width: u32,
-    height: u32,
-    picture: &mut RgbaImage,
-) {
-    let (wi, hi) = (width as i32, height as i32);
-    let samples = view.samples.clamp(1, 4) as usize;
-    let (wide, high) = (width as usize * samples, height as usize * samples);
-    // the same fit as render_on uses, worked out from the model bounds
-    let mut low = [f32::MAX; 2];
-    let mut top = [f32::MIN; 2];
-    let corners: Vec<[f32; 3]> = {
-        let c = mesh.center;
-        let r = mesh.radius;
-        let mut out = Vec::new();
-        for &x in &[-r, r] {
-            for &y in &[-r, r] {
-                for &z in &[-r, r] {
-                    out.push([c[0] + x, c[1] + y, c[2] + z]);
+/// where a sample sits on the image plane at depth 1
+struct Plane {
+    middle: [f32; 2],
+    origin: [f32; 2],
+    scale: f32,
+}
+
+impl Plane {
+    fn at(&self, x: usize, y: usize) -> [f32; 2] {
+        [
+            self.middle[0] + (x as f32 + 0.5 - self.origin[0]) / self.scale,
+            self.middle[1] - (y as f32 + 0.5 - self.origin[1]) / self.scale,
+        ]
+    }
+}
+
+/// the sky where nothing was drawn, looked up once for all samples of a pixel
+fn backdrop(around: &Around, plane: &Plane, samples: usize, target: &mut Target) {
+    let wide = target.wide;
+    for row in (0..target.bottom - target.top).step_by(samples) {
+        for column in (0..wide).step_by(samples) {
+            let mut sky = None;
+            for i in 0..samples * samples {
+                let at = (row + i / samples) * wide + column + i % samples;
+                if target.depth[at] == 0.0 {
+                    target.color[at] = *sky.get_or_insert_with(|| {
+                        let [x, y] = plane.at(column, target.top + row);
+                        around.behind([x, y, -1.0])
+                    });
                 }
             }
-        }
-        out
-    };
-    let pts: Vec<[f32; 3]> = corners.iter().map(|&p| camera.project(p)).collect();
-    for p in &pts {
-        if p[2] > 0.0 {
-            for a in 0..2 {
-                low[a] = low[a].min(p[a]);
-                top[a] = top[a].max(p[a]);
-            }
-        }
-    }
-    let scale = (FILL * wide as f32 / (top[0] - low[0]).max(1e-6))
-        .min(FILL * high as f32 / (top[1] - low[1]).max(1e-6))
-        * view.zoom;
-    let middle = [(low[0] + top[0]) * 0.5, (low[1] + top[1]) * 0.5];
-    let origin = [
-        wide as f32 * (0.5 + view.pan[0]),
-        high as f32 * (0.5 + view.pan[1]),
-    ];
-    let project = |p: [f32; 3]| -> Option<[f32; 2]> {
-        let c = camera.project(p);
-        if c[2] <= 0.0 {
-            return None;
-        }
-        Some([
-            (origin[0] + (c[0] - middle[0]) * scale) / samples as f32,
-            (origin[1] - (c[1] - middle[1]) * scale) / samples as f32,
-        ])
-    };
-    let floor = mesh.center[1] - mesh.radius;
-    let reach = mesh.radius * 1.5;
-    let steps = 8;
-    let mut line = |a: [f32; 2], b: [f32; 2], color: [u8; 4]| {
-        let (mut x0, mut y0) = (a[0].round() as i32, a[1].round() as i32);
-        let (x1, y1) = (b[0].round() as i32, b[1].round() as i32);
-        let dx = (x1 - x0).abs();
-        let sx = if x0 < x1 { 1 } else { -1 };
-        let dy = -(y1 - y0).abs();
-        let sy = if y0 < y1 { 1 } else { -1 };
-        let mut err = dx + dy;
-        let mut guard = 0;
-        loop {
-            guard += 1;
-            if guard > 4000 {
-                break;
-            }
-            if x0 >= 0 && y0 >= 0 && x0 < wi && y0 < hi {
-                let p = picture.get_pixel_mut(x0 as u32, y0 as u32);
-                if p.0[3] == 0 {
-                    *p = image::Rgba(color);
-                }
-            }
-            if x0 == x1 && y0 == y1 {
-                break;
-            }
-            let e2 = 2 * err;
-            if e2 >= dy {
-                err += dy;
-                x0 += sx;
-            }
-            if e2 <= dx {
-                err += dx;
-                y0 += sy;
-            }
-        }
-    };
-    let grid_color = [64, 64, 64, 255];
-    for i in 0..=steps {
-        let t = -reach + 2.0 * reach * i as f32 / steps as f32;
-        for (a, b) in [
-            (
-                [mesh.center[0] + t, floor, mesh.center[2] - reach],
-                [mesh.center[0] + t, floor, mesh.center[2] + reach],
-            ),
-            (
-                [mesh.center[0] - reach, floor, mesh.center[2] + t],
-                [mesh.center[0] + reach, floor, mesh.center[2] + t],
-            ),
-        ] {
-            if let (Some(pa), Some(pb)) = (project(a), project(b)) {
-                line(pa, pb, grid_color);
-            }
-        }
-    }
-    // the three axes from the middle of the floor
-    let o = [mesh.center[0], floor, mesh.center[2]];
-    for (end, color) in [
-        (
-            [mesh.center[0] + reach * 0.5, floor, mesh.center[2]],
-            [220, 70, 70, 255],
-        ),
-        (
-            [mesh.center[0], floor + reach * 0.5, mesh.center[2]],
-            [90, 200, 90, 255],
-        ),
-        (
-            [mesh.center[0], floor, mesh.center[2] + reach * 0.5],
-            [80, 120, 240, 255],
-        ),
-    ] {
-        if let (Some(pa), Some(pb)) = (project(o), project(end)) {
-            line(pa, pb, color);
         }
     }
 }
+
+/// the grid under the model
+struct Floor {
+    height: f32,
+    /// x and z of the middle of the model, where the two axes cross
+    middle: [f32; 2],
+    /// between two lines
+    step: f32,
+    /// how far from the middle it is gone
+    reach: f32,
+}
+
+impl Floor {
+    fn under(mesh: &Mesh) -> Floor {
+        let lowest = mesh
+            .fit
+            .iter()
+            .map(|&i| mesh.positions[i as usize][1])
+            .fold(f32::MAX, f32::min);
+        // a metre when the file says how long that is, else a unit
+        let metre = mesh
+            .unit
+            .filter(|unit| unit.is_finite() && *unit > 0.0)
+            .map_or(1.0, |unit| 1.0 / unit);
+        // ten to the power that puts 4 to 40 lines across the model
+        let across = 2.0 * mesh.radius;
+        let step = metre * 10f32.powf((across / metre / 4.0).log10().floor());
+        Floor {
+            height: lowest,
+            middle: [mesh.center[0], mesh.center[2]],
+            step,
+            reach: 3.0 * mesh.radius,
+        }
+    }
+
+    fn draw(&self, camera: &Camera, plane: &Plane, samples: f32, target: &mut Target) {
+        let from: [f32; 3] =
+            std::array::from_fn(|a| camera.center[a] + camera.back[a] * camera.distance);
+        let drop = self.height - from[1];
+        // from below the floor is mostly seen through
+        let faint = if drop > 0.0 { 0.45 } else { 1.0 };
+        let wide = target.wide;
+        for row in target.top..target.bottom {
+            // the camera never rolls, so a row of samples meets the floor at one depth
+            let y = plane.at(0, row)[1];
+            let fall = camera.up[1] * y - camera.back[1];
+            let t = drop / fall;
+            if !(t > camera.distance * 0.05 && t.is_finite()) {
+                continue;
+            }
+            let near = 1.0 / t;
+            // right is level, so along a row the floor point is `base + x * t * right`
+            let base = [0, 2]
+                .map(|a| from[a] + t * (camera.up[a] * y - camera.back[a]) - self.middle[a / 2]);
+            let along = base[0] * camera.right[0] + base[1] * camera.right[2];
+            let room =
+                (self.reach * self.reach - base[0] * base[0] - base[1] * base[1]) + along * along;
+            if room <= 0.0 {
+                continue;
+            }
+            // only the columns within reach
+            let column_at = |out: f32| {
+                let x = (out - along) / t;
+                (plane.origin[0] + (x - plane.middle[0]) * plane.scale).clamp(0.0, wide as f32)
+            };
+            let columns = column_at(-room.sqrt()) as usize..column_at(room.sqrt()).ceil() as usize;
+            let start = (row - target.top) * wide;
+            // samples from the middle of a line to where it stops showing
+            let limit = (0.5 * samples + 0.5) * t / plane.scale;
+            for column in columns {
+                // what lies flat on the floor stays in front of it
+                if near <= target.depth[start + column] * 1.0001 {
+                    continue;
+                }
+                let x = plane.at(column, row)[0];
+                let out = [0, 2].map(|a| base[a / 2] + x * t * camera.right[a]);
+                let line = [0, 1].map(|k| (out[k] / self.step).round_ties_even());
+                let off = [0, 1].map(|k| (out[k] - line[k] * self.step).abs());
+                let ray: [f32; 3] = std::array::from_fn(|a| {
+                    camera.right[a] * x + camera.up[a] * y - camera.back[a]
+                });
+                // how far the floor moves from one sample to the next, in x and z
+                let moved = [0, 2].map(|a| {
+                    let across = camera.right[a];
+                    let down = camera.up[a] - ray[a] * camera.up[1] / fall;
+                    across * across + down * down
+                });
+                if off[0] * off[0] >= limit * limit * moved[0]
+                    && off[1] * off[1] >= limit * limit * moved[1]
+                {
+                    continue;
+                }
+                // for x and z: how much of a line covers the sample, and whether it is an axis
+                let lines = [0, 1].map(|k| {
+                    let moved = t * moved[k].sqrt() / plane.scale;
+                    let covers = (0.5 * samples + 0.5 - off[k] / moved).clamp(0.0, 1.0);
+                    // lines closer than a few pixels would only be a grey sheet
+                    let apart = self.step / moved / samples;
+                    let axis = line[k] == 0.0;
+                    let room = if axis {
+                        1.0
+                    } else {
+                        ((apart - 3.0) / 9.0).clamp(0.0, 1.0)
+                    };
+                    (covers * room, axis)
+                });
+                // full near the model, gone at the reach, and gone when seen edge on
+                let far = (out[0] * out[0] + out[1] * out[1]).sqrt();
+                let steep = fall.abs() / dot(ray, ray).sqrt();
+                let fade =
+                    faint * (2.0 - 2.0 * far / self.reach).clamp(0.0, 1.0) * (steep * 8.0).min(1.0);
+                let color = &mut target.color[start + column];
+                let mut blend = |line: [f32; 3], a: f32| {
+                    for c in 0..3 {
+                        color[c] += (line[c] - color[c]) * a;
+                    }
+                };
+                // lines along z show x, the one through the middle is the z axis
+                let [(along_z, z_axis), (along_x, x_axis)] = lines;
+                for (covers, axis, tint) in [(along_z, z_axis, AXIS_Z), (along_x, x_axis, AXIS_X)] {
+                    if axis {
+                        blend(tint, 0.9 * fade * covers);
+                    } else {
+                        blend(GRID, 0.6 * fade * covers);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// linear: a middle grey that shows on the well and on a bright sky
+const GRID: [f32; 3] = [0.22; 3];
+const AXIS_X: [f32; 3] = [0.72, 0.06, 0.06];
+const AXIS_Z: [f32; 3] = [0.08, 0.19, 0.87];
 
 /// averages the samples of a band into its rows of the picture
 fn resolve(target: &Target, samples: usize, table: &[u8], out: &mut [u8]) {
@@ -482,14 +517,26 @@ fn covered([a, b, c]: [[f32; 3]; 3], wide: usize, top: usize, bottom: usize) -> 
         .then(|| [first_x, last_x, first_y, last_y].map(|v| v as usize))
 }
 
-fn draw(
-    mesh: &Mesh,
-    camera: &Camera,
-    points: &[[f32; 3]],
-    triangle: &Triangle,
-    target: &mut Target,
+/// what all triangles of a picture are drawn with
+struct Frame<'a> {
+    mesh: &'a Mesh,
+    camera: &'a Camera,
+    points: &'a [[f32; 3]],
     mode: u32,
-) {
+    /// when the edges are drawn: samples to a pixel, and by material whether it is light
+    wire: Option<(f32, &'a [bool])>,
+    around: Option<&'a Around<'a>>,
+}
+
+fn draw<const MORE: bool>(frame: &Frame, index: usize, target: &mut Target) {
+    let &Frame {
+        mesh,
+        camera,
+        points,
+        mode,
+        ..
+    } = frame;
+    let triangle = &mesh.triangles[index];
     let [a, b, c] = triangle.positions.map(|i| points[i as usize]);
     let Some([first_x, last_x, first_y, last_y]) =
         covered([a, b, c], target.wide, target.top, target.bottom)
@@ -533,15 +580,30 @@ fn draw(
             .map_or([1.0; 3], |c| c.map(to_linear))
     });
     let flat = (!smooth).then(|| light(face, eye));
+    // the other maps of a material are only worth their cost under a sky
+    let worn = frame
+        .around
+        // they know nothing of vertex colours
+        .filter(|_| mesh.colors.is_empty())
+        .and_then(|_| mesh.worn.get(triangle.material as usize)?.as_ref());
     let surface = material
         .surface
         .as_ref()
+        .or(worn)
         .filter(|_| mode == 0 && triangle.uvs.iter().all(|&i| i != NONE))
         .map(|surface| {
             let edges = [edge(1), edge(2)].map(|e| camera.turn(e));
             let corners = world.map(|p| camera.place(p));
             (surface, surface::axes(edges, uvs), corners)
         });
+    let sky = frame
+        .around
+        .filter(|_| MORE && mode != 3)
+        .map(|around| (around, world.map(|p| camera.place(p))));
+    let wire = frame.wire.filter(|_| MORE).and_then(|(samples, pale)| {
+        let dark_lines = pale[triangle.material as usize];
+        Wire::of(mesh, index, [a, b, c], area.abs(), samples, dark_lines)
+    });
 
     let inverse = 1.0 / area;
     // barycentric weights and how they change one pixel to the right
@@ -584,9 +646,14 @@ fn draw(
                 let eye = normalize([-seen[0], -seen[1], camera.distance - seen[2]]);
                 let uv =
                     std::array::from_fn(|k| q[0] * uvs[0][k] + q[1] * uvs[1][k] + q[2] * uvs[2][k]);
-                if let Some(color) = surface.shade(uv, normalize(mix(&normals)), *axes, eye) {
+                if let Some(color) =
+                    surface.shade(uv, normalize(mix(&normals)), *axes, eye, frame.around)
+                {
                     target.depth[at] = near;
-                    target.color[at] = color;
+                    target.color[at] = match &wire {
+                        Some(wire) => wire.over(color, [u, v, s]),
+                        None => color,
+                    };
                 }
                 continue;
             }
@@ -619,11 +686,114 @@ fn draw(
                     albedo[k] *= tint[k];
                 }
             }
-            let (diffuse, shine) = flat.unwrap_or_else(|| light(normalize(mix(&normals)), eye));
+            let color = if MORE && mode == 3 {
+                albedo
+            } else if let Some((around, corners)) = &sky {
+                let seen = mix(corners);
+                let spot = Spot {
+                    base: albedo,
+                    rough: 0.6,
+                    metal: 0.0,
+                    ao: 1.0,
+                    normal: normalize(mix(&normals)),
+                };
+                around.light(
+                    &spot,
+                    normalize([-seen[0], -seen[1], camera.distance - seen[2]]),
+                )
+            } else {
+                let (diffuse, shine) = flat.unwrap_or_else(|| light(normalize(mix(&normals)), eye));
+                // a floor under the albedo keeps the shape of black parts readable
+                albedo.map(|k| (0.025 + 0.975 * k) * diffuse + shine)
+            };
             target.depth[at] = near;
-            // a floor under the albedo keeps the shape of black parts readable
-            target.color[at] = albedo.map(|k| (0.025 + 0.975 * k) * diffuse + shine);
+            target.color[at] = match &wire {
+                Some(wire) => wire.over(color, [u, v, s]),
+                None => color,
+            };
         }
+    }
+}
+
+/// whether a material is light enough for dark lines
+fn pale(material: &Material, mode: u32) -> bool {
+    // clay and the checker are
+    if mode == 1 || mode == 2 {
+        return true;
+    }
+    let luminance = |c: [f32; 3]| 0.21 * c[0] + 0.72 * c[1] + 0.07 * c[2];
+    let texture = material.texture.as_ref().map_or(1.0, |texture| {
+        let (w, h) = texture.dimensions();
+        let sum: f32 = (0..256)
+            .map(|i| {
+                let texel = texture.get_pixel(i % 16 * w / 16, i / 16 * h / 16).0;
+                luminance([0, 1, 2].map(|k| to_linear(texel[k])))
+            })
+            .sum();
+        sum / 256.0
+    });
+    luminance(material.color) * texture > 0.05
+}
+
+/// the edges of one triangle, drawn into its own samples, so what is hidden stays hidden
+struct Wire {
+    /// by weight, the samples from the opposite edge to a weight of 1. none for a cut
+    height: [Option<f32>; 3],
+    /// half the width of a line, in samples
+    half: f32,
+    /// linear grey of the line, and how much of it at full cover
+    ink: f32,
+    strength: f32,
+}
+
+impl Wire {
+    fn of(
+        mesh: &Mesh,
+        index: usize,
+        corners: [[f32; 3]; 3],
+        area: f32,
+        samples: f32,
+        dark_lines: bool,
+    ) -> Option<Wire> {
+        // where triangles are a few pixels small their edges would fill the model
+        let size = area.sqrt() / samples;
+        let strength = ((size - 1.5) / 7.5).clamp(0.0, 1.0);
+        if strength == 0.0 {
+            return None;
+        }
+        let cut = mesh.cuts.get(index).copied().unwrap_or(0);
+        // a weight belongs to the edge across from its corner
+        let height = [1, 2, 0].map(|from| {
+            let [p, q] = [corners[from], corners[(from + 1) % 3]];
+            let length = (q[0] - p[0]).hypot(q[1] - p[1]);
+            (cut & (1 << from) == 0).then(|| area / length)
+        });
+        // dark lines, and light ones where those would be lost
+        let (ink, most) = if dark_lines {
+            (0.004, 0.85)
+        } else {
+            (0.3, 0.7)
+        };
+        Some(Wire {
+            height,
+            half: 0.55 * samples,
+            ink,
+            strength: strength * most,
+        })
+    }
+
+    fn over(&self, color: [f32; 3], weights: [f32; 3]) -> [f32; 3] {
+        let mut off = f32::MAX;
+        for (height, weight) in self.height.iter().zip(weights) {
+            if let Some(height) = height {
+                off = off.min(weight * height);
+            }
+        }
+        let covers = (self.half + 0.5 - off).clamp(0.0, 1.0);
+        if covers == 0.0 {
+            return color;
+        }
+        color.map(|c| c + (self.ink - c) * covers * self.strength)
     }
 }
 
@@ -648,7 +818,7 @@ fn light(n: [f32; 3], eye: [f32; 3]) -> (f32, f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::thumbs::mesh::Material;
+    use crate::thumbs::mesh::Triangle;
 
     /// a bumpy ball with a cut out texture, so that bands cross every kind of pixel
     fn ball() -> Mesh {
@@ -693,12 +863,101 @@ mod tests {
         mesh
     }
 
+    /// a cube of 1, its faces cut in two
+    fn cube(cuts: bool) -> Mesh {
+        let mut mesh = Mesh::new();
+        for i in 0..8 {
+            mesh.positions
+                .push([0, 1, 2].map(|a| (i >> a & 1) as f32 - 0.5));
+        }
+        for [a, b, c, d] in [
+            [0, 2, 3, 1],
+            [4, 5, 7, 6],
+            [0, 1, 5, 4],
+            [2, 6, 7, 3],
+            [0, 4, 6, 2],
+            [1, 3, 7, 5],
+        ] {
+            for (corners, cut) in [([a, b, c], 4), ([a, c, d], 1)] {
+                mesh.push(Triangle {
+                    positions: corners,
+                    normals: [NONE; 3],
+                    uvs: [NONE; 3],
+                    material: 0,
+                });
+                if cuts {
+                    mesh.cuts.push(cut);
+                }
+            }
+        }
+        mesh.done().unwrap()
+    }
+
+    // a little off, so that no edge behind lies exactly under a diagonal in front
+    const FRONT: View = View {
+        yaw: 3.0,
+        pitch: 2.0,
+        zoom: 1.0,
+        pan: [0.0; 2],
+        samples: 2,
+        steady: false,
+        mode: 0,
+        wire: false,
+        grid: false,
+        spin: 0.0,
+        backdrop: false,
+    };
+
+    /// whether two pictures differ in the middle, well inside the front of the cube
+    fn inside_differs(a: &RgbaImage, b: &RgbaImage) -> bool {
+        (20..180).any(|y| (20..180).any(|x| a.get_pixel(x, y) != b.get_pixel(x, y)))
+    }
+
+    #[test]
+    fn a_wire_hides_the_lines_behind() {
+        // the back edges and the cut diagonals would all cross the middle
+        let mesh = cube(true);
+        let wired = View {
+            wire: true,
+            ..FRONT
+        };
+        let (plain, drawn) = (
+            render(&mesh, &FRONT, 200, 200),
+            render(&mesh, &wired, 200, 200),
+        );
+        assert!(!inside_differs(&plain, &drawn));
+        assert_ne!(plain.as_raw(), drawn.as_raw());
+        // a diagonal that is not a cut is drawn
+        let drawn = render(&cube(false), &wired, 200, 200);
+        assert!(inside_differs(&plain, &drawn));
+    }
+
+    #[test]
+    fn the_grid_shows_under_the_model_and_not_through_it() {
+        let mesh = cube(true);
+        let view = View {
+            pitch: 30.0,
+            zoom: 0.6,
+            ..FRONT
+        };
+        let plain = render(&mesh, &view, 200, 200);
+        let grid = render(&mesh, &View { grid: true, ..view }, 200, 200);
+        let changed = |top: u32, bottom: u32, left: u32, right: u32| {
+            (top..bottom)
+                .flat_map(|y| (left..right).map(move |x| (x, y)))
+                .filter(|&(x, y)| plain.get_pixel(x, y) != grid.get_pixel(x, y))
+                .count()
+        };
+        assert!(changed(150, 200, 0, 200) > 500);
+        assert_eq!(changed(80, 120, 80, 120), 0);
+    }
+
     #[test]
     fn a_far_off_point_does_not_stall_the_wireframe() {
         let mut mesh = ball();
         mesh.positions[0] = [1e12, 0.0, 0.0];
         let view = View {
-            mode: 3,
+            wire: true,
             yaw: 0.0,
             pitch: 0.0,
             steady: true,
@@ -715,11 +974,13 @@ mod tests {
                 samples,
                 zoom: 1.7,
                 pan: [0.1, -0.05],
+                wire: true,
+                grid: true,
                 ..View::default()
             };
             let one = render(&mesh, &view, width, height);
             for threads in [2, 3, 8] {
-                let many = render_on(&mesh, &view, width, height, threads);
+                let many = render_on(&mesh, &view, None, width, height, threads);
                 assert_eq!(
                     one.as_raw(),
                     many.as_raw(),

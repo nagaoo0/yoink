@@ -26,6 +26,7 @@ pub fn set_ignored(names: Vec<String>) {
 pub fn skipped(name: &str) -> bool {
     name == "__MACOSX"
         || name.eq_ignore_ascii_case(".git")
+        || name.eq_ignore_ascii_case(crate::team::DIR)
         || name.starts_with("._")
         || name.eq_ignore_ascii_case("$RECYCLE.BIN")
         || name.eq_ignore_ascii_case("System Volume Information")

@@ -17,6 +17,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 
 use crate::library::{File, Library, prefix};
 use crate::links;
+use crate::packed;
 use crate::repo;
 use crate::unreal::{self, is_package};
 
@@ -436,7 +437,7 @@ pub(crate) fn nearby<'a>(library: &'a Library, items: &[&str]) -> Vec<&'a Arc<Fi
     let mut found: Vec<(u8, &Arc<File>)> = library
         .files
         .iter()
-        .filter(|f| model_ext(&f.path))
+        .filter(|f| model_ext(&f.path) && packed::zip_in(&library.files, &f.path).is_none())
         .filter_map(|f| {
             let lower = f.path.to_lowercase();
             let mut rank = None;
@@ -620,6 +621,7 @@ fn finish(
     let mut moved = library
         .files
         .iter()
+        .filter(|f| packed::zip_in(&library.files, &f.path).is_none())
         .filter_map(|f| Some((PathBuf::from(&f.path), PathBuf::from(map.get(&f.path)?))));
     // enough to tell whether git lfs rules get lost
     let some: Vec<repo::Move> = moved.by_ref().take(200).collect();
@@ -847,6 +849,8 @@ pub fn folder_total(library: &Library, folder: &str) -> (usize, u64, i64) {
     library.files[start..]
         .iter()
         .take_while(|f| f.path.starts_with(&below))
+        // what is packed takes no room of its own
+        .filter(|f| packed::zip_in(&library.files, &f.path).is_none())
         .fold((0, 0, 0), |(count, size, newest), f| {
             (count + 1, size + f.size, newest.max(f.modified))
         })
@@ -864,14 +868,16 @@ pub fn rename(from: &str, to: &str) -> Result<(), String> {
     if let Some(parent) = Path::new(to).parent() {
         fs::create_dir_all(parent).map_err(|e| format!("cannot make {}: {e}", parent.display()))?;
     }
+    rename_raw(from, to).map_err(|e| format!("cannot move {from} to {to}: {e}"))
+}
+
+/// the same with the error of windows, and no folders made
+pub(crate) fn rename_raw(from: &str, to: &str) -> std::io::Result<()> {
     let (from_w, to_w) = (wide(from), wide(to));
     // SAFETY: both are terminated wide strings that live for the call
     let ok = unsafe { MoveFileExW(from_w.as_ptr(), to_w.as_ptr(), MOVEFILE_WRITE_THROUGH) };
     if ok == 0 {
-        Err(format!(
-            "cannot move {from} to {to}: {}",
-            std::io::Error::last_os_error()
-        ))
+        Err(std::io::Error::last_os_error())
     } else {
         Ok(())
     }

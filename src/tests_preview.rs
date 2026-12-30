@@ -9,6 +9,7 @@ use rune::{Env, Key, KeyEvent, Mods, Runtime, WheelEvent};
 use yoink::indexer::Update;
 use yoink::library::{File, Library};
 use yoink::player;
+use yoink::viewer;
 
 use crate::preview::Previews;
 use crate::state::State;
@@ -97,7 +98,7 @@ fn wav(seconds: u32) -> Vec<u8> {
 }
 
 // a folder of small made up files, gone with the process's temp files
-fn files() -> &'static PathBuf {
+pub(crate) fn files() -> &'static PathBuf {
     // written once: the tests run side by side
     static FILES: OnceLock<PathBuf> = OnceLock::new();
     FILES.get_or_init(write_files)
@@ -117,7 +118,7 @@ fn write_files() -> PathBuf {
 }
 
 // sounds next to each other, the middle one short
-fn sounds() -> &'static PathBuf {
+pub(crate) fn sounds() -> &'static PathBuf {
     static SOUNDS: OnceLock<PathBuf> = OnceLock::new();
     SOUNDS.get_or_init(|| {
         let dir = std::env::temp_dir().join(format!("yoink-sounds-{}", std::process::id()));
@@ -405,5 +406,110 @@ fn the_details_know_the_size_of_a_picture_and_the_triangles_of_a_model() {
         let s = &app.rt.state;
         let path = &s.selection.single().unwrap().path;
         s.previews.as_ref().unwrap().triangles(path) == Some(1)
+    });
+}
+
+// a model and a sky that cannot be read
+fn lit() -> &'static PathBuf {
+    static LIT: OnceLock<PathBuf> = OnceLock::new();
+    LIT.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!("yoink-lit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let obj = "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n";
+        std::fs::write(dir.join("c.obj"), obj).unwrap();
+        std::fs::write(dir.join("broken.hdr"), "not a picture").unwrap();
+        dir
+    })
+}
+
+fn large_model(app: &mut App) {
+    app.click("c.obj");
+    app.space();
+    app.until("the model", |app| app.rt.presented("view-stats").is_some());
+}
+
+#[test]
+fn checker_is_a_mode_and_wireframe_goes_on_top_of_any() {
+    let mut app = app_in(lit(), &["c.obj"]);
+    large_model(&mut app);
+    let tools = |app: &App| {
+        let tools = &app.rt.state.previews.as_ref().unwrap().tools;
+        (tools.mode, tools.wire, tools.real)
+    };
+    app.click("Checker");
+    app.click("Wireframe");
+    assert_eq!(tools(&app), (2, true, false));
+    app.click("Clay");
+    assert_eq!(tools(&app), (1, true, false));
+    app.click("Wireframe");
+    assert_eq!(tools(&app), (1, false, false));
+    // a model without uvs or clips has no sheet and no bar
+    assert!(app.rt.presented("view-uvs").is_none());
+    assert!(app.rt.presented("anim-track").is_none());
+    assert!(app.rt.presented("real-size").is_none());
+    app.click("Real size");
+    assert!(app.rt.presented("real-size").is_some());
+    // the file says nothing about its unit, so metres, until it is chosen
+    app.click("Unit: m (guess)");
+    app.click("Unit: in");
+    app.click("Unit: mm");
+}
+
+#[test]
+fn the_light_panel_opens_and_escape_closes_only_it() {
+    let mut app = app_in(lit(), &["broken.hdr", "c.obj"]);
+    large_model(&mut app);
+    app.click("Light");
+    app.until("the list", |app| {
+        app.rt.presented("light-studio").is_some() && app.rt.presented("light-behind").is_none()
+    });
+    let sky = lit().join("broken.hdr").to_string_lossy().into_owned();
+    app.until("the sky", |app| {
+        app.rt.presented(&format!("light-{sky}")).is_some()
+    });
+    app.click("broken.hdr");
+    app.until("the reason", |app| {
+        app.rt.presented("light-failed").is_some()
+    });
+    // the light stays studio, and the model stays up
+    assert!(app.rt.presented("light-turn").is_none());
+    assert!(app.rt.state.previews.as_ref().unwrap().live_view().1);
+    assert_eq!(app.rt.state.settings.light.as_deref(), Some(sky.as_str()));
+    app.rt.update(|_, tx| tx.focus("light-find", true));
+    app.run(0.05);
+    app.press(Key::Text("z".into()));
+    app.space();
+    app.press(Key::Right);
+    assert!(app.large(), "the field keeps its keys");
+    assert_eq!(app.selected(), "c.obj");
+    app.press(Key::Escape);
+    assert!(app.large());
+    assert!(app.rt.presented("light-panel").is_none());
+    app.press(Key::Escape);
+    assert!(!app.large());
+}
+
+#[test]
+fn the_light_is_saved_and_used_again_in_the_details() {
+    let data = lit().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let sky = lit().join("broken.hdr").to_string_lossy().into_owned();
+    let settings = crate::settings::Settings {
+        light: Some(sky),
+        light_turn: 90.0,
+        light_behind: true,
+        ..Default::default()
+    };
+    settings.save(&data).unwrap();
+    let back = crate::settings::Settings::load(&data);
+    assert!(back.light == settings.light && back.light_turn == 90.0 && back.light_behind);
+
+    let mut app = app_in(lit(), &["c.obj"]);
+    app.rt.state.settings = back;
+    app.click("c.obj");
+    // the viewer got it without anyone asking
+    app.until("the sky", |app| {
+        let previews = app.rt.state.previews.as_ref().unwrap();
+        matches!(previews.viewer.status().light, viewer::Light::Failed(_))
     });
 }

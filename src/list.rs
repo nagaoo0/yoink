@@ -10,11 +10,12 @@ use yoink::library::{File, SortBy};
 use crate::context::ContextMenu;
 use crate::extensions::Extensions;
 use crate::format::{date_label, size_label};
+use crate::marking;
 use crate::scrollbar::MainBar;
 use crate::selection::index_of;
 use crate::state::{State, parent_folder};
 use crate::widgets::{button, hline, thumbnail};
-use crate::{grid, scrollbar, theme};
+use crate::{grid, scrollbar, stacking, theme};
 
 /// what the views of the files add to the state
 #[derive(Default)]
@@ -48,7 +49,7 @@ const fn column(
 }
 
 // after the thumbnail
-const COLUMNS: [Column; 6] = [
+const COLUMNS: [Column; 7] = [
     column("Name", Some(SortBy::Name), None, 0.0),
     column(
         "Type",
@@ -63,6 +64,12 @@ const COLUMNS: [Column; 6] = [
         0.0,
     ),
     column("Size", Some(SortBy::Size), Some(theme::COLUMN_SIZE_W), 0.0),
+    column(
+        "Rating",
+        Some(SortBy::Rating),
+        Some(theme::COLUMN_RATING_W),
+        theme::LIST_MODIFIED_FROM,
+    ),
     column(
         "Modified",
         Some(SortBy::Modified),
@@ -222,6 +229,8 @@ fn item(s: &State, i: usize, scale: f32) -> El {
         .radius(theme::RADIUS)
         .fill(if on {
             theme::selected()
+        } else if s.in_open_stack(file) {
+            theme::panel()
         } else {
             Color::TRANSPARENT
         })
@@ -230,7 +239,13 @@ fn item(s: &State, i: usize, scale: f32) -> El {
         } else {
             theme::panel()
         })
-        .child(small_thumbnail(s, file, theme::LIST_THUMB, scale));
+        .child(crate::hover::over(
+            s,
+            file,
+            small_thumbnail(s, file, theme::LIST_THUMB, scale),
+            theme::LIST_THUMB * scale,
+            scale,
+        ));
     if on {
         line = line.child(
             el().pin(Some(0.0), Some(0.0), None, Some(0.0))
@@ -256,6 +271,10 @@ fn item(s: &State, i: usize, scale: f32) -> El {
                 continue;
             }
             "Size" => words(size_label(file.size), dim),
+            "Rating" => match s.lists.marks.get(&file.path) {
+                Some(mark) => marking::shown(*mark),
+                None => words(String::new(), dim),
+            },
             "Modified" if file.missing => words(String::new(), dim),
             "Modified" => words(date_label(file.modified), dim),
             _ => {
@@ -263,7 +282,8 @@ fn item(s: &State, i: usize, scale: f32) -> El {
                 words(folder.clone(), dim).help_when_truncated(folder)
             }
         };
-        line = line.child(cell(column).child(content));
+        let badge = (column.title == "Name").then(|| stacking::badge(s, file));
+        line = line.child(cell(column).child(content).children(badge.flatten()));
     }
     grid::file_item(s, line, file, scale)
 }

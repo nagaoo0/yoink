@@ -12,6 +12,7 @@ use rune::{
     Waker, col, el, row, text,
 };
 use yoink::library::File;
+use yoink::packed;
 
 use crate::preview::{Media, Previews, SEEK_STEP, along_bottom, open, pill, stage, thumb, time};
 use crate::state::State;
@@ -47,14 +48,17 @@ struct Scrub {
 struct Source {
     path: PathBuf,
     ext: String,
-    file: OnceLock<Option<fs::File>>,
+    // the handle first: it has to close before the copy of a packed clip is removed
+    file: OnceLock<Option<(fs::File, packed::Real)>>,
 }
 
 impl Source {
     fn file(&self) -> Option<&fs::File> {
-        self.file
-            .get_or_init(|| fs::File::open(&self.path).ok())
-            .as_ref()
+        let open = || {
+            let real = packed::open(&self.path).ok()?;
+            Some((fs::File::open(real.path()).ok()?, real))
+        };
+        self.file.get_or_init(open).as_ref().map(|(file, _)| file)
     }
 }
 
@@ -102,6 +106,49 @@ impl Clip {
 
     pub fn pause(&self) {
         self.player.pause();
+    }
+
+    pub fn mute(&self) {
+        self.player.set_muted(true);
+    }
+
+    pub fn is_playing(&self) -> bool {
+        self.player.is_playing()
+    }
+
+    #[cfg(test)]
+    pub fn player(&self) -> Player {
+        self.player.clone()
+    }
+
+    /// the element the pictures are drawn in
+    pub fn screen(&self) -> El {
+        el().key("screen")
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .video(&self.player, SurfaceFit::Fit)
+    }
+
+    /// whether there is a picture to show in place of the thumbnail
+    pub fn pictured(&self) -> bool {
+        self.touched && self.player.presented_time().is_some()
+    }
+
+    /// how far along the play head is, 0 to 1, once the length is known
+    pub fn played(&self) -> Option<f32> {
+        let length = self.player.duration().filter(|length| *length > 0.0)?;
+        Some((self.at() / length).clamp(0.0, 1.0) as f32)
+    }
+
+    /// scrubs to where the pointer is, without being let go
+    pub fn follow(&mut self, fraction: f32) {
+        let Some(length) = self.player.duration() else {
+            return;
+        };
+        let to = f64::from(fraction.clamp(0.0, 1.0)) * length;
+        if self.scrub.is_none_or(|scrub| scrub.to != to) {
+            self.touched = true;
+            self.drag(Phase::Move, fraction);
+        }
     }
 
     /// where the play head is shown, seconds
@@ -291,8 +338,58 @@ impl Previews {
     }
 }
 
+/// a scrub bar with its play head. the caller adds what dragging and the keys do
+pub(crate) fn track(key: &str, length: f64, at: f64) -> El {
+    let played = if length > 0.0 {
+        (at / length).clamp(0.0, 1.0) as f32
+    } else {
+        0.0
+    };
+    let line = (theme::SCRUB_H - theme::TRACK_H) / 2.0;
+    let mut bar = col()
+        .key(key.to_owned())
+        .role("slider")
+        .label("Position")
+        .a11y_value(format!("{} of {}", clock(at), clock(length)))
+        .w_full()
+        .h(theme::SCRUB_H)
+        .shrink_by(0.0)
+        .radius(theme::RADIUS)
+        .focusable(true)
+        .focus_ring(theme::MARK_W, 0.0, theme::focus())
+        .child(
+            row()
+                .pin(Some(0.0), Some(line), Some(0.0), Some(line))
+                .radius(theme::TRACK_H / 2.0)
+                .clip_rounded(theme::TRACK_H / 2.0)
+                .fill(theme::line_strong())
+                .child(el().w(0.0).grow(played).h_full().fill(theme::accent()))
+                .child(el().w(0.0).grow(1.0 - played).h_full()),
+        );
+    if length > 0.0 {
+        bar = bar.child(
+            el().absolute_frac(played, 0.0)
+                .w(theme::PLAYHEAD_W)
+                .h_full()
+                .fill(theme::text()),
+        );
+    }
+    bar
+}
+
+/// the words after the buttons under a scrub bar
+pub(crate) fn words(words: String) -> El {
+    text(words)
+        .key("clock")
+        .w(0.0)
+        .grow(1.0)
+        .truncate_middle()
+        .font(theme::CAPTION)
+        .color(theme::text_dim())
+}
+
 // a damaged clip may give any number
-fn clock(seconds: f64) -> String {
+pub(crate) fn clock(seconds: f64) -> String {
     time(Duration::try_from_secs_f64(seconds).unwrap_or_default())
 }
 
@@ -324,13 +421,9 @@ pub fn view(s: &State, p: &Previews, file: &Arc<File>, large: bool) -> El {
             }
         });
     if let Some(clip) = clip.filter(|_| failed.is_none()) {
-        let screen = el()
-            .key("screen")
-            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-            .video(&clip.player, SurfaceFit::Fit);
-        picture = picture.child(screen);
+        picture = picture.child(clip.screen());
     }
-    if !clip.is_some_and(|c| c.touched && c.player.presented_time().is_some()) {
+    if !clip.is_some_and(Clip::pictured) {
         // over the video, which only opens once it is drawn
         let cover = col()
             .key("cover")
@@ -363,52 +456,23 @@ pub fn view(s: &State, p: &Previews, file: &Arc<File>, large: bool) -> El {
 
     let at = clip.map_or(0.0, Clip::at);
     let length = clip.and_then(|c| c.player.duration()).unwrap_or(0.0);
-    let played = if length > 0.0 {
-        (at / length).clamp(0.0, 1.0) as f32
-    } else {
-        0.0
-    };
-    let line = (theme::SCRUB_H - theme::TRACK_H) / 2.0;
-    let mut bar = col()
-        .key(if large { stage(Media::Video) } else { "scrub" })
-        .role("slider")
-        .label("Position")
-        .a11y_value(format!("{} of {}", clock(at), clock(length)))
-        .w_full()
-        .h(theme::SCRUB_H)
-        .shrink_by(0.0)
-        .radius(theme::RADIUS)
-        .focusable(true)
-        .focus_ring(theme::MARK_W, 0.0, theme::focus())
-        .on_drag(|s: &mut State, drag: &mut Drag, _: &mut Tx| {
-            if let Some(p) = &mut s.previews
-                && drag.w > 0.0
-            {
-                p.drag_video(drag.phase, drag.x / drag.w);
-            }
-        })
-        .on_key(|s: &mut State, ev: &KeyEvent, _: &mut Tx| {
-            s.previews.as_mut().is_some_and(|p| p.video_key(&ev.key))
-        })
-        .child(
-            row()
-                .pin(Some(0.0), Some(line), Some(0.0), Some(line))
-                .radius(theme::TRACK_H / 2.0)
-                .clip_rounded(theme::TRACK_H / 2.0)
-                .fill(theme::line_strong())
-                .child(el().w(0.0).grow(played).h_full().fill(theme::accent()))
-                .child(el().w(0.0).grow(1.0 - played).h_full()),
-        );
+    let mut bar = track(
+        if large { stage(Media::Video) } else { "scrub" },
+        length,
+        at,
+    )
+    .on_drag(|s: &mut State, drag: &mut Drag, _: &mut Tx| {
+        if let Some(p) = &mut s.previews
+            && drag.w > 0.0
+        {
+            p.drag_video(drag.phase, drag.x / drag.w);
+        }
+    })
+    .on_key(|s: &mut State, ev: &KeyEvent, _: &mut Tx| {
+        s.previews.as_mut().is_some_and(|p| p.video_key(&ev.key))
+    });
     if large {
         bar = bar.autofocus();
-    }
-    if length > 0.0 {
-        bar = bar.child(
-            el().absolute_frac(played, 0.0)
-                .w(theme::PLAYHEAD_W)
-                .h_full()
-                .fill(theme::text()),
-        );
     }
 
     let playing = clip.is_some_and(|c| c.player.is_playing());
@@ -442,15 +506,7 @@ pub fn view(s: &State, p: &Previews, file: &Arc<File>, large: bool) -> El {
         _ if length > 0.0 => format!("{} / {}", clock(at), clock(length)),
         _ => String::new(),
     };
-    controls = controls.child(
-        text(words)
-            .key("clock")
-            .w(0.0)
-            .grow(1.0)
-            .truncate_middle()
-            .font(theme::CAPTION)
-            .color(theme::text_dim()),
-    );
+    controls = controls.child(self::words(words));
 
     col()
         .w_full()

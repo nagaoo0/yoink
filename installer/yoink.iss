@@ -188,7 +188,7 @@ begin
   // the data folder, not {app}, which is Programs\Yoink beside it
   Data := ExpandConstant('{localappdata}\Yoink');
   if (CurUninstallStep = usPostUninstall) and DirExists(Data) and not UninstallSilent then
-    if SuppressibleMsgBox('Also delete your Yoink tags, collections, settings and thumbnails? Your own files are not touched.',
+    if SuppressibleMsgBox('Also delete your Yoink tags, ratings, collections, settings and thumbnails? Your own files are not touched.',
       mbConfirmation, MB_YESNO or MB_DEFBUTTON2, IDNO) = IDYES then
       DelTree(Data, True, True, True);
 end;

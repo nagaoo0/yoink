@@ -43,7 +43,11 @@ pub(super) fn load(path: &Path) -> Result<Mesh, String> {
         visits: 100_000,
     };
 
-    let up = child(root, "asset").and_then(|a| child(a, "up_axis"));
+    let asset = child(root, "asset");
+    scene.mesh.unit = asset
+        .and_then(|a| child(a, "unit")?.attribute("meter")?.parse::<f32>().ok())
+        .filter(|meters| *meters > 0.0 && meters.is_finite());
+    let up = asset.and_then(|a| child(a, "up_axis"));
     let mut world = IDENTITY;
     match up.and_then(|n| n.text()).map(str::trim) {
         Some("Z_UP") => (world[1], world[2]) = ([0.0, 0.0, -1.0, 0.0], [0.0, 1.0, 0.0, 0.0]),

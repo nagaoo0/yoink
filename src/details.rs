@@ -5,13 +5,16 @@ use rune_kit::{Kit, ScrollBar};
 use yoink::library::File;
 use yoink::thumbs::SIDE;
 
+use crate::compare;
 use crate::exporting::export_button;
 use crate::format::{date_label, grouped, size_label};
 use crate::grid::extension;
+use crate::marking;
 use crate::material_view;
 use crate::related;
 use crate::scrollbar::kit_style;
 use crate::state::{CHIPS, Place, State, parent_folder};
+use crate::team_view;
 use crate::theme;
 use crate::unreal_info;
 use crate::widgets::{filled_button, note, thumbnail};
@@ -68,7 +71,7 @@ fn title(name: String) -> El {
         .color(theme::text())
 }
 
-fn fact(label: &'static str, value: El) -> El {
+pub(crate) fn fact(label: &'static str, value: El) -> El {
     row()
         .w_full()
         .items_start()
@@ -83,7 +86,7 @@ fn fact(label: &'static str, value: El) -> El {
         .child(col().w(0.0).grow(1.0).child(value))
 }
 
-fn value(value: String) -> El {
+pub(crate) fn value(value: String) -> El {
     text(value)
         .w_full()
         .wrap()
@@ -171,8 +174,10 @@ fn one(s: &State, body: El, file: &Arc<File>) -> El {
             .w_full()
             .gap(theme::GAP_TIGHT)
             .child(title(file.name().to_owned()))
-            .child(format),
+            .child(format)
+            .children(team_view::changed(s, &file.path)),
     )
+    .child(marking::section(s))
     .children(download)
     .child(export_button(s))
     .children(unreal_info::export_note(s))
@@ -227,7 +232,7 @@ fn download_button(s: &State) -> El {
 
 /// whether some of a selection is still to download. remembered, so that a large
 /// one is not read from disk on every draw
-fn any_pointer(s: &State) -> bool {
+pub(crate) fn any_pointer(s: &State) -> bool {
     let key = (
         s.selection.mark(),
         Arc::as_ptr(&s.lib) as usize,
@@ -278,7 +283,9 @@ fn several(s: &State, body: El) -> El {
             (theme::PREVIEW_MIN, theme::PREVIEW_MAX),
         ))
         .child(title(format!("{n} files selected")))
+        .child(marking::section(s))
         .children(any_pointer(s).then(|| download_button(s).on_press(State::download_selected)))
+        .children(compare::button(s))
         .child(export_button(s))
         .children(unreal_info::export_note(s))
         .children(material_view::section(s))

@@ -35,8 +35,10 @@ pub struct TagSettings {
     pub makers: TextEdit,
     pub delete_mb: TextEdit,
     pub default_list: bool,
+    pub zips: bool,
     pub allow_git: bool,
     pub no_anim: bool,
+    pub hover: bool,
     pub max_tags: u32,
     pub concurrency: u32,
     pub include_tagged: bool,
@@ -70,8 +72,10 @@ impl TagSettings {
             makers: TextEdit::default(),
             delete_mb: TextEdit::default(),
             default_list: false,
+            zips: true,
             allow_git: false,
             no_anim: false,
+            hover: false,
             max_tags: config.tags.max_tags,
             concurrency: config.ai.concurrency,
             include_tagged: config.tags.include_tagged,
@@ -118,8 +122,10 @@ impl State {
             self.settings.max_delete_mb.to_string()
         });
         draft.default_list = self.settings.list;
+        draft.zips = !self.settings.zips_off;
         draft.allow_git = self.settings.git_allow_custom;
         draft.no_anim = self.settings.no_animations;
+        draft.hover = !self.settings.hover_off;
         self.tag_settings = Some(Box::new(draft));
     }
 
@@ -141,7 +147,11 @@ impl State {
         if self.settings.agents_on {
             self.toggle_agents_setting();
         }
+        let zips_were_off = self.settings.zips_off;
         self.settings = crate::settings::Settings::default();
+        if zips_were_off {
+            self.look_in_zips(true);
+        }
         yoink::scan::set_ignored(Vec::new());
         yoink::thumbs::set_max_makers(0);
         self.save_settings();
@@ -206,19 +216,27 @@ impl State {
         let ignored = parse_list(&draft.ignored.text);
         let ignored_changed = ignored != self.settings.ignored_folders;
         let default_list = draft.default_list;
+        let zips_off = !draft.zips;
         let allow_git = draft.allow_git;
         let no_anim = draft.no_anim;
+        let hover = draft.hover;
         self.settings.hidden_extensions = hidden;
         self.settings.ignored_folders = ignored;
         self.settings.max_thumb_makers = makers;
         self.settings.max_delete_mb = delete_mb;
         self.settings.list = default_list;
+        let zips_changed = zips_off != self.settings.zips_off;
+        self.settings.zips_off = zips_off;
         self.settings.git_allow_custom = allow_git;
         self.settings.no_animations = no_anim;
+        self.settings.hover_off = !hover;
         yoink::scan::set_ignored(self.settings.ignored_folders.clone());
         yoink::thumbs::set_max_makers(makers as usize);
         self.save_settings();
         self.tag_settings = None;
+        if zips_changed {
+            self.look_in_zips(!zips_off);
+        }
         let vocab_changed = *self.synonyms != *synonyms;
         if vocab_changed {
             self.synonyms = synonyms;
@@ -230,6 +248,13 @@ impl State {
         }
         if changed || vocab_changed {
             self.query_changed();
+        }
+    }
+
+    fn look_in_zips(&self, on: bool) {
+        match &self.indexer {
+            Some(indexer) => indexer.look_in_zips(on),
+            None => yoink::packed::set_on(on),
         }
     }
 
@@ -520,6 +545,12 @@ fn toggle_draft_list(s: &mut State) {
     }
 }
 
+fn toggle_draft_zips(s: &mut State) {
+    if let Some(d) = s.tag_settings.as_mut() {
+        d.zips = !d.zips;
+    }
+}
+
 fn toggle_draft_git(s: &mut State) {
     if let Some(d) = s.tag_settings.as_mut() {
         d.allow_git = !d.allow_git;
@@ -532,7 +563,13 @@ fn toggle_draft_anim(s: &mut State) {
     }
 }
 
-fn check_row(key: &str, label: &str, on: bool, press: fn(&mut State)) -> El {
+fn toggle_draft_hover(s: &mut State) {
+    if let Some(d) = s.tag_settings.as_mut() {
+        d.hover = !d.hover;
+    }
+}
+
+pub(crate) fn check_row(key: &str, label: &str, on: bool, press: fn(&mut State)) -> El {
     let mut mark = col().size(theme::ICON, theme::ICON).center();
     if on {
         mark = mark.child(icon(&CHECK, theme::ICON_SMALL).color(theme::text()));
@@ -651,6 +688,12 @@ pub fn overlay(s: &State) -> Option<El> {
         draft.default_list,
         toggle_draft_list,
     );
+    let zips = check_row(
+        "set-zips",
+        "Look inside ZIP files",
+        draft.zips,
+        toggle_draft_zips,
+    );
     let allow_git = check_row(
         "set-allow-git",
         "Check repos with custom git filters",
@@ -662,6 +705,12 @@ pub fn overlay(s: &State) -> Option<El> {
         "No intro or fades",
         draft.no_anim,
         toggle_draft_anim,
+    );
+    let hover = check_row(
+        "set-hover",
+        "Preview files under the pointer",
+        draft.hover,
+        toggle_draft_hover,
     );
 
     let max_tags = Slider::new("set-max-tags", draft.max_tags as f32)
@@ -873,8 +922,10 @@ pub fn overlay(s: &State) -> Option<El> {
                         .child(makers)
                         .child(delete_mb)
                         .child(default_list)
+                        .child(zips)
                         .child(allow_git)
                         .child(no_anim)
+                        .child(hover)
                         .child(
                             row()
                                 .w_full()

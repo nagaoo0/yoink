@@ -14,8 +14,12 @@ use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 
 use crate::classes::{self, Classes};
 use crate::library::{File, Library, Query, Sort, prefix};
+use crate::marks::{Give, Marks};
+use crate::origins::{Origin, Records};
+use crate::packed;
 use crate::scan::{self, Scan};
 use crate::store::{Changes, Store};
+use crate::team::{self, Team, TeamFolder};
 use crate::unreal;
 
 const BATCH: Duration = Duration::from_millis(200);
@@ -51,6 +55,13 @@ pub struct Lists {
     pub links: Arc<Links>,
     /// files coding agents suggested for deletion; only the window can delete them
     pub queued: Vec<Queued>,
+    /// stars and colour labels
+    pub marks: Arc<Marks>,
+    pub records: Arc<Records>,
+    /// shared folders, and those offered for joining
+    pub team: Arc<Vec<TeamFolder>>,
+    /// per file of a shared folder, who changed it last; see `changed_by`
+    pub changed: Arc<HashMap<u64, u64>>,
 }
 
 #[derive(Clone, Debug)]
@@ -70,6 +81,8 @@ pub struct Collection {
     pub files: Arc<BTreeSet<String>>,
     /// a smart collection holds a saved search instead of files
     pub query: Option<Query>,
+    /// the team of a shared folder has it too
+    pub shared: bool,
 }
 
 /// what a smart collection saves: enough to find its files again, without the place it came from
@@ -81,12 +94,17 @@ fn smart_query(q: &Query) -> Query {
         extensions: q.extensions.clone(),
         show_code: q.show_code,
         tagged: q.tagged.clone(),
+        origin: q.origin.clone(),
+        records: Arc::default(),
         sort: Sort::default(),
         hidden_extensions: Vec::new(),
         hidden: Default::default(),
         only: None,
         tags: Vec::new(),
         synonyms: Arc::default(),
+        marks: Arc::default(),
+        stars: q.stars,
+        labels: q.labels.clone(),
     }
 }
 
@@ -114,6 +132,17 @@ impl Links {
         }
     }
 
+    pub(crate) fn remove(&mut self, a: &str, b: &str) {
+        for (from, to) in [(a, b), (b, a)] {
+            if let Some(others) = self.0.get_mut(from) {
+                others.remove(to);
+                if others.is_empty() {
+                    self.0.remove(from);
+                }
+            }
+        }
+    }
+
     /// every pair, once in each direction
     pub(crate) fn pairs(&self) -> impl Iterator<Item = (&str, &str, bool)> {
         self.0.iter().flat_map(|(a, others)| {
@@ -131,8 +160,15 @@ enum Msg {
     Watch(String, notify::Result<notify::Event>),
     Scanned(PathBuf, Scan),
     Classed(Classes),
-    /// whether a root can be read
-    Probed(String, bool),
+    Listed(packed::Listed),
+    LookInZips(bool),
+    /// whether a root can be read, and whether someone shares it
+    Probed(String, bool, bool),
+    Share(PathBuf, String),
+    Leave(String),
+    Decline(String),
+    ShareCollection(i64),
+    Team(team::Report),
     Favourite(String, bool),
     Create(String, Vec<String>),
     CreateSmart(String, Query),
@@ -143,6 +179,11 @@ enum Msg {
     Tag(String, Vec<String>),
     Untag(String, Vec<String>),
     Link(String, String, bool),
+    Mark(Give, Vec<String>),
+    Origin(Vec<String>, Origin),
+    /// files, where they went and when
+    Sent(Vec<String>, String, i64),
+    ForgetSent(Vec<String>, String),
     Rescan(String),
     /// a job, its answer, and when the caller stops waiting for it
     Agent(AgentCmd, Reply, Option<Instant>),
@@ -324,7 +365,7 @@ pub(crate) fn used_by(
 }
 
 /// `to` as the disk spells it, refused unless it is in a library folder
-fn spelled_inside(roots: &[String], to: &str) -> Result<String, String> {
+pub(crate) fn spelled_inside(roots: &[String], to: &str) -> Result<String, String> {
     let clean = crate::moves::clean_path(to).ok_or_else(|| format!("not a usable path: '{to}'"))?;
     let spelled = crate::moves::disk_spelling(&clean, &mut HashMap::new());
     let lower = spelled.to_lowercase();
@@ -418,6 +459,10 @@ impl Indexer {
         let classer = classes::start(stop.clone(), move |found| {
             let _ = results.send(Msg::Classed(found));
         });
+        let results = tx.clone();
+        let lister = packed::lister(stop.clone(), move |found| {
+            let _ = results.send(Msg::Listed(found));
+        });
 
         let events = tx.clone();
         let (done_tx, done) = mpsc::channel();
@@ -437,8 +482,10 @@ impl Indexer {
                 scanning: None,
                 scanner,
                 classer,
+                lister,
                 probe_at: None,
                 events,
+                team: Team::default(),
                 publish: Box::new(publish),
             }
             .run(&data_dir, &rx);
@@ -476,6 +523,11 @@ impl Indexer {
         self.send(Msg::Remove(path.to_owned()));
     }
 
+    /// lists what is in zips, or forgets it
+    pub fn look_in_zips(&self, on: bool) {
+        self.send(Msg::LookInZips(on));
+    }
+
     /// reads a source folder again, or looks for it if it is away
     pub fn rescan(&self, root: &str) {
         self.send(Msg::Rescan(root.to_owned()));
@@ -509,6 +561,26 @@ impl Indexer {
         self.send(Msg::RemoveFiles(id, files));
     }
 
+    /// starts sharing a library folder, or joins those who share it. `name` is what
+    /// the others see
+    pub fn share_folder(&self, path: &str, name: &str) {
+        self.send(Msg::Share(path.into(), name.to_owned()));
+    }
+
+    /// stops sharing; everything stays here
+    pub fn leave_team(&self, path: &str) {
+        self.send(Msg::Leave(path.to_owned()));
+    }
+
+    /// does not offer this folder again
+    pub fn decline_team(&self, path: &str) {
+        self.send(Msg::Decline(path.to_owned()));
+    }
+
+    pub fn share_collection(&self, id: i64) {
+        self.send(Msg::ShareCollection(id));
+    }
+
     /// creates the tag if it is new
     pub fn tag(&self, name: &str, files: Vec<String>) {
         self.send(Msg::Tag(name.to_owned(), files));
@@ -519,6 +591,11 @@ impl Indexer {
         self.send(Msg::Untag(name.to_owned(), files));
     }
 
+    /// stars or a label, the other of the two stays as it was
+    pub fn mark(&self, give: Give, files: Vec<String>) {
+        self.send(Msg::Mark(give, files));
+    }
+
     pub fn link(&self, a: &str, b: &str) {
         self.send(Msg::Link(a.to_owned(), b.to_owned(), true));
     }
@@ -526,6 +603,20 @@ impl Indexer {
     /// also hides a link that was only suggested
     pub fn unlink(&self, a: &str, b: &str) {
         self.send(Msg::Link(a.to_owned(), b.to_owned(), false));
+    }
+
+    /// for files, or a folder and all in it
+    pub fn set_origin(&self, paths: Vec<String>, origin: Origin) {
+        self.send(Msg::Origin(paths, origin));
+    }
+
+    /// `at` is in unix seconds
+    pub fn add_sent(&self, files: Vec<String>, to: &str, at: i64) {
+        self.send(Msg::Sent(files, to.to_owned(), at));
+    }
+
+    pub fn forget_sent(&self, files: Vec<String>, to: &str) {
+        self.send(Msg::ForgetSent(files, to.to_owned()));
     }
 }
 
@@ -584,9 +675,12 @@ struct Worker {
     scanner: Sender<PathBuf>,
     /// reads the class of unreal packages
     classer: Sender<Arc<File>>,
+    /// lists what is in zips
+    lister: Sender<Arc<File>>,
     /// None while the prober is busy
     probe_at: Option<Instant>,
     events: Sender<Msg>,
+    team: Team,
     publish: Box<dyn Fn(Update) + Send>,
 }
 
@@ -650,6 +744,10 @@ impl Worker {
                 Ok(Msg::Link(a, b, linked)) => {
                     let _ = self.set_link(&a, &b, linked);
                 }
+                Ok(Msg::Mark(give, files)) => self.mark(give, files),
+                Ok(Msg::Origin(paths, origin)) => self.set_origin(&paths, origin),
+                Ok(Msg::Sent(files, to, at)) => self.add_sent(&files, &to, at),
+                Ok(Msg::ForgetSent(files, to)) => self.forget_sent(&files, &to),
                 Ok(Msg::Agent(cmd, reply, until)) => {
                     // nobody waits for it any more, and it was said to have failed
                     if until.is_some_and(|at| at <= Instant::now()) {
@@ -667,8 +765,21 @@ impl Worker {
                     self.scanned(&dir, found);
                     self.publish_scanning();
                 }
-                Ok(Msg::Probed(root, readable)) => self.probed(root, readable),
+                Ok(Msg::Probed(root, readable, offered)) => self.probed(root, readable, offered),
+                Ok(Msg::Share(path, name)) => self.share_folder(&path, &name),
+                Ok(Msg::Leave(path)) => {
+                    self.leave_team(&path);
+                    self.publish_lists();
+                }
+                Ok(Msg::Decline(path)) => {
+                    self.team.decline(&path);
+                    self.publish_lists();
+                }
+                Ok(Msg::ShareCollection(id)) => self.share_collection(id),
+                Ok(Msg::Team(report)) => self.merge(report),
                 Ok(Msg::Classed(found)) => self.classed(found),
+                Ok(Msg::Listed(found)) => self.listed(found),
+                Ok(Msg::LookInZips(on)) => self.look_in_zips(on),
                 Err(RecvTimeoutError::Timeout) => {}
                 Ok(Msg::Stop) | Err(RecvTimeoutError::Disconnected) => {
                     // renames seen but not handled yet would be lost for the lists
@@ -692,9 +803,20 @@ impl Worker {
                     .into_iter()
                     .map(|f| (f.path.clone(), Arc::new(f)))
                     .collect();
+                let shared = store.team_collections().unwrap_or_default();
                 self.store = Some(store);
+                let events = self.events.clone();
+                self.team = Team::load(data_dir, &mut self.lists, shared, move |report| {
+                    let _ = events.send(Msg::Team(report));
+                });
+                self.report_team();
                 self.finish_moves();
                 self.files.values().for_each(|f| self.ask_class(f));
+                // those with something listed below them have not changed
+                self.files
+                    .values()
+                    .filter(|f| packed::is_zip(&f.path) && !self.has_below(&f.path))
+                    .for_each(|f| self.ask_zip(f));
             }
             Err(e) => self.error(format!(
                 "Can't open the index in {}, changes will not be saved: {e}",
@@ -722,14 +844,71 @@ impl Worker {
         if let Some(Err(e)) = self.store.as_mut().map(|s| s.apply(&changes)) {
             self.error(format!("Can't save the index: {e}"));
         }
-        changes.put.iter().for_each(|f| self.ask_class(f));
+        for file in &changes.put {
+            self.ask_class(file);
+            self.ask_zip(file);
+        }
         self.publish_library();
     }
 
     fn ask_class(&self, file: &Arc<File>) {
-        if file.class.is_none() && unreal::is_package(&file.path) {
+        if file.class.is_none()
+            && unreal::is_package(&file.path)
+            && self.zip_of(&file.path).is_none()
+        {
             let _ = self.classer.send(file.clone());
         }
+    }
+
+    fn ask_zip(&self, file: &Arc<File>) {
+        // zips in zips are not looked into
+        if packed::on() && packed::is_zip(&file.path) && self.zip_of(&file.path).is_none() {
+            let _ = self.lister.send(file.clone());
+        }
+    }
+
+    /// the indexed zip this path is packed in
+    fn zip_of<'a>(&self, path: &'a str) -> Option<&'a str> {
+        packed::find(path, |zip| self.files.contains_key(zip)).map(|(zip, _)| zip)
+    }
+
+    fn listed(&mut self, found: packed::Listed) {
+        let mut changes = Changes::default();
+        for (zip, files) in found {
+            // not if it changed or went while it was being read
+            let now = self.files.get(&zip.path);
+            if !packed::on() || !now.is_some_and(|f| Arc::ptr_eq(f, &zip)) {
+                continue;
+            }
+            let mut gone: HashSet<String> = self.below(&zip.path).into_iter().collect();
+            for file in files {
+                gone.remove(&file.path);
+                self.put(file, &mut changes);
+            }
+            for path in gone {
+                self.drop_file(&path, &mut changes);
+            }
+        }
+        self.commit(changes);
+    }
+
+    fn look_in_zips(&mut self, on: bool) {
+        packed::set_on(on);
+        if on {
+            self.files.values().for_each(|f| self.ask_zip(f));
+            return;
+        }
+        let inside: Vec<String> = self
+            .files
+            .keys()
+            .filter(|path| self.zip_of(path).is_some())
+            .cloned()
+            .collect();
+        let mut changes = Changes::default();
+        for path in inside {
+            self.drop_file(&path, &mut changes);
+        }
+        self.commit(changes);
     }
 
     fn classed(&mut self, found: Classes) {
@@ -748,7 +927,8 @@ impl Worker {
         self.commit(changes);
     }
 
-    fn publish_lists(&self) {
+    fn publish_lists(&mut self) {
+        self.team.show(&mut self.lists);
         (self.publish)(Update::Lists(Arc::new(self.lists.clone())));
     }
 
@@ -767,6 +947,80 @@ impl Worker {
         }
         self.publish_lists();
         result
+    }
+
+    fn report_team(&mut self) {
+        for e in self.team.errors() {
+            self.error(e);
+        }
+    }
+
+    /// publishes an error on its way back to whoever asked
+    fn refuse<T>(&self, result: Result<T, String>) -> Result<T, String> {
+        result.inspect_err(|e| self.error(e.clone()))
+    }
+
+    /// what arrived from a team
+    fn merge(&mut self, report: team::Report) {
+        let (rows, dirty) = self.team.apply(report, &mut self.lists, &mut self.next_id);
+        if let Some(Err(e)) = self.store.as_mut().map(|s| s.merge(&rows)) {
+            self.error(format!("Can't save: {e}"));
+        }
+        self.report_team();
+        if dirty {
+            self.sort_lists();
+            self.publish_lists();
+        }
+    }
+
+    fn share_folder(&mut self, path: &Path, name: &str) {
+        let result = self
+            .library_folder(path)
+            .and_then(|path| self.team.share(&path, name));
+        let _ = self.refuse(result);
+        self.report_team();
+        self.publish_lists();
+    }
+
+    /// the path as the index spells it, if it is in a source folder
+    fn library_folder(&self, path: &Path) -> Result<String, String> {
+        if self.store.is_none() {
+            return Err("Not shared, the index could not be opened".into());
+        }
+        let text = normalize(path).ok_or("not a usable path")?;
+        let lower = prefix(&text).to_lowercase();
+        let root = self
+            .roots
+            .iter()
+            .find(|r| lower.starts_with(&prefix(r).to_lowercase()));
+        match root {
+            Some(root) if prefix(root).to_lowercase() == lower => Ok(root.clone()),
+            Some(root) => Ok(recase(&text, root).unwrap_or(text)),
+            None => Err(format!("{text} is not inside a library folder")),
+        }
+    }
+
+    fn leave_team(&mut self, path: &str) {
+        if let Some(key) = self.team.leave(path, &mut self.lists)
+            && let Some(Err(e)) = self.store.as_mut().map(|s| s.leave_team(&key))
+        {
+            self.error(format!("Can't save: {e}"));
+        }
+        self.report_team();
+    }
+
+    fn share_collection(&mut self, id: i64) {
+        let Some(collection) = self.lists.collections.iter().find(|c| c.id == id) else {
+            return self.error(format!("no collection with id {id}"));
+        };
+        let result = self.team.share_collection(collection);
+        self.report_team();
+        if let Ok(Some((key, cid))) = self.refuse(result) {
+            if let Some(collection) = self.collection(id) {
+                collection.shared = true;
+            }
+            let _ = self.save_lists(|store| store.share_collection(id, &key, &cid));
+        }
     }
 
     fn set_favourite(&mut self, folder: String, on: bool) {
@@ -874,6 +1128,11 @@ impl Worker {
             } else {
                 unknown.push(raw);
             }
+        }
+        if let Some((path, ..)) = targets.iter().find(|t| self.zip_of(&t.0).is_some()) {
+            return Err(format!(
+                "{path} is inside a ZIP, which Yoink never changes. Queue the ZIP instead"
+            ));
         }
         let mut new: Vec<(String, bool)> = Vec::new();
         let mut already = 0usize;
@@ -1001,7 +1260,7 @@ impl Worker {
             let _ = crate::moves::save_log(&self.data_dir(), &log);
             return Err(e);
         }
-        if let Err(e) = self.apply_agent_moves(&plan.entries) {
+        if let Err(e) = self.apply_agent_moves(&plan.entries, false) {
             return Err(format!(
                 "the files were moved, but {e}. Undo number {} still puts them back",
                 batch.id
@@ -1078,7 +1337,7 @@ impl Worker {
             }
             return Err(e);
         }
-        if let Err(e) = self.apply_agent_moves(&back) {
+        if let Err(e) = self.apply_agent_moves(&back, true) {
             return Err(format!(
                 "the files were put back, but {e}. Undo number {} again to bring the tags along",
                 log[at].id
@@ -1099,8 +1358,22 @@ impl Worker {
         }))
     }
 
-    /// moves the index and the lists along with files this app just moved on disk
-    fn apply_agent_moves(&mut self, entries: &[crate::moves::Entry]) -> Result<(), String> {
+    /// moves the index and the lists along with files this app just moved on disk.
+    /// `undo` puts things back, so nothing is taken along from the folder left
+    fn apply_agent_moves(
+        &mut self,
+        entries: &[crate::moves::Entry],
+        undo: bool,
+    ) -> Result<(), String> {
+        let mut origins: Vec<(&str, Option<Origin>)> = entries
+            .iter()
+            .map(|e| {
+                let was = (!undo).then(|| self.origin_before(&e.from, &e.to));
+                (e.to.as_str(), was.flatten())
+            })
+            .collect();
+        // a folder before what is moved into it
+        origins.sort_unstable_by_key(|(to, _)| *to);
         let map = crate::moves::Moved::new(entries);
         let changes = remap(&mut self.files, &map);
         let mut result = Ok(());
@@ -1112,7 +1385,11 @@ impl Worker {
             }
             self.publish_library();
         }
-        if self.move_lists(|path| map.get(path)) {
+        let mut changed = self.move_lists(|path| map.get(path));
+        for (to, was) in origins {
+            changed |= self.keep_origin(to, was);
+        }
+        if changed {
             self.save_moved()?;
         }
         result
@@ -1158,7 +1435,8 @@ impl Worker {
             })
             .collect();
         // paths nothing is kept under are left as they are
-        if let Err(e) = self.apply_agent_moves(&entries) {
+        let undo = batch.undoing || batch.undone;
+        if let Err(e) = self.apply_agent_moves(&entries, undo) {
             self.error(e);
         }
     }
@@ -1233,6 +1511,7 @@ impl Worker {
             name: name.clone(),
             files: Arc::new(files),
             query: None,
+            shared: false,
         };
         let files = collection.files.clone();
         self.lists.collections.push(collection);
@@ -1256,6 +1535,7 @@ impl Worker {
             name: name.clone(),
             files: Arc::default(),
             query: Some(query.clone()),
+            shared: false,
         });
         self.sort_lists();
         self.save_lists(|store| store.create_collection(id, &name, &BTreeSet::new(), Some(&query)))
@@ -1269,35 +1549,62 @@ impl Worker {
                 return Err(e);
             }
         };
+        self.refuse(self.team.check_collection(id))?;
         let Some(collection) = self.collection(id) else {
             return Err(format!("no collection with id {id}"));
         };
         collection.name.clone_from(&name);
+        self.team.renamed(id, &name);
+        self.report_team();
         self.sort_lists();
         self.save_lists(|store| store.rename_collection(id, &name))
     }
 
     fn delete_collection(&mut self, id: i64) {
+        if self.refuse(self.team.check_collection(id)).is_err() {
+            return;
+        }
+        self.team.deleted(id);
+        self.report_team();
         self.lists.collections.retain(|c| c.id != id);
         let _ = self.save_lists(|store| store.delete_collection(id));
     }
 
+    /// a private collection may hold files of a view only folder, a shared one not
+    fn check_members(&self, id: i64, files: &[String]) -> Result<(), String> {
+        let mut shared = self.lists.collections.iter().filter(|c| c.shared);
+        if !shared.any(|c| c.id == id) {
+            return Ok(());
+        }
+        self.refuse(self.team.check(files.iter().map(String::as_str)))
+    }
+
     fn add_files(&mut self, id: i64, files: Vec<String>) -> Result<(), String> {
+        self.check_members(id, &files)?;
         let Some(collection) = self.collection(id) else {
             return Err(format!("no collection with id {id}"));
         };
+        let new = files.iter().filter(|f| !collection.files.contains(*f));
+        let new: Vec<String> = new.cloned().collect();
         Arc::make_mut(&mut collection.files).extend(files.iter().cloned());
+        self.team.members(id, &new, true);
+        self.report_team();
         self.save_lists(|store| store.add_members(id, &files))
     }
 
     fn remove_files(&mut self, id: i64, files: &[String]) -> Result<(), String> {
+        self.check_members(id, files)?;
         let Some(collection) = self.collection(id) else {
             return Err(format!("no collection with id {id}"));
         };
         let members = Arc::make_mut(&mut collection.files);
-        for file in files {
-            members.remove(file);
-        }
+        let gone: Vec<String> = files
+            .iter()
+            .filter(|f| members.remove(*f))
+            .cloned()
+            .collect();
+        self.team.members(id, &gone, false);
+        self.report_team();
         self.save_lists(|store| store.remove_members(id, files))
     }
 
@@ -1316,6 +1623,7 @@ impl Worker {
         if files.is_empty() {
             return Err("no files given".into());
         }
+        self.refuse(self.team.check(files.iter().map(String::as_str)))?;
         let i = self.find_tag(name).unwrap_or_else(|| {
             self.lists.tags.push(Tag {
                 name: name.to_owned(),
@@ -1325,7 +1633,11 @@ impl Worker {
         });
         let tag = &mut self.lists.tags[i];
         let name = tag.name.clone();
+        let new = files.iter().filter(|f| !tag.files.contains(*f));
+        let new: Vec<String> = new.cloned().collect();
         Arc::make_mut(&mut tag.files).extend(files.iter().cloned());
+        self.team.tagged(&name, &new, true);
+        self.report_team();
         self.sort_lists();
         self.save_lists(|store| store.tag(&name, &files))
     }
@@ -1334,15 +1646,20 @@ impl Worker {
         let Some(i) = self.find_tag(name.trim()) else {
             return Err(format!("no tag named '{}'", name.trim()));
         };
+        self.refuse(self.team.check(files.iter().map(String::as_str)))?;
         let tag = &mut self.lists.tags[i];
         let name = tag.name.clone();
         let members = Arc::make_mut(&mut tag.files);
-        for file in files {
-            members.remove(file);
-        }
+        let gone: Vec<String> = files
+            .iter()
+            .filter(|f| members.remove(*f))
+            .cloned()
+            .collect();
         if members.is_empty() {
             self.lists.tags.remove(i);
         }
+        self.team.tagged(&name, &gone, false);
+        self.report_team();
         self.save_lists(|store| store.untag(&name, files))
     }
 
@@ -1350,14 +1667,87 @@ impl Worker {
         if a == b {
             return Err("cannot link a file to itself".into());
         }
+        self.refuse(self.team.check([a, b]))?;
+        let new = !self.lists.links.of(a).any(|l| l == (b, linked));
         Arc::make_mut(&mut self.lists.links).set(a, b, linked);
+        if new {
+            self.team.linked(a, b, linked);
+            self.report_team();
+        }
         self.save_lists(|store| store.set_link(a, b, linked))
+    }
+
+    fn mark(&mut self, give: Give, files: Vec<String>) {
+        if self
+            .refuse(self.team.check(files.iter().map(String::as_str)))
+            .is_err()
+        {
+            return;
+        }
+        let marks = Arc::make_mut(&mut self.lists.marks);
+        let mut new = Vec::new();
+        let rows: Vec<_> = files
+            .into_iter()
+            .map(|path| {
+                let mut mark = marks.get(&path).copied().unwrap_or_default();
+                let was = mark;
+                give.apply(&mut mark);
+                if mark != was {
+                    new.push(path.clone());
+                }
+                if mark == Default::default() {
+                    marks.remove(&path);
+                } else {
+                    marks.insert(path.clone(), mark);
+                }
+                (path, mark)
+            })
+            .collect();
+        self.team.marked(give, &new);
+        self.report_team();
+        let _ = self.save_lists(|store| store.set_marks(&rows));
+    }
+
+    fn set_origin(&mut self, paths: &[String], origin: Origin) {
+        if self
+            .refuse(self.team.check(paths.iter().map(String::as_str)))
+            .is_err()
+        {
+            return;
+        }
+        let records = Arc::make_mut(&mut self.lists.records);
+        let mut new = Vec::new();
+        for path in paths {
+            let was = records.origins.get(path).cloned();
+            records.set_origin(path, origin.clone());
+            if records.origins.get(path) != was.as_ref() {
+                new.push(path.clone());
+            }
+        }
+        let records = self.lists.records.clone();
+        self.team.origins(&new, &records);
+        self.report_team();
+        let _ = self.save_lists(|store| store.set_origins(paths, &records));
+    }
+
+    fn add_sent(&mut self, files: &[String], to: &str, at: i64) {
+        let records = Arc::make_mut(&mut self.lists.records);
+        files.iter().for_each(|f| records.add_sent(f, to, at));
+        let _ = self.save_lists(|store| store.add_sent(files, to, at));
+    }
+
+    fn forget_sent(&mut self, files: &[String], to: &str) {
+        let records = Arc::make_mut(&mut self.lists.records);
+        files.iter().for_each(|f| records.forget_sent(f, to));
+        let _ = self.save_lists(|store| store.forget_sent(files, to));
     }
 
     /// gives every entry of the lists that `moved` has a new path for that path,
     /// true if there was one; `save_moved` writes them
     fn move_lists(&mut self, moved: impl Fn(&str) -> Option<String>) -> bool {
-        let mut changed = false;
+        // told first, while the lists still have the old paths
+        let mut changed = self.team.moved(&self.lists, &moved);
+        self.report_team();
         for folder in &mut self.lists.favourites {
             if let Some(new) = moved(folder) {
                 *folder = new;
@@ -1393,6 +1783,23 @@ impl Worker {
             }
         }
 
+        let found: Vec<_> = self
+            .lists
+            .marks
+            .keys()
+            .filter_map(|old| Some((old.clone(), moved(old)?)))
+            .collect();
+        if !found.is_empty() {
+            let marks = Arc::make_mut(&mut self.lists.marks);
+            // all taken out before any goes in, two files may have swapped names
+            let taken: Vec<_> = found
+                .into_iter()
+                .filter_map(|(old, new)| Some((new, marks.remove(&old)?)))
+                .collect();
+            marks.extend(taken);
+            changed = true;
+        }
+
         let links: Vec<_> = self
             .lists
             .links
@@ -1420,6 +1827,7 @@ impl Worker {
             }
             changed = true;
         }
+        changed |= crate::origins::follow(&mut self.lists.records, &moved);
         let (mut queued, mut stayed) = (Vec::new(), Vec::new());
         for mut row in std::mem::take(&mut self.lists.queued) {
             if let Some(new) = moved(&row.path) {
@@ -1436,6 +1844,27 @@ impl Worker {
         queued.dedup_by(|a, b| a.path == b.path);
         self.lists.queued = queued;
         changed
+    }
+
+    /// what is known about a file or folder that moves, for `keep_origin`. nothing
+    /// if the index has it under the new path already, so the move was seen before,
+    /// or a program saved through a temporary file
+    fn origin_before(&self, from: &str, to: &str) -> Option<Origin> {
+        let origin = self.lists.records.origin(from)?.1;
+        let indexed = |path: &str| self.files.contains_key(path) || self.has_below(path);
+        (indexed(from) || !indexed(to)).then(|| origin.clone())
+    }
+
+    /// after a move: what was known stays with it, under whatever folder it is now.
+    /// true if the records changed
+    fn keep_origin(&mut self, to: &str, was: Option<Origin>) -> bool {
+        let Some(origin) = self.lists.records.to_settle(to, was) else {
+            return false;
+        };
+        Arc::make_mut(&mut self.lists.records).set_origin(to, origin);
+        self.team.origins(&[to.to_owned()], &self.lists.records);
+        self.report_team();
+        true
     }
 
     fn save_moved(&mut self) -> Result<(), String> {
@@ -1503,14 +1932,22 @@ impl Worker {
         let events = self.events.clone();
         thread::spawn(move || {
             let readable = fs::read_dir(&root).is_ok();
-            let _ = events.send(Msg::Probed(root, readable));
+            let logs = fs::read_dir(Path::new(&root).join(team::DIR));
+            let offered = logs.into_iter().flatten().flatten().any(|entry| {
+                let name = entry.file_name();
+                name.to_string_lossy().ends_with(".log")
+            });
+            let _ = events.send(Msg::Probed(root, readable, offered));
         });
     }
 
-    fn probed(&mut self, root: String, readable: bool) {
+    fn probed(&mut self, root: String, readable: bool, offered: bool) {
         self.probe_at = Some(Instant::now() + RECHECK);
         if !self.roots.contains(&root) {
             return;
+        }
+        if self.team.offer(&root, offered) {
+            self.publish_lists();
         }
         if !readable {
             self.lost(&root);
@@ -1611,6 +2048,7 @@ impl Worker {
         let mut listed = false;
         for child in children {
             self.disconnect(&child);
+            self.team.offer(&child, false);
             let below = prefix(&child);
             listed |= self.move_lists(|path| {
                 let inside = path == child || path.starts_with(&below);
@@ -1653,6 +2091,11 @@ impl Worker {
         };
         self.roots.remove(i);
         self.disconnect(root);
+        let shared = self.team.within(root);
+        if self.team.offer(root, false) || !shared.is_empty() {
+            shared.iter().for_each(|path| self.leave_team(path));
+            self.publish_lists();
+        }
         let mut changes = Changes {
             roots: Some(self.roots.clone()),
             ..Changes::default()
@@ -1685,6 +2128,15 @@ impl Worker {
             self.error(format!(
                 "Can't read {first}{more}, keeping what was indexed"
             ));
+        }
+        // what is packed in a zip is not on disk, it stays while its zip is there
+        let held: Vec<String> = gone
+            .iter()
+            .filter(|path| self.zip_of(path).is_some_and(|zip| !gone.contains(zip)))
+            .cloned()
+            .collect();
+        for path in held {
+            gone.remove(&path);
         }
         let dropped: Vec<_> = gone
             .iter()
@@ -1750,11 +2202,15 @@ impl Worker {
     }
 
     fn put(&mut self, file: File, changes: &mut Changes) {
-        let same = self
-            .files
-            .get(&file.path)
-            .is_some_and(|old| old.size == file.size && old.modified == file.modified);
+        let old = self.files.get(&file.path);
+        let same = old.is_some_and(|old| old.size == file.size && old.modified == file.modified);
         if !same {
+            // a changed zip is listed again
+            if old.is_some() && packed::is_zip(&file.path) {
+                for path in self.below(&file.path) {
+                    self.drop_file(&path, changes);
+                }
+            }
             let file = Arc::new(file);
             self.files.insert(file.path.clone(), file.clone());
             changes.put.push(file);
@@ -1823,7 +2279,10 @@ impl Worker {
                 )
         );
         for path in event.paths {
-            *to.paths.entry(path).or_default() |= deep;
+            let mut parts = path.components().map(|c| c.as_os_str());
+            if !parts.any(|p| p.eq_ignore_ascii_case(team::DIR)) {
+                *to.paths.entry(path).or_default() |= deep;
+            }
         }
     }
 
@@ -1946,7 +2405,8 @@ impl Worker {
             let Some(named) = old.file_name().and_then(|name| added.get(name)) else {
                 continue;
             };
-            let files = self.below(from);
+            let mut files = self.below(from);
+            files.retain(|path| self.zip_of(path).is_none());
             // empty files are alike, so they prove nothing
             if files.iter().all(|path| self.files[path].size == 0) {
                 continue;
@@ -1995,14 +2455,22 @@ impl Worker {
             let rest = path.strip_prefix(&below)?;
             Some(format!("{}{rest}", prefix(to)))
         };
-        let listed = self.move_lists(moved);
+        let was = self.origin_before(from, to);
+        let mut listed = self.move_lists(moved);
+        listed |= self.keep_origin(to, was);
         // moved in the index at once, so that nothing disappears while a folder is scanned
         let name = new.file_name().and_then(|n| n.to_str()).unwrap_or_default();
         if new.exists() && !renamed_case(new, root) && !scan::skipped(name) {
-            let mut paths = self.below(from);
-            paths.push(from.to_owned());
+            // what was packed goes when the new name is no zip any more
+            let unzipped =
+                self.files.contains_key(from) && packed::is_zip(from) && !packed::is_zip(to);
+            // a zip goes before what is packed in it, which it would otherwise drop
+            let mut paths = vec![from.to_owned()];
+            paths.extend(self.below(from));
             for path in paths {
-                if let Some(new) = moved(&path) {
+                if unzipped && path != from {
+                    self.drop_file(&path, changes);
+                } else if let Some(new) = moved(&path) {
                     self.move_file(&path, new, changes);
                 }
             }
@@ -2047,8 +2515,11 @@ impl Worker {
                 deep
             }
             Some(meta) => {
-                for old in self.below(&text) {
-                    self.drop_file(&old, changes);
+                // what is packed in a zip is left to `put`
+                if !(packed::is_zip(&text) && self.files.contains_key(&text)) {
+                    for old in self.below(&text) {
+                        self.drop_file(&old, changes);
+                    }
                 }
                 self.put(scan::file(text, &meta), changes);
                 false
@@ -2130,6 +2601,32 @@ mod tests {
         (indexer, rx)
     }
 
+    // here and not with the others: the switch is for the whole process
+    #[test]
+    fn switching_zips_off_drops_what_is_in_them_until_on_again() {
+        let dir = temp("zips");
+        let path = dir.join("lib").join("a.zip");
+        let mut zip = zip::ZipWriter::new(fs::File::create(path).unwrap());
+        let options = zip::write::SimpleFileOptions::default();
+        zip.start_file("in.png", options).unwrap();
+        zip.finish().unwrap();
+        let (indexer, updates) = start(&dir, || {});
+        indexer.add_folder(dir.join("lib"));
+        let count = |wanted| loop {
+            let update = updates.recv_timeout(Duration::from_secs(10)).unwrap();
+            if let Update::Library(library) = update
+                && library.files.len() == wanted
+            {
+                break;
+            }
+        };
+        count(2);
+        indexer.look_in_zips(false);
+        count(1);
+        indexer.look_in_zips(true);
+        count(2);
+    }
+
     #[test]
     fn recasing_a_network_path() {
         let recased = |path, root| recase(path, root).unwrap();
@@ -2185,8 +2682,10 @@ mod tests {
             scanning: None,
             scanner: mpsc::channel().0,
             classer: mpsc::channel().0,
+            lister: mpsc::channel().0,
             probe_at: None,
             events: mpsc::channel().0,
+            team: Team::default(),
             publish: Box::new(|_| {}),
         }
     }

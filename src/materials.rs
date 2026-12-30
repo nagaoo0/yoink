@@ -232,7 +232,7 @@ fn named(file: &File) -> Option<Named<'_>> {
 }
 
 /// the words of a name and where each starts, split at separators and camelCase
-fn words(stem: &str) -> Vec<(usize, &str)> {
+pub(crate) fn words(stem: &str) -> Vec<(usize, &str)> {
     let mut words = Vec::new();
     let mut from = 0;
     let mut lower = false;
@@ -250,7 +250,7 @@ fn words(stem: &str) -> Vec<(usize, &str)> {
 }
 
 /// "4k" or "4096"
-fn resolution(word: &str) -> Option<u32> {
+pub(crate) fn resolution(word: &str) -> Option<u32> {
     if let Some(k) = word.strip_suffix(['k', 'K']) {
         let k = k.parse().ok().filter(|k| (1..=16).contains(k));
         return k.map(|k: u32| k * 1024);

@@ -14,7 +14,7 @@ use crate::format::grouped;
 use crate::state::{CHIPS, Place, State, folder_name, parent_folder};
 use crate::theme::HIGHLIGHTS;
 use crate::widgets::{button, filled_button};
-use crate::{extensions, grid, looking, theme};
+use crate::{extensions, grid, looking, marking, origin_view, theme};
 
 fn mark() -> &'static Pixels {
     static MARK: OnceLock<Pixels> = OnceLock::new();
@@ -43,7 +43,7 @@ pub fn top_bar(s: &State, kit: &Kit) -> El {
             s.clear_query();
             tx.focus("search", false);
         })
-        .on_submit(State::reveal_selected)
+        .on_submit(State::open_selected)
         .on_key_preview(|s: &mut State, ev: &KeyEvent, tx| match ev.key {
             Key::Escape => {
                 s.escape();
@@ -93,6 +93,13 @@ pub fn top_bar(s: &State, kit: &Kit) -> El {
         .child(looking::button(s))
         .child(spacer())
         .child(highlights(s))
+        .child(
+            filled_button("open-commands", "Commands")
+                .h(theme::SEARCH_H)
+                .px(theme::GAP_WIDE)
+                .help("Commands (Ctrl+K)")
+                .on_press(State::open_commands),
+        )
         .child(
             filled_button("open-settings", "Settings")
                 .h(theme::SEARCH_H)
@@ -337,9 +344,17 @@ fn chip_label(label: &'static str, on: bool, empty: bool) -> El {
     })
 }
 
+/// whether the filter bar has the chip `i`
+pub fn chip_there(s: &State, i: usize) -> bool {
+    // nothing to filter in the whole library
+    let there = |&k: &Kind| s.lib.present[k as usize] && (s.show_code || k != Kind::Code);
+    CHIPS[i].1.iter().any(there) || s.chips[i]
+}
+
 pub fn filters(s: &State, kit: &Kit, layer: &mut Vec<El>) -> El {
     let any = s.filtered() || s.git_filter.is_some() || s.similar_to().is_some();
     let mut bar = row()
+        .key("filters")
         .w_full()
         .min_h(theme::FILTERS_H)
         .shrink_by(0.0)
@@ -354,9 +369,7 @@ pub fn filters(s: &State, kit: &Kit, layer: &mut Vec<El>) -> El {
                 .on_press(State::clear_chips),
         );
     for (i, (label, kinds)) in CHIPS.iter().enumerate() {
-        // nothing to filter in the whole library
-        let there = |&k: &Kind| s.lib.present[k as usize] && (s.show_code || k != Kind::Code);
-        if !kinds.iter().any(there) && !s.chips[i] {
+        if !chip_there(s, i) {
             continue;
         }
         let on = s.chips[i];
@@ -384,6 +397,8 @@ pub fn filters(s: &State, kit: &Kit, layer: &mut Vec<El>) -> El {
         );
     }
     bar = bar.child(extensions::filter(s, kit, layer));
+    bar = marking::filters(s, bar);
+    bar = bar.children(origin_view::filter(s, kit, layer));
     if !s.git.repos.is_empty() {
         for (change, key, label) in [
             (crate::git::Change::Modified, "git-changed", "Changed"),

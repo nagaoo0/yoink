@@ -1,12 +1,13 @@
 use rune::{Color, DragItem, El, Key, KeyEvent, ScrollSpec, Tx, col, el, icon, row, text};
 use rune_kit::glyphs::WARNING;
 use yoink::library::File;
+use yoink::packed;
 
 use crate::format::size_label;
 use crate::sources;
 use crate::state::{Place, State, folder_name};
 use crate::widgets::{filled_button, note, thumbnail};
-use crate::{context, list, scrollbar, theme};
+use crate::{context, list, marking, scrollbar, stacking, theme};
 
 pub fn add_folder_button(key: &'static str) -> El {
     filled_button(key, "Add folder")
@@ -245,9 +246,14 @@ fn tile(s: &State, i: usize, width: f32, height: f32, scale: f32) -> El {
     let format = extension(&name);
     let ink = theme::kind_color(file.kind);
     let side = width - 2.0 * theme::TILE_PAD;
-    let mut thumb = thumbnail(s, file, side * scale, false)
+    let thumb = thumbnail(s, file, side * scale, false)
         .size(side, side)
         .shrink_by(0.0);
+    let mut thumb = crate::hover::over(s, file, thumb, side * scale, scale);
+    if let Some(badge) = stacking::badge(s, file) {
+        let corner = Some(theme::GAP_TIGHT);
+        thumb = thumb.child(badge.pin(None, corner, corner, None));
+    }
     if let Some(change) = s.git.change_for(&file.path) {
         let letter = match change {
             crate::git::Change::Modified => "M",
@@ -264,6 +270,21 @@ fn tile(s: &State, i: usize, width: f32, height: f32, scale: f32) -> El {
                 .color(theme::accent_hover())
                 .help(change.words().to_owned()),
         );
+    }
+    if let Some(zip) = packed::zip_in(&s.lib.files, &file.path) {
+        thumb = thumb.child(
+            text("ZIP".to_owned())
+                .pin(Some(theme::GAP_TIGHT), Some(theme::GAP_TIGHT), None, None)
+                .px(theme::GAP_TIGHT)
+                .radius(theme::RADIUS)
+                .fill(theme::panel())
+                .font(theme::CAPTION)
+                .color(theme::accent_hover())
+                .help(format!("Inside {}", folder_name(zip))),
+        );
+    }
+    if let Some(mark) = s.lists.marks.get(&file.path) {
+        thumb = thumb.child(marking::pill(*mark));
     }
     if file.missing {
         thumb = thumb.opacity(theme::FADED);
@@ -319,6 +340,8 @@ fn tile(s: &State, i: usize, width: f32, height: f32, scale: f32) -> El {
         .radius(theme::RADIUS_TILE)
         .fill(if on {
             theme::selected()
+        } else if s.in_open_stack(file) {
+            theme::panel()
         } else {
             Color::TRANSPARENT
         })
@@ -342,7 +365,7 @@ fn tile(s: &State, i: usize, width: f32, height: f32, scale: f32) -> El {
             theme::line_strong()
         })
         .border(theme::LINE_W, Color::TRANSPARENT)
-        .child(thumb)
+        .child(stacking::plates(s, file, thumb, side))
         .child(col().w_full().h(theme::TILE_NAME_GAP))
         .child(title)
         .child(col().w_full().h(theme::TILE_FACTS_GAP))
@@ -372,14 +395,14 @@ pub fn file_item(s: &State, item: El, file: &File, scale: f32) -> El {
         })
         .on_double_press(move |s: &mut State, tx: &mut Tx| {
             s.click(&open, rune::Mods::NONE);
-            s.reveal_selected(tx);
+            s.open_selected(tx);
         })
         .on_secondary_press(move |s: &mut State, at, _| context::open(s, &menu, at))
         .on_key(|s: &mut State, ev: &KeyEvent, tx| {
             // enter shows the file rather than pressing it again
             let enter = ev.key == Key::Enter;
             if enter {
-                s.reveal_selected(tx);
+                s.open_selected(tx);
             }
             enter
         })

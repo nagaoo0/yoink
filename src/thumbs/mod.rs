@@ -6,11 +6,14 @@ mod blend;
 pub mod blender;
 pub mod cache;
 mod dae;
+pub mod extras;
 mod houdini;
 pub mod measure;
 pub mod mesh;
-mod picture;
+pub mod motion;
+pub(crate) mod picture;
 pub mod render;
+pub mod sky;
 mod substance;
 pub mod surface;
 #[cfg(test)]
@@ -19,6 +22,7 @@ mod video;
 pub mod worker;
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -30,7 +34,7 @@ use image::RgbaImage;
 use rune::Pixels;
 
 use crate::library::{File, Library, prefix};
-use crate::unreal;
+use crate::{packed, unreal};
 use blender::{Blender, Failure};
 use cache::{Cache, Row};
 use worker::{Answer, Worker};
@@ -40,7 +44,7 @@ pub const SIDE: u32 = 512;
 /// bump when the makers get better, so that cached pictures are made again
 pub const VERSION: u32 = 2;
 /// bump when the makers can read more, so that only files without a picture are tried again
-const ATTEMPT: u32 = 1;
+const ATTEMPT: u32 = 2;
 /// how much processor time one file may take
 pub const TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -147,6 +151,8 @@ fn is_stand_in(path: &Path) -> bool {
 
 /// makes a thumbnail in this process; the app does it through `worker`
 pub fn make(path: &Path) -> Result<RgbaImage, String> {
+    let real = packed::open(path).map_err(|e| e.to_string())?;
+    let path = real.path();
     if is_stand_in(path) {
         return Err(NOT_DOWNLOADED.into());
     }
@@ -630,7 +636,14 @@ fn blender_maker(shared: &Shared) {
             let Some(found) = &mut blender else {
                 return Some(Answer::Unavailable("needs Blender for a preview".into()));
             };
-            Some(match found.convert(Path::new(path)) {
+            let real = match packed::open(Path::new(path)) {
+                Ok(real) => real,
+                Err(e) if e.kind() == ErrorKind::StorageFull => {
+                    return Some(Answer::Unavailable(e.to_string()));
+                }
+                Err(e) => return Some(Answer::Failed(e.to_string())),
+            };
+            Some(match found.convert(real.path()) {
                 Ok(result) => worker.make(&result.to_string_lossy()),
                 Err(Failure::File(reason)) => Answer::Failed(reason),
                 Err(Failure::Unavailable(reason)) => Answer::Unavailable(reason),
@@ -800,6 +813,8 @@ fn planner(shared: &Arc<Shared>) {
             .files
             .iter()
             .filter(|f| has_maker(&f.path))
+            // packed ones are made when they come on screen, to spare the disk
+            .filter(|f| packed::zip_in(&library.files, &f.path).is_none())
             .inspect(|_| total += 1)
             .filter(|f| {
                 rows.get(&f.path)

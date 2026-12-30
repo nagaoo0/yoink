@@ -3,12 +3,15 @@
 use std::sync::Arc;
 
 use rune::Mods;
+use yoink::export::{Format, Preset, Turn};
 use yoink::indexer::{Collection, Lists, Update};
 use yoink::library::{File, Library};
+use yoink::origins::{Origin, Sell};
 
 use crate::about::Page;
 use crate::demo_grid;
 use crate::demo_sources;
+use crate::exporting;
 use crate::state::{Place, State};
 
 type Scene = (&'static str, fn(&mut State));
@@ -32,19 +35,37 @@ pub const SCENES: &[Scene] = &[
     ("offline", demo_grid::offline),
     ("offline-empty", demo_grid::offline_empty),
     ("list", demo_grid::list),
+    ("stacks", demo_grid::stacks),
+    ("stacks-open", demo_grid::stacks_open),
+    ("marks", demo_grid::marks),
+    ("marks-list", demo_grid::marks_list),
     ("scrolled", demo_grid::scrolled),
     ("extensions", demo_grid::extensions),
     ("file-menu", demo_grid::file_menu),
+    ("zip", demo_grid::zip),
     ("about", about),
     ("licence", licence),
+    ("licence-panel", licence_panel),
+    ("licence-edit", licence_edit),
     ("sources", demo_sources::sources),
     ("source-menu", demo_sources::menu),
     ("source-remove", demo_sources::remove),
+    ("team-share", crate::team_view::share_scene),
+    ("team-join", crate::team_view::join_scene),
     ("unreal", crate::unreal_info::scene),
     ("duplicates", crate::duplicates_view::scene),
     ("health", crate::health_view::scene),
+    ("inbox", crate::inbox_view::scene),
+    ("inbox-off", crate::inbox_view::scene_off),
     ("quick", crate::quick::scene),
     ("similar", crate::looking::scene),
+    ("presets", presets),
+    ("tabs", crate::tabs::scene),
+    ("commands", crate::commands::scene),
+    ("preset-editor", preset_editor),
+    ("compare", crate::compare::scene),
+    ("tour", crate::tour::scene),
+    ("tour-first", crate::tour::first_scene),
 ];
 
 const ROOT: &str = r"D:\Library";
@@ -91,6 +112,7 @@ pub fn load(s: &mut State, names: &[String]) {
     s.tree.set_expanded(&format!(r"{ROOT}\Characters"), true);
     let collection = |id, name: &str, members: &[usize]| Collection {
         query: None,
+        shared: false,
         id,
         name: name.into(),
         files: Arc::new(
@@ -117,7 +139,10 @@ pub fn load(s: &mut State, names: &[String]) {
 
 // searches on the spot: a snapshot does not wait for the search thread
 pub fn refresh(s: &mut State) {
-    let hits = s.lib.search(&s.wanted());
+    let mut hits = s.lib.search(&s.wanted());
+    if s.wants_stacks() {
+        yoink::stacks::stack(&mut hits, &s.lib);
+    }
     s.show(hits);
     // and again off the thread, or an older request would land on top
     s.query_changed();
@@ -218,8 +243,37 @@ fn nomatch(s: &mut State) {
     refresh(s);
 }
 
-fn empty(s: &mut State) {
+pub fn empty(s: &mut State) {
     s.apply(Update::Library(Arc::default()));
+}
+
+fn presets(s: &mut State) {
+    one(s);
+    s.details_open = Some(true);
+    s.settings.presets = vec![
+        Preset {
+            name: "Game props".into(),
+            target: exporting::UNREAL.into(),
+            side: 2048,
+            ..Preset::default()
+        },
+        Preset {
+            name: "Client delivery".into(),
+            target: exporting::FOLDER.into(),
+            folder: r"E:\Projects\Castle\Delivery\Models".into(),
+            format: Some(Format::Png),
+            scale: 0.01,
+            turn: Turn::YToZ,
+            ..Preset::default()
+        },
+    ];
+    s.exporting.menu = true;
+}
+
+fn preset_editor(s: &mut State) {
+    presets(s);
+    s.exporting.menu = false;
+    s.edit_preset(Some(1));
 }
 
 fn about(s: &mut State) {
@@ -230,4 +284,38 @@ fn about(s: &mut State) {
 fn licence(s: &mut State) {
     demo(s);
     s.about = Some(Page::Licence);
+}
+
+// one file, its licence set on the folder, sent to two places
+fn licence_panel(s: &mut State) {
+    demo(s);
+    s.set_place(Place::Folder(format!(r"{ROOT}\Characters\Knight")));
+    refresh(s);
+    s.click(
+        &format!(r"{ROOT}\Characters\Knight\knight_armor.obj"),
+        Mods::NONE,
+    );
+    s.details_open = Some(true);
+    // so that the sections below it are in the picture
+    s.preview_h = crate::theme::PREVIEW_MIN;
+    let file = s.selection.paths().remove(0);
+    let mut lists = Lists::clone(&s.lists);
+    let records = Arc::make_mut(&mut lists.records);
+    records.set_origin(
+        &format!(r"{ROOT}\Characters\Knight"),
+        Origin {
+            source: "https://sketchfab.com/3d-models/knight-armour-set-4f1c".into(),
+            licence: "CC BY".into(),
+            sell: Sell::Credit,
+        },
+    );
+    records.add_sent(&file, "Unreal: CastleSiege", 1_796_000_000);
+    records.add_sent(&file, "Blender", 1_794_000_000);
+    s.apply(Update::Lists(Arc::new(lists)));
+    refresh(s);
+}
+
+fn licence_edit(s: &mut State) {
+    licence_panel(s);
+    s.edit_licence();
 }

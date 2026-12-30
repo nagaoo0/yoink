@@ -9,6 +9,7 @@ use crate::format::grouped;
 use crate::scrollbar::kit_style;
 use crate::sources;
 use crate::state::{Place, SECTIONS, State, folder_name};
+use crate::team_view;
 use crate::theme;
 use crate::widgets::button;
 
@@ -161,6 +162,7 @@ pub fn sidebar(s: &State, kit: &Kit) -> El {
     }
     side = side.child(crate::duplicates_view::sidebar(s));
     side = side.child(crate::health_view::sidebar(s));
+    side = side.child(crate::inbox_view::sidebar(s));
     if let Some(section) = crate::queued::sidebar(s) {
         side = side.child(section);
     }
@@ -176,9 +178,13 @@ fn favourites(s: &State, kit: &Kit) -> El {
         .filter(|f| s.lib.dirs.binary_search(f).is_ok())
         .map(|folder| {
             let on = s.place == Place::Folder(folder.clone());
-            let target = folder.clone();
+            let (target, behind) = (folder.clone(), folder.clone());
             item(format!("favourite-{folder}"), folder_name(folder), on)
                 .on_press(move |s: &mut State| s.set_place(Place::Folder(target.clone())))
+                .on_middle_press(move |s: &mut State, tx: &mut Tx| {
+                    tx.instant();
+                    s.open_in_tab(Place::Folder(behind.clone()));
+                })
         })
         .collect::<Vec<_>>();
     if rows.is_empty() {
@@ -213,6 +219,7 @@ fn folders(s: &State, kit: &Kit) -> El {
     };
     let (lib, offline, show_code) = (s.lib.clone(), s.lib.clone(), s.show_code);
     let favourites = s.lists.clone();
+    let (team, me) = (s.lists.clone(), s.team.name.clone());
     // what a row has left for letters after its chevron, icon and count
     let room = s.sidebar_w - 2.0 * theme::GAP - theme::TREE_COUNT_W - 3.0 * theme::ICON - 20.0;
     Tree::new(
@@ -225,8 +232,18 @@ fn folders(s: &State, kit: &Kit) -> El {
         let room = room - r.depth as f32 * theme::TREE_INDENT;
         let room = (room / theme::TREE_LETTER_W).max(12.0) as usize;
         let starred = favourites.favourites.iter().any(|f| f == r.id);
-        let item = TreeItem::new(cut(name, room))
-            .trailing(count_or_star(r.id, name, &lib, show_code, starred));
+        let mut end = count_or_star(r.id, name, &lib, show_code, starred);
+        let mut room = room;
+        if let Some(status) = team_view::status(&team, &me, r.id) {
+            room = room.saturating_sub(2);
+            end = row()
+                .h_full()
+                .shrink_by(0.0)
+                .center_y()
+                .child(team_view::mark(status))
+                .child(end);
+        }
+        let item = TreeItem::new(cut(name, room)).trailing(end);
         if lib.offline.iter().any(|root| root == r.id) {
             item.icon(&WARNING).icon_color(theme::danger())
         } else {
@@ -243,8 +260,15 @@ fn folders(s: &State, kit: &Kit) -> El {
         } else {
             name.clone()
         };
-        let mut e = e.hover_group().help(help);
-        if source {
+        let behind = Place::Folder(r.id.to_owned());
+        let mut e =
+            e.hover_group()
+                .help(help)
+                .on_middle_press(move |s: &mut State, tx: &mut Tx| {
+                    tx.instant();
+                    s.open_in_tab(behind.clone());
+                });
+        if source || team_view::joined(&s.lists, r.id) {
             let root = r.id.to_owned();
             e = e.on_secondary_press(move |s: &mut State, press, _| {
                 s.open_source_menu(&root, press);
@@ -348,6 +372,10 @@ fn collections(s: &State, kit: &Kit) -> Vec<El> {
                         s.browse.drop_over = None;
                     }
                 })
+                .children(
+                    c.shared
+                        .then(|| team_view::mark("Shared with your team".into())),
+                )
                 .child(
                     text(if c.query.is_some() {
                         "live".to_owned()
@@ -358,16 +386,25 @@ fn collections(s: &State, kit: &Kit) -> Vec<El> {
                     .color(theme::text_dim()),
                 )
                 .on_press(move |s: &mut State| s.set_place(Place::Collection(id)))
+                .on_middle_press(move |s: &mut State, tx: &mut Tx| {
+                    tx.instant();
+                    s.open_in_tab(Place::Collection(id));
+                })
                 .on_double_press(move |s: &mut State, _: &mut Tx| s.start_rename(id)),
         );
         if open {
             let action = |key: &'static str, label: &'static str| {
                 button(key, label).child(text(label).font(theme::LABEL).color(theme::text_dim()))
             };
+            let share = team_view::can_share(s, c).then(|| {
+                action("share-collection", "Share with team")
+                    .on_press(move |s: &mut State| team_view::share_collection(s, id))
+            });
             rows.push(
                 row()
                     .w_full()
                     .shrink_by(0.0)
+                    .flex_wrap()
                     .child(
                         action("rename-collection", "Rename")
                             .on_press(move |s: &mut State| s.start_rename(id)),
@@ -375,7 +412,8 @@ fn collections(s: &State, kit: &Kit) -> Vec<El> {
                     .child(
                         action("delete-collection", "Delete")
                             .on_press(move |s: &mut State| s.confirm_delete = Some(id)),
-                    ),
+                    )
+                    .children(share),
             );
         }
     }

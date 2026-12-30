@@ -7,7 +7,9 @@ use std::path::Path;
 use image::codecs::jpeg::JpegEncoder;
 use image::error::ImageError;
 use image::imageops::FilterType;
-use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, RgbaImage, imageops};
+use image::{
+    DynamicImage, ImageBuffer, ImageDecoder, ImageFormat, ImageReader, RgbaImage, imageops,
+};
 
 use super::SIDE;
 
@@ -164,6 +166,12 @@ fn tone_map(mut image: DynamicImage, side: u32) -> RgbaImage {
     }
     // shrunk before anything copies it: a 19k sky is gigabytes as it is
     if image.width().max(image.height()) > side {
+        // resize cuts floats off at 1, and the exposure below makes up for any scale
+        match &mut image {
+            DynamicImage::ImageRgb32F(floats) => under_one(floats),
+            DynamicImage::ImageRgba32F(floats) => under_one(floats),
+            _ => {}
+        }
         image = image.resize(side, side, FilterType::Triangle);
     }
     let image = image.into_rgba32f();
@@ -188,6 +196,19 @@ fn tone_map(mut image: DynamicImage, side: u32) -> RgbaImage {
             (a * 255.0 + 0.5) as u8,
         ])
     })
+}
+
+/// scales the colours, not the alpha, until the largest is at most 1
+fn under_one<P: image::Pixel<Subpixel = f32>>(floats: &mut ImageBuffer<P, Vec<f32>>) {
+    let colours = |p: &P| p.channels()[..3].iter().copied().fold(0.0, f32::max);
+    let largest = floats.pixels().map(colours).fold(0.0, f32::max);
+    if largest > 1.0 {
+        for pixel in floats.pixels_mut() {
+            pixel.channels_mut()[..3]
+                .iter_mut()
+                .for_each(|c| *c /= largest);
+        }
+    }
 }
 
 fn svg(path: &Path, side: u32) -> Result<RgbaImage, String> {
@@ -565,6 +586,16 @@ fn psd<R: Read + Seek>(file: &mut R, length: u64, side: u32) -> Result<RgbaImage
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn highlights_keep_apart_when_a_float_picture_is_shrunk() {
+        let halves = image::Rgb32FImage::from_fn(64, 16, |x, _| {
+            image::Rgb([if x < 32 { 2.0 } else { 8.0 }; 3])
+        });
+        let small = tone_map(DynamicImage::ImageRgb32F(halves), 16);
+        let [left, right] = [small.get_pixel(2, 2)[0], small.get_pixel(13, 2)[0]];
+        assert!(left + 50 < right, "{left} {right}");
+    }
 
     /// a psd of 4 by 2 pixels; `planes` holds the channels one after another
     fn build(

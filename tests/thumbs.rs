@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread::sleep;
@@ -115,6 +116,27 @@ fn names_with_separators_are_refused_without_starting_a_worker() {
             "{name:?}"
         );
     }
+}
+
+#[test]
+fn packed_files_get_pictures() {
+    let temp = Temp::new("packed");
+    let path = temp.path("props.zip");
+    let mut zip = zip::ZipWriter::new(fs::File::create(&path).unwrap());
+    let png = fs::read(temp.path("good.png")).unwrap();
+    let obj: &[u8] = b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n";
+    for (name, content) in [("in/good.png", &png[..]), ("triangle.obj", obj)] {
+        let options = zip::write::SimpleFileOptions::default();
+        zip.start_file(name, options).unwrap();
+        zip.write_all(content).unwrap();
+    }
+    zip.finish().unwrap();
+    let mut worker = Worker::new(YOINK.into(), TIMEOUT);
+    let good = picture(worker.make(&format!(r"{path}\in\good.png")));
+    assert_eq!(good.dimensions(), (512, 256));
+    picture(worker.make(&format!(r"{path}\triangle.obj")));
+    let gone = worker.make(&format!(r"{path}\gone.png"));
+    assert!(matches!(gone, Answer::Failed(_)), "{gone:?}");
 }
 
 #[test]

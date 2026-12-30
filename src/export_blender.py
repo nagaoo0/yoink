@@ -1,5 +1,6 @@
 # started by yoink: blender ... --python this.py -- job.json
 import json
+import math
 import os
 import re
 import shutil
@@ -7,6 +8,7 @@ import sys
 
 import bmesh
 import bpy
+from mathutils import Matrix
 
 IMAGES = {"png", "jpg", "jpeg", "tga", "bmp", "tif", "tiff", "exr", "hdr", "webp", "dds", "psd"}
 SOUNDS = {"wav", "mp3", "ogg", "flac", "aif", "aiff"}
@@ -46,6 +48,22 @@ def import_model(path, kind):
         bpy.ops.wm.alembic_import(filepath=path, as_background_job=False)
     else:
         raise ValueError("Blender cannot import this type")
+
+
+# scale and turn what an import brought, by its topmost objects
+def place(new, name, scale, turn):
+    matrix = Matrix.Rotation(math.radians(turn), 4, "X") @ Matrix.Scale(scale, 4)
+    holder = None
+    for obj in [o for o in new if o.parent not in new]:
+        # keys and constraints would overwrite the object's own place, so a parent has it
+        if obj.animation_data or obj.constraints:
+            if holder is None:
+                holder = bpy.data.objects.new(name, None)
+                holder.matrix_basis = matrix
+                bpy.context.scene.collection.objects.link(holder)
+            obj.parent = holder
+        else:
+            obj.matrix_basis = matrix @ obj.matrix_basis
 
 
 def add_image(path):
@@ -290,7 +308,7 @@ def add_material(spec, number, failed):
     add_sphere(build_material(spec["name"], images, spec["directx"]), number)
 
 
-def run(files, materials):
+def run(files, materials, scale=1.0, turn=0):
     if fresh:
         remove_default_cube()
     failed = []
@@ -319,6 +337,8 @@ def run(files, materials):
                 import_model(path, kind)
                 if set(bpy.data.objects) == before:
                     raise ValueError("nothing was imported")
+            if kind not in IMAGES | SOUNDS and (scale != 1 or turn):
+                place(set(bpy.data.objects) - before, os.path.basename(path), scale, turn)
         except Exception as error:
             lines = str(error).strip().splitlines() or [type(error).__name__]
             failed.append((path, lines[-1]))

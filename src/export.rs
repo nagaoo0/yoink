@@ -19,14 +19,23 @@ use serde_json::{Value, json};
 use socket2::{Domain, Protocol, Socket, Type};
 
 use crate::materials::Material;
+use crate::packed;
 
 #[path = "export_stage.rs"]
 mod stage;
 use stage::Stage;
+pub(crate) use stage::free_space;
 
 #[path = "export_apps.rs"]
 mod apps;
 pub use apps::App;
+
+#[path = "export_model.rs"]
+mod model;
+
+#[path = "export_preset.rs"]
+mod preset;
+pub use preset::{Format, Preset, Turn};
 
 // --- shared ---
 
@@ -49,7 +58,7 @@ fn extension(path: &Path) -> String {
 }
 
 /// a number that differs between calls and between runs
-fn unique() -> u128 {
+pub(crate) fn unique() -> u128 {
     static COUNT: AtomicU32 = AtomicU32::new(0);
     let nanos = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -83,6 +92,7 @@ fn as_text(files: &[PathBuf]) -> Result<Vec<&str>, String> {
 pub struct Sending {
     pub files: Vec<PathBuf>,
     pub materials: Vec<Material>,
+    pub preset: Option<Preset>,
 }
 
 impl From<Vec<PathBuf>> for Sending {
@@ -94,19 +104,25 @@ impl From<Vec<PathBuf>> for Sending {
     }
 }
 
-/// copies of the files and then of every map, and the materials with the copies as their maps
-fn stage_all(files: &[PathBuf], materials: &[Material]) -> Result<(Stage, Vec<Material>), String> {
+/// copies of the files and then of every map, and the materials with the copies as their maps.
+/// last, what the preset could not change. models are left to the import scripts
+fn stage_all(
+    files: &[PathBuf],
+    materials: &[Material],
+    preset: Option<&Preset>,
+) -> Result<(Stage, Vec<Material>, Vec<String>), String> {
     let mut materials = materials.to_vec();
     let maps = materials.iter().flat_map(|m| &m.maps).map(|m| &m.path);
     let all: Vec<PathBuf> = files.iter().chain(maps).cloned().collect();
-    let stage = Stage::make(&all)?;
+    let mut stage = Stage::make(&all)?;
+    let notes = preset.map_or_else(Vec::new, |p| preset::apply(&mut stage, p, false, true));
     // also for the maps: json cannot hold a name that is not unicode
     as_text(&stage.files)?;
     let maps = materials.iter_mut().flat_map(|m| &mut m.maps);
     for (map, copy) in maps.zip(&stage.files[files.len()..]) {
         map.path.clone_from(copy);
     }
-    Ok((stage, materials))
+    Ok((stage, materials, notes))
 }
 
 /// such as "2 files", "1 material" or "2 files and 1 material"
@@ -183,18 +199,18 @@ fn versions_in(foundation: &Path) -> Vec<PathBuf> {
 /// which it only reads
 const CACHED: &[&str] = &["abc", "usd", "usda", "usdc", "usdz"];
 
-/// copies of the files, and a temp folder with the script and the job it imports
-fn stage_blender_job(sending: &Sending) -> Result<(Stage, PathBuf), String> {
+/// copies of the files, a temp folder with the script and the job it imports, and notes
+fn stage_blender_job(sending: &Sending) -> Result<(Stage, PathBuf, Vec<String>), String> {
     let (known, unknown): (Vec<PathBuf>, Vec<PathBuf>) = sending
         .files
         .iter()
         .cloned()
         .partition(|f| BLENDER_TYPES.contains(&extension(f).as_str()));
-    let (stage, materials) = stage_all(&known, &sending.materials)?;
+    let preset = sending.preset.as_ref();
+    let (stage, materials, notes) = stage_all(&known, &sending.materials, preset)?;
     let originals = known.iter().map(|f| {
-        CACHED
-            .contains(&extension(f).as_str())
-            .then_some(f.as_path())
+        // a packed one is not on disk
+        (CACHED.contains(&extension(f).as_str()) && f.is_file()).then_some(f.as_path())
     });
     let mut list: Vec<(String, Option<&Path>)> = as_text(&stage.files[..known.len()])?
         .into_iter()
@@ -203,12 +219,13 @@ fn stage_blender_job(sending: &Sending) -> Result<(Stage, PathBuf), String> {
         .collect();
     // those it cannot take go by name only, so that Blender can list them
     list.extend(unknown.iter().map(|f| (name_of(f), None)));
-    let job = json!({"files": list, "materials": materials}).to_string();
+    let (scale, turn) = preset::placing(preset);
+    let job = json!({"files": list, "materials": materials, "scale": scale, "turn": turn});
     let folder = temp_folder()?;
     fs::write(folder.join("import.py"), BLENDER_SCRIPT)
-        .and_then(|()| fs::write(folder.join("job.json"), job))
+        .and_then(|()| fs::write(folder.join("job.json"), job.to_string()))
         .map_err(|e| format!("Cannot write to the temp folder: {e}"))?;
-    Ok((stage, folder))
+    Ok((stage, folder, notes))
 }
 
 /// the command for an import of copies of the files. `before` and `after` are extra switches
@@ -218,8 +235,8 @@ fn blender_command(
     before: &[&str],
     after: &[&str],
     sending: &Sending,
-) -> Result<Command, String> {
-    let (_, folder) = stage_blender_job(sending)?;
+) -> Result<(Command, Vec<String>), String> {
+    let (_, folder, notes) = stage_blender_job(sending)?;
     let mut command = Command::new(exe);
     command
         .args(before)
@@ -229,7 +246,7 @@ fn blender_command(
         .args(after)
         .arg("--")
         .arg(folder.join("job.json"));
-    Ok(command)
+    Ok((command, notes))
 }
 
 const BLENDER_BRIDGE: &str = include_str!("export_blender_bridge.py");
@@ -378,11 +395,12 @@ pub fn send_to_blender(sending: &Sending) -> Result<String, String> {
     // before looking, so that someone who always has Blender open gets it too
     install_blender_bridge();
     if blender_running() {
-        let (stage, folder) = stage_blender_job(sending)?;
+        let (stage, folder, notes) = stage_blender_job(sending)?;
         let accepted = send_to_open_blender(&folder.join("job.json"));
         let _ = fs::remove_dir_all(&folder);
         // once accepted Blender may still be reading the copies, a later export removes them
         if accepted {
+            message += &preset::after(&notes);
             return Ok(message.replacen("sent to", "sent to the open", 1));
         }
         stage.remove();
@@ -394,14 +412,15 @@ pub fn send_to_blender(sending: &Sending) -> Result<String, String> {
         .into_iter()
         .next()
         .ok_or("Blender was not found. Install it from blender.org, then try again.")?;
-    blender_command(&exe, &[], &[], sending)?
+    let (mut command, notes) = blender_command(&exe, &[], &[], sending)?;
+    command
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| format!("Blender did not start: {e}"))?;
-    Ok(message)
+    Ok(message + &preset::after(&notes))
 }
 
 // --- unreal ---
@@ -611,7 +630,16 @@ fn send_on(group: SocketAddrV4, editor: &Editor, sending: &Sending) -> Result<St
     if known.is_empty() && sending.materials.is_empty() {
         return Err("Unreal cannot import any of the selected files".into());
     }
-    let (stage, materials) = stage_all(&known, &sending.materials)?;
+    let preset = sending.preset.as_ref();
+    let (stage, materials, mut notes) = stage_all(&known, &sending.materials, preset)?;
+    let (scale, turn) = preset::placing(preset);
+    // the importers of these take no scale or turn
+    if (scale, turn) != (1.0, 0) {
+        let plain = known
+            .iter()
+            .filter(|f| CACHED.contains(&extension(f).as_str()));
+        notes.extend(plain.map(|f| format!("{} (scale and turn not applied)", name_of(f))));
+    }
     let folder = temp_folder()?;
     let report = folder.join("report.json");
     let job = folder.join("job.json");
@@ -620,6 +648,8 @@ fn send_on(group: SocketAddrV4, editor: &Editor, sending: &Sending) -> Result<St
         "files": files,
         "materials": materials,
         "report": report.to_string_lossy(),
+        "scale": scale,
+        "turn": turn,
     })
     .to_string();
     let script = folder.join("import.py");
@@ -653,7 +683,8 @@ fn send_on(group: SocketAddrV4, editor: &Editor, sending: &Sending) -> Result<St
         let why = answer["result"].as_str().unwrap_or("no reason given");
         return Err(format!("Unreal could not run the import: {why}"));
     };
-    summary(&editor.project, &results, known.len(), unknown.len())
+    let message = summary(&editor.project, &results, known.len(), unknown.len())?;
+    Ok(message + &preset::after(&notes))
 }
 
 /// the report has a row per file and then one per material: name, state and why
@@ -754,7 +785,9 @@ pub fn open_in(program: &Program, files: &[PathBuf]) -> Result<String, String> {
             "Choose the program itself for {name}, not a script"
         ));
     }
-    for batch in batches(&program.exe, files) {
+    // a program cannot reach into a zip
+    let real = packed::keep(files).map_err(|e| format!("Cannot open in {name}: {e}"))?;
+    for batch in batches(&program.exe, &real) {
         Command::new(&program.exe)
             .args(batch)
             .stdin(Stdio::null())
@@ -763,7 +796,11 @@ pub fn open_in(program: &Program, files: &[PathBuf]) -> Result<String, String> {
             .spawn()
             .map_err(|e| format!("{name} did not start: {e}"))?;
     }
-    Ok(format!("{} opened in {name}", files_text(files.len())))
+    let mut message = format!("{} opened in {name}", files_text(files.len()));
+    if real != files {
+        message += ". Files from a ZIP were opened as temporary copies";
+    }
+    Ok(message)
 }
 
 // --- copy to folder ---
@@ -825,7 +862,7 @@ fn in_library(folder: &Path, roots: &[PathBuf]) -> io::Result<bool> {
 }
 
 /// "name.ext", then "name (2).ext" and so on
-fn numbered(folder: &Path, name: &OsStr, n: u32) -> PathBuf {
+pub(crate) fn numbered(folder: &Path, name: &OsStr, n: u32) -> PathBuf {
     if n == 1 {
         return folder.join(name);
     }
@@ -882,16 +919,17 @@ fn copy_one(
     let name = source
         .file_name()
         .ok_or_else(|| io::Error::other("not a file"))?;
-    if !source.metadata()?.is_file() {
+    let real = packed::open_alone(source)?;
+    if !real.path().metadata()?.is_file() {
         return Err(io::Error::other("not a file"));
     }
-    let mut from = File::open(source)?;
+    let mut from = File::open(real.path())?;
     let repeated = !taken.insert(name.to_string_lossy().to_lowercase());
     // a second selected file of one name never replaces the first
     if on_conflict == OnConflict::Replace && !repeated {
         let target = folder.join(name);
         let existed = target.symlink_metadata().is_ok();
-        if existed && fs::canonicalize(&target).ok() == fs::canonicalize(source).ok() {
+        if existed && fs::canonicalize(&target).ok() == fs::canonicalize(real.path()).ok() {
             return Ok(Copied::Skipped);
         }
         copy_over(&mut from, &target)?;
@@ -916,6 +954,33 @@ fn copy_one(
         }
     }
     Ok(Copied::New)
+}
+
+/// changed copies waiting to go into a folder
+#[derive(Clone, Debug, PartialEq)]
+pub struct Made {
+    pub files: Vec<PathBuf>,
+    // the temp folder that holds them
+    root: PathBuf,
+    /// what could not be changed, empty when all went well
+    pub note: String,
+}
+
+impl Made {
+    pub fn remove(&self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+/// copies of the files, changed as the preset says
+pub fn make(files: &[PathBuf], preset: &Preset) -> Result<Made, String> {
+    let mut stage = Stage::make(files)?;
+    let notes = preset::apply(&mut stage, preset, true, false);
+    Ok(Made {
+        files: stage.files.clone(),
+        root: stage.root().to_path_buf(),
+        note: preset::left(&notes),
+    })
 }
 
 /// copies into a folder outside the library's roots
@@ -1024,7 +1089,7 @@ pub fn copy_into_library(folder: &Path, files: &[PathBuf]) -> Result<String, Str
 
 fn copy_tree(folder: &Path, files: &[PathBuf]) -> Result<String, String> {
     for file in files {
-        if !file.is_file() {
+        if !packed::exists(file) {
             return Err(format!("{} is missing on disk", name_of(file)));
         }
     }
@@ -1152,6 +1217,25 @@ mod tests {
                 .flatten()
                 .all(|e| { !e.file_name().to_string_lossy().ends_with(".part") })
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_packed_file_is_copied_out_under_its_name() {
+        let root = folder("packed");
+        let library = root.join("library");
+        fs::create_dir(&library).unwrap();
+        let path = library.join("a.zip");
+        let mut zip = zip::ZipWriter::new(fs::File::create(&path).unwrap());
+        let options = zip::write::SimpleFileOptions::default();
+        zip.start_file("in/x.txt", options).unwrap();
+        io::Write::write_all(&mut zip, b"packed").unwrap();
+        zip.finish().unwrap();
+        let out = root.join("out");
+        fs::create_dir(&out).unwrap();
+        let packed = path.join(r"in\x.txt");
+        copy_to(&out, &[packed], OnConflict::Skip, &[library]).unwrap();
+        assert_eq!(read(out.join("x.txt")), "packed");
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -1492,8 +1576,12 @@ mod tests {
         let (library, files) = models();
         let materials = sets(&library);
         let before = listing(&library);
-        let sending = Sending { files, materials };
-        let command = blender_command(Path::new("blender"), &[], &[], &sending).unwrap();
+        let sending = Sending {
+            files,
+            materials,
+            preset: None,
+        };
+        let (command, _) = blender_command(Path::new("blender"), &[], &[], &sending).unwrap();
         let args: Vec<String> = command
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
@@ -1528,7 +1616,11 @@ mod tests {
         let group = SocketAddrV4::new(Ipv4Addr::new(239, 0, 0, 1), 47_613);
         let server = fake_editor(group, "Game", true);
         let editors = editors_on(group, Duration::from_secs(2)).unwrap();
-        let sending = Sending { files, materials };
+        let sending = Sending {
+            files,
+            materials,
+            preset: None,
+        };
         let message = send_on(group, &editors[0], &sending).unwrap();
         assert_eq!(message, "3 files and 2 materials sent to Unreal (Game)");
         let text = server.join().unwrap().replace("\\\\", "\\").to_lowercase();
@@ -1538,6 +1630,46 @@ mod tests {
         );
         assert!(text.contains("yoink-export"), "{text}");
         assert_eq!(listing(&library), before);
+    }
+
+    fn placed() -> Sending {
+        let files = vec![file(folder("placed").join("a.usda"), "#usda 1.0\n")];
+        let preset = Some(Preset {
+            scale: 0.01,
+            turn: Turn::YToZ,
+            ..Preset::default()
+        });
+        Sending {
+            files,
+            preset,
+            ..Sending::default()
+        }
+    }
+
+    fn assert_placed(job: &str) {
+        let said = job.contains(r#""scale":0.01"#) && job.contains(r#""turn":90"#);
+        assert!(said, "{job}");
+    }
+
+    #[test]
+    fn blender_is_told_the_scale_and_turn() {
+        let (stage, temp, _) = stage_blender_job(&placed()).unwrap();
+        assert_placed(&fs::read_to_string(temp.join("job.json")).unwrap());
+        stage.remove();
+        fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[test]
+    fn unreal_is_told_the_scale_and_turn() {
+        let group = SocketAddrV4::new(Ipv4Addr::new(239, 0, 0, 1), 47_615);
+        let server = fake_editor(group, "Game", true);
+        let editors = editors_on(group, Duration::from_secs(2)).unwrap();
+        let message = send_on(group, &editors[0], &placed()).unwrap();
+        assert_eq!(
+            message,
+            "1 file sent to Unreal (Game). Left as is: a.usda (scale and turn not applied)"
+        );
+        assert_placed(&server.join().unwrap());
     }
 
     #[test]
@@ -1617,6 +1749,7 @@ mod tests {
             ];
             let status = blender_command(&exe, &quiet, &after, &files.clone().into())
                 .unwrap()
+                .0
                 .status()
                 .unwrap();
             assert!(status.success());

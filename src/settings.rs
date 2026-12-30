@@ -4,7 +4,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use yoink::export::Program;
+use yoink::export::{Preset, Program};
 
 use crate::theme::Highlight;
 
@@ -14,6 +14,7 @@ pub struct Settings {
     pub highlight: Highlight,
     /// programs the user added to the export list
     pub programs: Vec<Program>,
+    pub presets: Vec<Preset>,
     /// name of the last export target
     pub target: String,
     /// the order of the grid, by its name in the sort menu
@@ -21,8 +22,14 @@ pub struct Settings {
     pub sort_descending: bool,
     /// rows rather than tiles
     pub list: bool,
+    /// every file on its own rather than versions, lods and sizes stacked
+    pub stacks_off: bool,
+    /// whether looking inside zip files is turned off
+    pub zips_off: bool,
     /// whether the intro video at start is turned off
     pub intro_off: bool,
+    /// the tour of the first start is over
+    pub toured: bool,
     /// whether the daily look for a newer version is turned off
     pub update_check_off: bool,
     /// when it last looked, in seconds since 1970
@@ -45,8 +52,22 @@ pub struct Settings {
     pub show_ignored: Vec<String>,
     /// skip the intro and fades
     pub no_animations: bool,
+    /// whether resting the pointer on a thumbnail leaves it still
+    pub hover_off: bool,
     /// keys that open quick search from any program; none is the default, empty is off
     pub quick_shortcut: Option<String>,
+    /// new downloads are looked for; off at first, as the folder was never given to yoink
+    pub inbox_on: bool,
+    /// the folder watched; none is the windows downloads folder
+    pub inbox_folder: Option<String>,
+    /// whether a zip stays in downloads once unpacked
+    pub inbox_keep_zips: bool,
+    /// the hdr picture that lights 3d previews; none is the built in light
+    pub light: Option<String>,
+    /// degrees it is turned round the model
+    pub light_turn: f32,
+    /// whether it shows behind the model too
+    pub light_behind: bool,
 }
 
 fn file(data_dir: &Path) -> PathBuf {

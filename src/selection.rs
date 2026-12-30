@@ -6,6 +6,7 @@ use std::sync::Arc;
 use yoink::library::{File, Kind};
 
 // a file that hashes by its path, so lookups by path cost no copies
+#[derive(Clone)]
 struct Picked(Arc<File>);
 
 impl Borrow<str> for Picked {
@@ -33,7 +34,7 @@ fn mark_of(file: &Arc<File>) -> u64 {
     (Arc::as_ptr(file) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Selection {
     files: HashSet<Picked>,
     bytes: u64,
@@ -145,9 +146,7 @@ impl Selection {
             self.empty();
             self.insert(shown[at].clone());
         } else if let Some(old) = self.files.take(path) {
-            self.bytes -= old.0.size;
-            self.mark = self.mark.wrapping_sub(mark_of(&old.0));
-            self.kinds[old.0.kind as usize] -= 1;
+            self.forget(&old.0);
         } else {
             self.insert(shown[at].clone());
         }
@@ -158,6 +157,26 @@ impl Selection {
         self.files.reserve(shown.len());
         for file in shown {
             self.insert(file.clone());
+        }
+    }
+
+    /// takes out `hidden`, and selects `front` instead if any of them was selected
+    pub fn fold(&mut self, hidden: &[Arc<File>], front: &Arc<File>) {
+        let mut any = false;
+        for file in hidden {
+            if let Some(old) = self.files.take(file.path.as_str()) {
+                self.forget(&old.0);
+                any = true;
+            }
+        }
+        if any {
+            self.insert(front.clone());
+        }
+        // a shift click goes from where the hidden file was folded away
+        if let Some((_, anchor)) = &mut self.anchor
+            && hidden.iter().any(|f| f.path == *anchor)
+        {
+            anchor.clone_from(&front.path);
         }
     }
 
@@ -190,6 +209,13 @@ impl Selection {
         self.bytes = 0;
         self.mark = 0;
         self.kinds = Default::default();
+    }
+
+    // counts out a file that was taken from the set
+    fn forget(&mut self, file: &Arc<File>) {
+        self.bytes -= file.size;
+        self.mark = self.mark.wrapping_sub(mark_of(file));
+        self.kinds[file.kind as usize] -= 1;
     }
 
     fn insert(&mut self, file: Arc<File>) {

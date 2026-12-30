@@ -7,6 +7,7 @@ use rune::{El, Key, KeyEvent, Tx, col, icon, row, text};
 use rune_kit::TextInput;
 use rune_kit::glyphs::CLOSE;
 use yoink::indexer::Lists;
+use yoink::marks::Mark;
 
 use crate::format::grouped;
 use crate::related::section;
@@ -18,23 +19,27 @@ use crate::widgets::button;
 const SUGGESTIONS: usize = 6;
 const FIELD: &str = "add-tag";
 
-/// per tag how many selected files have it, and what that was counted for
+/// per tag how many selected files have it, the rating and label they share,
+/// and what that was counted for
+#[derive(Clone)]
 pub struct Counted {
     lists: Weak<Lists>,
     selection: (usize, u64),
     on: Rc<[usize]>,
+    /// nothing where the selected files differ
+    pub mark: Mark,
 }
 
-// counted once per selection and change of the tags, not on every frame:
+// counted once per selection and change of the lists, not on every frame:
 // a tag can be on every file there is
-fn counts(s: &State) -> Rc<[usize]> {
+pub fn counted(s: &State) -> Counted {
     let mut counted = s.related.counted.borrow_mut();
     let selection = s.selection.mark();
     if let Some(c) = counted.as_ref()
         && std::ptr::eq(c.lists.as_ptr(), Arc::as_ptr(&s.lists))
         && c.selection == selection
     {
-        return c.on.clone();
+        return c.clone();
     }
     let single = s.selection.single();
     let tags = s.lists.tags.iter();
@@ -45,12 +50,41 @@ fn counts(s: &State) -> Rc<[usize]> {
             None => tag.files.iter().filter(|p| s.selection.contains(p)).count(),
         })
         .collect();
-    *counted = Some(Counted {
+    let new = Counted {
         lists: Arc::downgrade(&s.lists),
         selection,
-        on: on.clone(),
-    });
-    on
+        on,
+        mark: shared_mark(s),
+    };
+    *counted = Some(new.clone());
+    new
+}
+
+fn shared_mark(s: &State) -> Mark {
+    if let Some(file) = s.selection.single() {
+        return s.lists.marks.get(&file.path).copied().unwrap_or_default();
+    }
+    // the marks are walked for the same reason
+    let picked = s.lists.marks.iter();
+    let mut picked = picked.filter(|(path, _)| s.selection.contains(path));
+    let Some((_, &first)) = picked.next() else {
+        return Mark::default();
+    };
+    let (mut shared, mut marked) = (first, 1);
+    for (_, mark) in picked {
+        marked += 1;
+        if mark.stars != shared.stars {
+            shared.stars = 0;
+        }
+        if mark.label != shared.label {
+            shared.label = None;
+        }
+    }
+    // one without a mark differs from all of them
+    if marked < s.selection.len() {
+        return Mark::default();
+    }
+    shared
 }
 
 // the part of the field after the last comma, and what is before it
@@ -70,7 +104,7 @@ pub fn suggestions(s: &State) -> Vec<&str> {
         .lists
         .tags
         .iter()
-        .zip(counts(s).iter())
+        .zip(counted(s).on.iter())
         .filter_map(|(tag, &on)| {
             let name = tag.name.to_lowercase();
             let wanted = name.contains(&last) && !taken.contains(&name) && on < s.selection.len();
@@ -128,7 +162,7 @@ pub fn tags(s: &State) -> El {
         .flex_wrap()
         .gap(theme::GAP_TIGHT);
     let mut any = false;
-    for (tag, &on) in s.lists.tags.iter().zip(counts(s).iter()) {
+    for (tag, &on) in s.lists.tags.iter().zip(counted(s).on.iter()) {
         if on > 0 {
             any = true;
             chips = chips.child(chip(s, &tag.name, on));

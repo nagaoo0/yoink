@@ -8,23 +8,31 @@ It is written in Rust, with the user interface built on [Rune](https://github.co
 
 ## What it can do
 
-- Index several folders, each shown as its own source, and keep the index up to date as files change. Remove a source or add a parent folder without losing tags, favourites or collections.
+- Index several folders, each shown as its own source, and keep the index up to date as files change. Remove a source or add a parent folder without losing tags, ratings, labels, favourites or collections.
 - Search as you type, by words in the path or in tags. `#word` matches tags, `ext:fbx` or `.fbx` matches a file type. Search also finds synonyms from the tag vocabulary (`wood = wooden, timber, planks`: any of them finds the others), common spelling variants (`color` and `colour`, `gray` and `grey`, `aluminum` and `aluminium`), and words with small typos (like `wodden` for `wooden`) when nothing matches exactly. Filter by kind or by extension. Switch between grid and list view.
 - Search by look: describe a picture, or choose "Find similar" on a file, and files are listed by how their thumbnail looks. The model for it, [TinyCLIP](https://github.com/microsoft/Cream/tree/main/TinyCLIP), is built in and runs on your PC.
 - Show thumbnails for images, 3D models, audio, Blender files, Unreal packages, Substance and Houdini files.
-- Preview 3D models, images, audio and video. Press Space on a file.
+- Stack the versions, LODs and texture sizes of one asset (`crate_v2`, `rock_LOD1`, `wood_4k`) into one tile that opens in place. The stack button above the files turns it off.
+- Preview 3D models, images, audio and video. Press Space on a file. A large 3D preview can light the model with any HDRI in your folders, play its animations, draw its wireframe and UVs, and stand a 1.8 m person beside it to show its real size.
+- Rest the pointer on a thumbnail and a model turns, a sound plays, and a video follows the pointer from left to right, without sound. This can be turned off in Settings.
+- Compare two pictures or two 3D models, side by side or with a slider. Both views move together, and the facts that differ stand out. Select two files and press Compare.
 - Keep favourite folders, collections and tags.
+- Rate files with stars and give them colour labels, then filter or sort by them. With files selected, Ctrl+1 to Ctrl+5 rate, Ctrl+0 clears the rating, and Ctrl+6 to Ctrl+9 give a red, yellow, green or blue label (the same again takes it off), as in Adobe Bridge.
+- Note where an asset came from, its licence and whether work made with it can be sold, on a file, a folder or a ZIP, and see which projects it was sent to. Filter by either.
 - Find duplicates: files with the same content in all your folders, biggest first. You pick the copies to queue for deletion, and see which are used by a model or sit in an Unreal project or git repository.
 - Check models: finds models with missing textures or material files, very many triangles or no UVs, and makes a collection of them. It only reads your files. FBX, OBJ, glTF, STL, PLY, DAE and Blender files are checked (Blender files for missing files only), Unreal packages, USD and Alembic are not.
 - Settings window for AI tagging: the local Ollama connection (address, model, test connection), the tagging rules and the tag vocabulary, saved for `scripts/tag_library.py`.
 - Show files linked to the selected one: paths written inside it (FBX, OBJ and MTL, glTF, blend, Unreal packages) and files with a matching name. You can also link two files yourself.
+- See inside ZIP files without unpacking them: the files in a .zip are listed, searched and previewed like any other, and "Copy out of the ZIP" takes one out. Double-click a .zip to open it as a folder. "Look inside ZIP files" in Settings turns this off. RAR and 7z are not read.
 - Drag files out to other programs.
 - Find a file from inside any program with quick search.
-- Copy files to a folder, open them in a program you add, or send them to Blender, a running Unreal Editor, Houdini, Maya or Substance Painter. These use temporary copies and stay on your PC. For Unreal, Python remote execution has to be enabled in the editor. Houdini, Maya and Substance Painter open in a new window each time, and nothing is installed into them. Houdini and Maya scenes then point at your original files. Copies that a scene or Painter project still needs stay in `%TEMP%\yoink-export`.
+- Copy files to a folder, open them in a program you add, or send them to Blender, a running Unreal Editor, Houdini, Maya or Substance Painter. These use temporary copies and stay on your PC. For Unreal, Python remote execution has to be enabled in the editor. Houdini, Maya and Substance Painter open in a new window each time, and nothing is installed into them. Houdini and Maya scenes then point at your original files. Copies that a scene or Painter project still needs stay in `%TEMP%\yoink-export`. A preset in the export menu remembers where to send and how to change the copies first: texture size and format, scale and a quarter turn. Unreal stands FBX and GLB files up by itself, so there "Y up to Z up" turns only OBJ files.
 - Recognise texture sets by the names common texture sites use, show them on a sphere, and send them to Blender or Unreal as ready materials.
 - Read Unreal packages (.uasset, .umap): the thumbnail saved in the package, its class and engine version, and the packages it needs.
 - Show the git repositories in your folders with their branch, mark files that are changed, new or in conflict, and filter by those marks. Git LFS files that are not downloaded yet are marked too, and can be downloaded. Files that git ignores are left out, with a switch for each repository to show them. Needs Git installed.
+- Watch your Downloads folder and move new models, textures and sounds into your library, with a suggested folder and tags, once you say so.
 - Closing the window keeps Yoink in the tray. It goes on making thumbnails at low priority; pause or resume from the tray menu.
+- A short tour shows new users around, starting with the first folder. "Take the tour" in the command menu or the About panel starts it again.
 - A short logo intro plays at start. It can be turned off in the About panel.
 
 ![Yoink library view with search, filters, asset grid, preview and linked files](assets/readme-library.png)
@@ -58,7 +66,7 @@ Once a release is published, download `Yoink-<version>-setup.exe` from the [Rele
 
 At most once a day, when it starts or is opened from the tray, an installed Yoink asks GitHub for the newest version number. Nothing about you or your library is sent; GitHub sees your IP address, like any site does. Nothing is downloaded until you press "Update and restart". You can turn the daily check off in the About panel, which also has a "Check for updates" button.
 
-Uninstalling removes the program. It asks whether to also delete your tags, collections, settings and thumbnails, and keeps them unless you say yes. Your own files are not touched.
+Uninstalling removes the program. It asks whether to also delete your tags, ratings, collections, settings and thumbnails, and keeps them unless you say yes. Your own files are not touched.
 
 ## Build and run
 
@@ -92,6 +100,18 @@ To build the installer yourself, install [Inno Setup 7](https://jrsoftware.org/i
 Press Win+Shift+Y in any program to open a small search window at the top of the screen. Type, then drag a file straight into the program below. Enter shows the picked file in Explorer and Esc closes the window. It searches your whole library, whatever the main window is showing.
 
 It works while Yoink is running, also from the tray, and there is a "Quick search" item in the tray menu. To change the shortcut or turn it off, open Settings and go to "Quick search".
+
+## Tabs and the command menu
+
+Press Ctrl+T, or the plus button beside the arrows, to open a tab. Each tab has its own folder or collection, search, filters, selection, history and scroll position. Drag a tab to move it, and close it with its x or a middle click. A middle click on a favourite, folder or collection in the sidebar opens it in a tab behind the current one. Ctrl+W closes a tab, Ctrl+Shift+T brings back a closed one, and Ctrl+Tab and Ctrl+Shift+Tab move between them. Tabs are not kept after Yoink quits.
+
+Press Ctrl+K or Ctrl+Shift+P, or the Commands button, and type part of what you want to do: go to a folder, filter by a tag, rate the selected files, change the view, export the selected files and more. Up and Down pick a command, Enter runs it and Esc closes the menu. It lists only what can be done at that moment.
+
+## Downloads inbox
+
+The inbox is off at first. Open "Downloads inbox" in the sidebar and choose "Start watching" to have Yoink look at your Downloads folder, or choose another folder first. It goes on watching from the tray.
+
+New files, folders and ZIP files are listed with what is in them, a suggested library folder and suggested tags. Nothing is moved until you press the button for it: then the download is moved into the folder you picked, or a ZIP is unpacked there, and the tags are given. You can rename it first. Afterwards the ZIP goes to the Recycle Bin, unless you turn that off. RAR and 7z files are not unpacked. "Leave in Downloads" takes a download off the list and leaves it where it is.
 
 ## Coding agents and the command line
 
@@ -149,6 +169,7 @@ The first runs only write `tag_plan.jsonl` so you can read what would be tagged;
 
 Yoink reads your files to index them and to make thumbnails. It never edits what is inside them, except when a Git LFS file is downloaded, and it only moves, renames or deletes files when you allow it:
 
+- The Downloads inbox moves or unpacks a download only when you press the button for it.
 - Coding agents can move or rename files only while "Let coding agents make changes" is on. `undo` with the number of a move puts it back.
 - Files queued for deletion stay where they are until you choose Delete and confirm it, which sends them to the Windows Recycle Bin. A file the Recycle Bin cannot take is left alone.
 - Downloading a Git LFS file, with the Download button in the details panel, replaces its small stand-in with the real file. Coding agents can do this too, but only while that setting is on.
@@ -156,9 +177,21 @@ Yoink reads your files to index them and to make thumbnails. It never edits what
 - Sending to Blender, Unreal, Houdini, Maya or Substance Painter uses temporary copies.
 - "Open in" and drag and drop hand your original files to another program. What that program does with them is up to it.
 
+## Sharing with your team
+
+People who reach the same library folder on a network drive or in a synced folder (Dropbox and the like) can share what they know about its files. There is no server and no account. Right click the folder in the sidebar and choose "Share with team". Yoink adds a small hidden `.yoink` folder to it, and when a teammate adds the same folder, Yoink offers to join.
+
+- Shared: tags, links you made by hand, ratings, colour labels, licence notes, and the collections you choose with "Share with team".
+- Private: favourites, settings, your other collections, the deletion queue and where files were sent.
+- Anyone who can write to the folder can change what is shared, and deleting a shared collection deletes it for everyone. If you can't write to the folder, you see the team's work and can't change it.
+- The names people type are not proof of who did something.
+- Smart collections can't be shared.
+
+While the folder can't be reached your changes wait, and are sent later. "Stop sharing" keeps everything on your PC.
+
 ## Where data is stored
 
-The index, settings, AI tagging settings and thumbnail cache are in `%LOCALAPPDATA%\Yoink` (`index.db`, `settings.json`, `tagging.json`, `thumbs.db`, `hashes.db`, `health.db`). Search by look keeps `looks.db` there too, about 0.55 KB per file. Set the `YOINK_DATA` environment variable to use another folder. Deleting the folder resets Yoink, including your tags and collections, and does not touch your files.
+The index, settings, AI tagging settings and thumbnail cache are in `%LOCALAPPDATA%\Yoink` (`index.db`, `settings.json`, `tagging.json`, `thumbs.db`, `hashes.db`, `health.db`). Shared folders are remembered in `team.json`, with your own log for each in `team`. Search by look keeps `looks.db` there too, about 0.55 KB per file. Set the `YOINK_DATA` environment variable to use another folder. Deleting the folder resets Yoink, including your tags, ratings, labels and collections, and does not touch your files.
 
 ## Known limits
 

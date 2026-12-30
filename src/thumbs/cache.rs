@@ -80,14 +80,18 @@ impl Cache {
         Ok(())
     }
 
-    /// once per `attempt`: files without a picture count as never tried
+    /// once per `attempt`: files without a picture count as never tried, and hdr pictures too,
+    /// as the ones made before attempt 2 have lost their highlights
     pub fn forget_failures(&self, attempt: u32) -> Result<()> {
         let before: u32 = self
             .0
             .pragma_query_value(None, "user_version", |row| row.get(0))?;
         if before < attempt {
-            self.0
-                .execute("delete from thumbs where picture is null", ())?;
+            self.0.execute(
+                "delete from thumbs
+                 where picture is null or path like '%.hdr' or path like '%.exr'",
+                (),
+            )?;
             self.0.pragma_update(None, "user_version", attempt)?;
         }
         Ok(())

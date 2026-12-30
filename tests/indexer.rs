@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
@@ -7,6 +8,8 @@ use std::time::Duration;
 
 use yoink::indexer::{Indexer, Lists, Update};
 use yoink::library::{File, FolderCount, Kind, Library, Query, Sort, SortBy};
+use yoink::marks::{Give, Label, Mark};
+use yoink::origins::{Origin, Sell};
 
 /// a folder of its own for each test, with `lib` to index and `data` for the index
 struct Temp(PathBuf);
@@ -216,6 +219,75 @@ fn rescan_after_restart_finds_changes() {
     app.scanned();
     assert_eq!(app.names(""), ["change.png", "keep.png", "added.png"]);
     assert_eq!(app.library.files[0].size, 6);
+    app.stop();
+}
+
+/// writes a zip holding these files into the library
+fn zip(temp: &Temp, rel: &str, files: &[&str]) {
+    let path = temp.path("lib").join(rel.replace('/', "\\"));
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut zip = zip::ZipWriter::new(fs::File::create(path).unwrap());
+    for file in files {
+        let options = zip::write::SimpleFileOptions::default();
+        zip.start_file(*file, options).unwrap();
+        zip.write_all(b"x").unwrap();
+    }
+    zip.finish().unwrap();
+}
+
+#[test]
+fn files_in_a_zip_are_found_and_follow_it() {
+    let temp = Temp::new("zip", &[]);
+    zip(&temp, "props.zip", &["Textures/wood.png", "crate.fbx"]);
+    let mut app = App::start(&temp);
+    app.add(&temp.path("lib"));
+    app.loaded_count(3);
+    assert_eq!(app.names("wood"), ["wood.png"]);
+    let wood = app.path("wood.png");
+    assert!(wood.ends_with(r"\lib\props.zip\Textures\wood.png"));
+    app.indexer.tag("t", vec![wood]);
+    app.changed();
+    app.stop();
+
+    let mut app = App::start(&temp);
+    app.scanned();
+    assert_eq!(app.library.files.len(), 3);
+    assert_eq!(app.lists.tags[0].files.len(), 1);
+
+    // a renamed zip takes what is in it along, with its tags
+    fs::rename(temp.path("lib/props.zip"), temp.path("lib/kit.zip")).unwrap();
+    let wood = format!(r"{}\kit.zip\Textures\wood.png", app.library.roots[0]);
+    app.until(|a| {
+        a.library.files.iter().any(|f| f.path == wood)
+            && a.library.files.len() == 3
+            && a.lists.tags[0].files.contains(&wood)
+    });
+
+    zip(
+        &temp,
+        "kit.zip",
+        &["Textures/wood.png", "new.png", "more.png"],
+    );
+    app.until(|a| sorted(a, ".png") == ["more.png", "new.png", "wood.png"]);
+    assert!(app.names("crate").is_empty());
+    assert!(app.lists.tags[0].files.contains(&wood));
+
+    fs::remove_file(temp.path("lib/kit.zip")).unwrap();
+    app.until(|a| a.library.files.is_empty());
+    assert!(app.errors.is_empty(), "{:?}", app.errors);
+    app.stop();
+}
+
+#[test]
+fn a_folder_called_like_a_zip_is_a_folder() {
+    let temp = Temp::new("zip-folder", &["x.zip/plain.png"]);
+    zip(&temp, "x.zip/real.zip", &["packed.png"]);
+    let mut app = App::start(&temp);
+    app.add(&temp.path("lib"));
+    app.loaded_count(3);
+    app.indexer.rescan(&app.library.roots[0]);
+    app.scanned();
+    assert_eq!(sorted(&app, ""), ["packed.png", "plain.png", "real.zip"]);
     app.stop();
 }
 
@@ -460,6 +532,77 @@ fn lists_survive_restart_rescan_and_removed_folders() {
     assert_eq!(app.lists.collections.len(), 1);
     assert_eq!(app.lists.collections[0].name, "Kit");
     app.stop();
+}
+
+#[test]
+fn marks_survive_a_restart_and_follow_a_rename() {
+    let temp = Temp::new("marks", &["a/one.png", "two.png"]);
+    let mut app = App::start(&temp);
+    app.add(&temp.path("lib"));
+    let (one, two) = (app.path("one.png"), app.path("two.png"));
+    // one right after the other, neither takes the other's half away
+    app.indexer.mark(Give::Stars(4), vec![one.clone()]);
+    app.indexer
+        .mark(Give::Label(Some(Label::Red)), vec![one.clone()]);
+    app.indexer.mark(Give::Stars(2), vec![two]);
+    app.changed();
+    app.changed();
+    app.changed();
+    app.stop();
+
+    let mut app = App::start(&temp);
+    app.loaded();
+    let kept = Mark {
+        stars: 4,
+        label: Some(Label::Red),
+    };
+    assert_eq!(app.lists.marks.get(&one), Some(&kept));
+    assert_eq!(app.lists.marks.len(), 2);
+    let query = |stars, labels: &[Label]| Query {
+        marks: app.lists.marks.clone(),
+        stars,
+        labels: labels.to_vec(),
+        sort: Sort {
+            by: SortBy::Rating,
+            descending: true,
+        },
+        ..Query::default()
+    };
+    assert_eq!(app.search(query(0, &[])), ["one.png", "two.png"]);
+    assert_eq!(app.search(query(3, &[])), ["one.png"]);
+    assert_eq!(
+        app.search(query(0, &[Label::Blue, Label::Red])),
+        ["one.png"]
+    );
+    assert!(app.search(query(5, &[])).is_empty());
+    assert!(app.search(query(0, &[Label::Blue])).is_empty());
+
+    app.scanned();
+    fs::rename(temp.path("lib/a/one.png"), temp.path("lib/a/uno.png")).unwrap();
+    app.until(|a| a.lists.marks.keys().any(|p| p.ends_with("uno.png")));
+    assert!(!app.lists.marks.contains_key(&one));
+    let uno = one.replace("one.png", "uno.png");
+    app.indexer.mark(Give::Stars(0), vec![uno.clone()]);
+    app.indexer.mark(Give::Label(None), vec![uno.clone()]);
+    app.changed();
+    app.changed();
+    app.stop();
+
+    let mut app = App::start(&temp);
+    app.loaded();
+    assert_eq!(app.lists.marks.len(), 1, "{:?}", app.lists.marks);
+    assert!(!app.lists.marks.contains_key(&uno));
+    app.stop();
+}
+
+/// searches saved before there were ratings have neither field
+#[test]
+fn an_old_saved_search_still_reads() {
+    let old = r#"{"text":"rock","folder":null,"kinds":[],"extensions":[],"show_code":false,
+        "tagged":[],"sort":{"by":"Relevance","descending":false}}"#;
+    let query: Query = serde_json::from_str(old).unwrap();
+    assert_eq!((query.text.as_str(), query.stars), ("rock", 0));
+    assert!(query.labels.is_empty());
 }
 
 #[test]
@@ -1997,4 +2140,139 @@ fn undo_removes_nothing_through_a_junction() {
         "removed outside the library"
     );
     app.stop();
+}
+
+fn cc0() -> Origin {
+    Origin {
+        source: "https://example.com/pack".into(),
+        licence: "CC0".into(),
+        sell: Sell::Yes,
+    }
+}
+
+/// the file or folder the licence of `path` is set on
+fn set_on<'a>(lists: &'a Lists, path: &str) -> Option<&'a str> {
+    lists.records.origin(path).map(|(at, _)| at)
+}
+
+#[test]
+fn origins_and_sent_files_are_saved_and_kept_when_a_source_is_removed() {
+    let temp = Temp::new("records", &["pack/a.png", "b.png"]);
+    let lib = temp.path("lib");
+    let mut app = App::start(&temp);
+    app.add(&lib);
+    let (a, b) = (app.path("a.png"), app.path("b.png"));
+    let pack = text(temp.path("lib/pack"));
+    app.indexer.set_origin(vec![pack.clone()], cc0());
+    app.indexer.set_origin(vec![a.clone()], Origin::default());
+    app.indexer.set_origin(vec![b.clone()], cc0());
+    app.indexer
+        .add_sent(vec![a.clone(), b.clone()], "Blender", 5);
+    app.indexer.add_sent(vec![b.clone()], "Houdini", 7);
+    app.indexer.forget_sent(vec![a.clone()], "Blender");
+    for _ in 0..6 {
+        app.changed();
+    }
+    let check = |lists: &Lists| {
+        assert!(lists.records.origin(&a).is_none());
+        let other = format!(r"{pack}\other.png");
+        assert_eq!(lists.records.origin(&other), Some((pack.as_str(), &cc0())));
+        assert_eq!(lists.records.origin(&b), Some((b.as_str(), &cc0())));
+        assert!(lists.records.sent_to(&a).is_empty());
+        assert_eq!(lists.records.sent_to(&b), [("Houdini", 7), ("Blender", 5)]);
+    };
+    check(&app.lists);
+    app.stop();
+
+    let mut app = App::start(&temp);
+    app.loaded();
+    check(&app.lists);
+    let root = app.library.roots[0].clone();
+    app.indexer.remove_folder(&root);
+    app.wait_for(&[]);
+    app.stop();
+
+    let mut app = App::start(&temp);
+    app.loaded();
+    check(&app.lists);
+    app.stop();
+}
+
+#[test]
+fn a_file_moved_out_of_a_licensed_folder_keeps_the_licence() {
+    let (temp, mut app, lib) = sorting_app("licensed", &[("pack/a.png", "a"), ("b.png", "b")]);
+    let at = |rel: &str| format!(r"{lib}\{rel}");
+    let pack = at("pack");
+    app.indexer.set_origin(vec![pack.clone()], cc0());
+    app.indexer.add_sent(vec![at("b.png")], "Blender", 5);
+    app.changed();
+    app.changed();
+
+    let (from, to) = (at(r"pack\a.png"), at(r"out\a.png"));
+    run_move(&app, &from, &to);
+    app.until(|app| set_on(&app.lists, &to) == Some(to.as_str()));
+    app.indexer.agent_handle().undo(Some(1)).unwrap();
+    app.until(|app| set_on(&app.lists, &to).is_none());
+    assert_eq!(set_on(&app.lists, &from), Some(pack.as_str()));
+
+    // a file nothing is known about gets nothing by moving in and being undone,
+    // also once the watcher has reported both moves
+    let (from, to) = (at("b.png"), at(r"pack\b.png"));
+    run_move(&app, &from, &to);
+    app.indexer.agent_handle().undo(Some(2)).unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    app.indexer.add_sent(vec![from.clone()], "Houdini", 6);
+    app.until(|app| app.lists.records.sent_to(&from).len() == 2);
+    assert_eq!(set_on(&app.lists, &from), None);
+    app.stop();
+
+    let mut app = App::start(&temp);
+    app.loaded();
+    assert_eq!(set_on(&app.lists, &at(r"out\a.png")), None);
+    assert_eq!(set_on(&app.lists, &at(r"pack\a.png")), Some(pack.as_str()));
+    assert_eq!(set_on(&app.lists, &at("b.png")), None);
+    app.stop();
+}
+
+#[test]
+fn renames_outside_take_licences_and_sent_places_along() {
+    let temp = Temp::new("sent", &["pack/a.png", "pack/sub/c.png", "b.png"]);
+    let path = |rel: &str| text(temp.path(&format!("lib/{rel}")));
+    let mut app = App::start(&temp);
+    app.add(&temp.path("lib"));
+    app.indexer.set_origin(vec![path("pack")], cc0());
+    app.indexer.add_sent(vec![path("b.png")], "Blender", 5);
+    app.changed();
+    app.changed();
+
+    fs::rename(path("b.png"), path("d.png")).unwrap();
+    app.until(|app| app.lists.records.sent_to(&path("d.png")) == [("Blender", 5)]);
+    assert!(app.lists.records.sent_to(&path("b.png")).is_empty());
+
+    // a file and a folder leave the licensed folder
+    for (from, to) in [("pack/a.png", "a.png"), ("pack/sub", "sub")] {
+        fs::rename(path(from), path(to)).unwrap();
+        app.until(|app| set_on(&app.lists, &path(to)) == Some(path(to).as_str()));
+    }
+    assert_eq!(
+        set_on(&app.lists, &path("sub/c.png")),
+        Some(path("sub").as_str())
+    );
+    // and the file goes back
+    fs::rename(path("a.png"), path("pack/a.png")).unwrap();
+    // its entry goes, as it would only repeat the folder's
+    app.until(|app| set_on(&app.lists, &path("a.png")).is_none());
+    assert_eq!(
+        set_on(&app.lists, &path("pack/a.png")),
+        Some(path("pack").as_str())
+    );
+    app.stop();
+}
+
+#[test]
+fn a_saved_search_from_before_origins_still_loads() {
+    let mut saved = serde_json::to_value(Query::default()).unwrap();
+    assert!(saved.as_object_mut().unwrap().remove("origin").is_some());
+    let query: Query = serde_json::from_value(saved).unwrap();
+    assert!(query.origin.is_none());
 }

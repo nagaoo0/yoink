@@ -99,7 +99,13 @@ def show_picture(geo, path):
     shade.setRenderFlag(True)
 
 
-def import_file(path):
+def place(node, scale, turn):
+    # on top of what the importer set, such as for the units of an fbx
+    node.parm("scale").set(node.parm("scale").eval() * scale)
+    node.parm("rx").set(node.parm("rx").eval() + turn)
+
+
+def import_file(path, scale, turn):
     kind = kind_of(path)
     if not os.path.isfile(path):
         raise ValueError("file not found")
@@ -113,6 +119,7 @@ def import_file(path):
             raise ValueError(messages or "nothing was imported")
         # named after the whole path otherwise
         node.setName(node_name(path), unique_name=True)
+        place(node, scale, turn)
         return
     if kind not in READERS and kind not in PICTURES and kind != "hdr":
         raise ValueError("Houdini cannot import this type")
@@ -126,6 +133,7 @@ def import_file(path):
             show_picture(top, path)
         else:
             read_model(top, path)
+            place(top, scale, turn)
     except Exception:
         top.destroy()
         raise
@@ -205,7 +213,7 @@ def main():
     failed = []
     for path in job["files"]:
         try:
-            import_file(path)
+            import_file(path, job["scale"], job["turn"])
         except Exception as error:
             lines = str(error).strip().splitlines() or [type(error).__name__]
             failed.append((path, lines[-1]))

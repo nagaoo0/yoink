@@ -14,7 +14,7 @@ use yoink::viewer::{self, Viewer};
 use crate::exporting::Target;
 use crate::state::State;
 use crate::theme;
-use crate::widgets::{button, filled_button};
+use crate::widgets::{filled_button, radios};
 
 const ROWS: usize = 8;
 /// what an arrow key turns or moves the sphere by, in logical px
@@ -48,7 +48,7 @@ impl Materials {
 
 impl State {
     /// remembered, so that the folder is not searched on every draw
-    fn selected_materials(&self) -> Arc<[Material]> {
+    pub(crate) fn selected_materials(&self) -> Arc<[Material]> {
         let key = (self.selection.mark(), Arc::as_ptr(&self.lib) as usize);
         let mut found = self.materials.found.borrow_mut();
         if let Some((of, materials)) = &*found
@@ -335,31 +335,13 @@ fn map_list(material: &Material) -> El {
 }
 
 fn normal_switch(directx: bool) -> El {
-    let mut group = row()
-        .key("normal-map")
-        .role("radiogroup")
-        .label("Normal map")
-        .radius(theme::RADIUS)
-        .fill(theme::control())
-        .focus_group();
-    for (name, value) in [("OpenGL", false), ("DirectX", true)] {
-        let on = directx == value;
-        let choice = button(name, name)
-            .role("radio")
-            .checked(on)
-            .child(text(name).font(theme::LABEL).color(if on {
-                theme::window()
-            } else {
-                theme::text()
-            }))
-            .on_press(move |s: &mut State| s.set_directx(value));
-        // white when on, as the filter chips are
-        group = group.child(if on {
-            choice.fill(theme::text()).hover_fill(theme::text())
-        } else {
-            choice
-        });
-    }
+    let group = radios(
+        "normal-map",
+        "Normal map",
+        &["OpenGL", "DirectX"],
+        usize::from(directx),
+        |s, i| s.set_directx(i == 1),
+    );
     row()
         .w_full()
         .shrink_by(0.0)

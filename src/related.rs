@@ -12,9 +12,12 @@ use rune::{El, FileDialogOptions, Latest, Mods, SurfaceFit, TextEdit, Tx, col, e
 use rune_kit::glyphs::WARNING;
 use yoink::library::{File, Library};
 use yoink::links::{self, How, Link, gone};
+use yoink::origins::{self, Hint};
+use yoink::packed;
 use yoink::unreal::{self, Package};
 
 use crate::grid::extension;
+use crate::origin_view;
 use crate::state::{CHIPS, Place, State, parent_folder};
 use crate::theme;
 use crate::widgets::{button, filled_button};
@@ -26,6 +29,8 @@ type Known = (Arc<Vec<String>>, Option<Arc<Package>>);
 const REST: Duration = Duration::from_millis(150);
 /// a file that takes longer, on a drive that went away, is given up on
 const GIVE_UP: Duration = Duration::from_secs(10);
+/// the largest packed file that is unpacked for its links and facts
+const UNPACK: u64 = 256 << 20;
 /// results kept, so that going back and forth is instant
 const KEPT: usize = 8;
 const ROWS: usize = 8;
@@ -88,6 +93,8 @@ pub struct Found {
     package: Option<Arc<Package>>,
     /// what the file says about itself, such as the size of an image
     facts: Vec<(&'static str, String)>,
+    /// what was noticed beside the file about where it came from
+    hint: Option<Hint>,
 }
 
 #[derive(Clone)]
@@ -155,21 +162,26 @@ fn look(wanted: Wanted, known: Option<Known>, looking: &Looking) -> Option<Found
 fn read(Wanted { file, lib }: &Wanted, known: Option<Known>) -> Found {
     let path = Path::new(&file.path);
     let offline = lib.offline.iter().any(|root| path.starts_with(root));
+    // a huge packed file is not unpacked just to be looked at
+    let huge = file.size > UNPACK && packed::zip_in(&lib.files, &file.path).is_some();
+    let real = (!offline && !huge)
+        .then(|| packed::open(path).ok())
+        .flatten();
+    let copy = real.as_ref().map(packed::Real::path);
     let (stored, package) = known.map_or_else(
         || {
-            let stored = (!offline).then(|| Arc::new(links::stored(path)));
-            let package = (!offline && unreal::is_package(&file.path))
-                .then(|| unreal::read(path).ok().map(Arc::new));
+            let stored = (!offline).then(|| Arc::new(copy.map_or_else(Vec::new, links::stored)));
+            let package = copy
+                .filter(|_| unreal::is_package(&file.path))
+                .map(|copy| unreal::read(copy).ok().map(Arc::new));
             (stored, package.flatten())
         },
         |(stored, package)| (Some(stored), package),
     );
     let paths = stored.as_deref().map_or(&[][..], Vec::as_slice);
-    let facts = if offline || !path.is_file() {
-        Vec::new()
-    } else {
-        yoink::thumbs::facts(path)
-    };
+    let facts = copy
+        .filter(|copy| copy.is_file())
+        .map_or_else(Vec::new, yoink::thumbs::facts);
     Found {
         path: file.path.clone(),
         size: file.size,
@@ -180,6 +192,9 @@ fn read(Wanted { file, lib }: &Wanted, known: Option<Known>) -> Found {
         stored,
         package,
         facts,
+        hint: (!offline)
+            .then(|| origins::hint(&file.path, &lib.roots))
+            .flatten(),
     }
 }
 
@@ -210,6 +225,7 @@ impl State {
 
     /// selects a linked file in the grid, going to its folder if it is not shown
     pub fn show_linked(&mut self, file: &Arc<File>, tx: &mut Tx) {
+        self.unhide(&file.path);
         if self.hits.iter().any(|f| f.path == file.path) {
             self.click(&file.path, Mods::NONE);
             self.scroll_to(&file.path, tx);
@@ -227,6 +243,7 @@ impl State {
         self.chips = [false; CHIPS.len()];
         self.tagged.clear();
         self.views.extensions.on.clear();
+        self.origin_filter = None;
         if file.kind == yoink::library::Kind::Code {
             self.show_code = true;
         }
@@ -306,6 +323,11 @@ impl Related {
         self.of(file, lib).map_or(&[], |f| f.facts.as_slice())
     }
 
+    /// a licence or source noticed near the file, once it has been looked for
+    pub fn hint(&self, file: &Arc<File>, lib: &Arc<Library>) -> Option<&Hint> {
+        self.of(file, lib)?.hint.as_ref()
+    }
+
     // what is known about the file, asking for it if that is nothing or old.
     // called while drawing, so it covers every way a selection changes
     fn of(&self, file: &Arc<File>, lib: &Arc<Library>) -> Option<&Found> {
@@ -328,7 +350,10 @@ impl Related {
 
 /// tags for any selection, then linked files for one file or two
 pub fn sections(s: &State, body: El) -> El {
-    let body = body.child(crate::tags::tags(s));
+    let body = body
+        .child(crate::tags::tags(s))
+        .child(origin_view::licence(s))
+        .child(origin_view::sent(s));
     match (s.selection.single(), s.selection.len()) {
         (Some(file), _) => body.child(linked(s, file)),
         (None, 2) => match pair(s) {
@@ -557,6 +582,7 @@ pub fn pretend(s: &mut State, file: &Arc<File>, package: Package, stored: &[&str
         stored: Some(Arc::new(stored)),
         package: Some(Arc::new(package)),
         facts: Vec::new(),
+        hint: None,
     };
     s.related.keep(found);
 }
@@ -594,6 +620,7 @@ pub fn scene(s: &mut State) {
         links,
         package: None,
         facts: Vec::new(),
+        hint: None,
     };
     s.related.keep(found);
     s.selection.clear();

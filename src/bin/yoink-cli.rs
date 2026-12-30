@@ -273,6 +273,18 @@ fn show(args: &[String], json_out: bool) -> Result<(), String> {
             info.collections.join(", ")
         }
     );
+    if !info.licence.is_empty() {
+        println!("licence: {}", info.licence);
+    }
+    if !info.source.is_empty() {
+        println!("source: {}", info.source);
+    }
+    if !info.licence.is_empty() || info.sell != "unknown" {
+        println!("sell work made with it: {}", info.sell);
+    }
+    if !info.sent_to.is_empty() {
+        println!("sent to: {}", info.sent_to.join(", "));
+    }
     if info.linked.is_empty() {
         println!("linked files: (none)");
     } else {

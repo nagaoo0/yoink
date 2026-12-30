@@ -42,6 +42,20 @@ def filled(folder):
     return assets.does_directory_exist(folder) and bool(assets.list_assets(folder))
 
 
+# scale and turn for the importers that take them
+def placed(kind, scale, turn):
+    stack = unreal.InterchangePipelineStackOverride()
+    pipeline = unreal.InterchangeGenericAssetsPipeline()
+    pipeline.set_editor_property("import_offset_uniform_scale", float(scale))
+    # unreal mirrors y on import, so this roll takes the source's y to its z
+    rotation = unreal.Rotator(roll=float(turn), pitch=0.0, yaw=0.0)
+    pipeline.set_editor_property("import_offset_rotation", rotation)
+    stack.add_pipeline(pipeline)
+    if kind in (".gltf", ".glb") and hasattr(unreal, "InterchangeGLTFPipeline"):
+        stack.add_pipeline(unreal.InterchangeGLTFPipeline())
+    return stack
+
+
 def import_file(path, folder, name):
     task = unreal.AssetImportTask()
     task.set_editor_property("filename", path)
@@ -50,6 +64,13 @@ def import_file(path, folder, name):
     task.set_editor_property("automated", True)
     task.set_editor_property("replace_existing", False)
     task.set_editor_property("save", False)
+    kind = os.path.splitext(path)[1].lower()
+    scale, turn = job["scale"], job["turn"]
+    # unreal stands fbx and gltf up by itself, once more would tip them over
+    if kind != ".obj" and turn > 0:
+        turn = 0
+    if kind in (".fbx", ".obj", ".gltf", ".glb") and (scale != 1 or turn):
+        task.set_editor_property("options", placed(kind, scale, turn))
     unreal.AssetToolsHelpers.get_asset_tools().import_asset_tasks([task])
     return task.get_editor_property("imported_object_paths")
 

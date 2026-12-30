@@ -252,7 +252,7 @@ impl State {
         if file.missing {
             return;
         }
-        if let Err(e) = tx.reveal_path(&file.path) {
+        if let Err(e) = tx.reveal_path(yoink::packed::container(&file.path)) {
             self.error = Some(format!("Could not open Explorer: {e}"));
         }
         self.close_quick();
@@ -264,7 +264,13 @@ impl State {
         if file.missing {
             return None;
         }
-        let item = DragItem::new().file(path);
+        let item = self
+            .drag_files(&[path.to_owned()])
+            .into_iter()
+            .fold(DragItem::new(), DragItem::file);
+        if item.paths().is_empty() {
+            return None;
+        }
         Some(match drag_picture::stack(self, path, 1, scale) {
             Some(picture) => item.image(picture),
             None => item,

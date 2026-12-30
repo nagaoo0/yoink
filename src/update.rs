@@ -199,7 +199,7 @@ impl State {
         }
     }
 
-    fn check_now(&mut self) {
+    pub(crate) fn check_now(&mut self) {
         self.update.asked = true;
         self.update.later = false;
         self.start_check();
@@ -223,7 +223,7 @@ impl State {
         });
     }
 
-    fn start_download(&mut self) {
+    pub(crate) fn start_download(&mut self) {
         let Some(release) = &self.update.found else {
             return;
         };
@@ -287,6 +287,14 @@ impl State {
     }
 }
 
+impl Updates {
+    /// whether the notice offers to install what was found
+    pub fn ready(&self) -> bool {
+        let setup = self.found.as_ref().is_some_and(|r| r.setup.is_some());
+        self.installed && setup && self.downloading.is_none()
+    }
+}
+
 /// in the status bar while there is a newer version
 pub fn notice(s: &State) -> Option<El> {
     let release = s.update.found.as_ref()?;
@@ -318,7 +326,7 @@ pub fn notice(s: &State) -> Option<El> {
     if downloading {
         return Some(line);
     }
-    if s.update.installed && release.setup.is_some() {
+    if s.update.ready() {
         line = line.child(
             filled_button("update-now", "Update and restart")
                 .h_full()

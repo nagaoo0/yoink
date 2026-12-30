@@ -9,7 +9,7 @@ use crate::tests_preview::{App, app_in};
 const CLIP: &str = "assets/yoink-intro.mp4";
 
 // a folder per test, as some of them change their files
-fn folder(test: &str, clips: &[&str]) -> PathBuf {
+pub(crate) fn folder(test: &str, clips: &[&str]) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("yoink-video-{}-{test}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     for name in clips {

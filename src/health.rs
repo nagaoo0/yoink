@@ -16,7 +16,7 @@ use crate::library::{File, Library};
 use crate::thumbs::TIMEOUT;
 use crate::thumbs::measure::Measured;
 use crate::thumbs::worker::Worker;
-use crate::{duplicates, links};
+use crate::{duplicates, links, packed};
 
 /// the lowest limit the window offers; models below it are fine whatever was picked
 pub const FEWEST_TRIANGLES: u64 = 100_000;
@@ -168,7 +168,8 @@ impl Names<'_> {
         };
         let mut by_name: HashMap<u64, Vec<usize>> = HashMap::new();
         for (i, file) in library.files.iter().enumerate() {
-            if !file.missing || offline(&file.path) {
+            let zipped = packed::zip_in(&library.files, &file.path).is_some();
+            if !zipped && (!file.missing || offline(&file.path)) {
                 by_name.entry(key(file.name())).or_default().push(i);
             }
         }

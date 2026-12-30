@@ -68,6 +68,7 @@ impl State {
             previews.rest();
         }
         self.close_material();
+        self.close_compare();
         if let Some(thumbs) = &self.thumbs {
             thumbs.forget();
         }
@@ -94,7 +95,7 @@ impl State {
         self.auto_check();
     }
 
-    fn toggle_pause(&mut self) {
+    pub(crate) fn toggle_pause(&mut self) {
         self.background.paused = !self.background.paused;
         if let Some(thumbs) = &self.thumbs {
             thumbs.pause(self.background.paused);

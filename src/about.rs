@@ -70,7 +70,12 @@ fn front(s: &State) -> El {
              anything, change it and share it. Keep the author's credit, and share your changes \
              under the same licence if you pass it on. It comes without any warranty.",
         ))
-        .child(row().child(crate::intro::toggle(s)))
+        .child(row().gap(theme::GAP).child(crate::intro::toggle(s)).child(
+            filled_button("take-tour", "Take the tour").on_press(|s: &mut State| {
+                s.about = None;
+                s.start_tour();
+            }),
+        ))
         .child(row().child(crate::agent::toggle(s)))
         .child(row().child(crate::update::toggle(s)))
         .child(crate::update::status(s))

@@ -9,7 +9,9 @@ use std::process::{Command, Stdio};
 
 use serde_json::{Map, Value, json};
 
-use super::{CREATE_NO_WINDOW, Stage, as_text, extension, files_text, name_of, temp_folder};
+use super::{
+    CREATE_NO_WINDOW, Preset, Stage, as_text, extension, files_text, name_of, preset, temp_folder,
+};
 
 const HOUDINI_SCRIPT: &str = include_str!("export_houdini.py");
 const MAYA_SCRIPT: &str = include_str!("export_maya.py");
@@ -95,7 +97,7 @@ impl App {
     }
 
     /// opens a new window of the program and imports copies of the files there
-    pub fn send(self, files: &[PathBuf]) -> Result<String, String> {
+    pub fn send(self, files: &[PathBuf], preset: Option<&Preset>) -> Result<String, String> {
         let name = self.name();
         let (known, unknown): (Vec<PathBuf>, Vec<PathBuf>) = files
             .iter()
@@ -116,10 +118,13 @@ impl App {
         let exe = self
             .installed()
             .ok_or_else(|| format!("{name} was not found. Install it, then try again."))?;
-        let stage = Stage::make(&known)?;
+        let mut stage = Stage::make(&known)?;
+        // Painter's script cannot place a model, so its copy is changed
+        let models = self == App::Painter;
+        let notes = preset.map_or_else(Vec::new, |p| preset::apply(&mut stage, p, models, true));
         let folder = temp_folder()?;
         let started = self
-            .command(&exe, &stage, &unknown, &folder)
+            .command(&exe, &stage, &unknown, &folder, preset)
             .and_then(|mut command| {
                 command
                     .spawn()
@@ -134,7 +139,7 @@ impl App {
         if !unknown.is_empty() {
             message += &format!(", {} not supported", unknown.len());
         }
-        Ok(message)
+        Ok(message + &preset::after(&notes))
     }
 
     /// writes the script and the job into `folder`, and says how to start the program on them
@@ -144,18 +149,24 @@ impl App {
         stage: &Stage,
         unsupported: &[PathBuf],
         folder: &Path,
+        preset: Option<&Preset>,
     ) -> Result<Command, String> {
         // so the scripts can point a scene back at the originals
         let originals: Map<String, Value> = stage
             .entries()
             .iter()
+            // a packed one is not on disk, the scene keeps the copy
+            .filter(|(original, _)| original.is_file())
             .filter_map(|(original, copy)| Some((copy.to_str()?.into(), original.to_str()?.into())))
             .collect();
+        let (scale, turn) = preset::placing(preset);
         let job = json!({
             "files": as_text(&stage.files)?,
             "unsupported": unsupported.iter().map(|f| name_of(f)).collect::<Vec<_>>(),
             "originals": originals,
             "folder": stage.root().to_string_lossy(),
+            "scale": scale,
+            "turn": turn,
         });
         write(&folder.join("job.json"), &job.to_string())?;
 
@@ -310,7 +321,7 @@ mod tests {
             let temp = temp_folder().unwrap();
             let unsupported = [library.join("a.zip")];
             let command = app
-                .command(Path::new("app.exe"), &stage, &unsupported, &temp)
+                .command(Path::new("app.exe"), &stage, &unsupported, &temp, None)
                 .unwrap();
             let envs: Vec<(String, String)> = command
                 .get_envs()
@@ -355,11 +366,53 @@ mod tests {
     }
 
     #[test]
+    fn jobs_say_the_scale_and_turn() {
+        let library = folder("apps-placed");
+        let model = file(library.join("rock.obj"));
+        let picture = library.join("rock.tga");
+        image::RgbaImage::new(8, 8).save(&picture).unwrap();
+        let mut wanted = Preset {
+            side: 4,
+            scale: 0.5,
+            turn: super::super::Turn::ZToY,
+            ..Preset::default()
+        };
+        let mut stage = Stage::make(&[model.clone(), picture]).unwrap();
+        preset::apply(&mut stage, &wanted, false, true);
+        let temp = temp_folder().unwrap();
+        App::Maya
+            .command(Path::new("app.exe"), &stage, &[], &temp, Some(&wanted))
+            .unwrap();
+        let job: Value = serde_json::from_slice(&fs::read(temp.join("job.json")).unwrap()).unwrap();
+        assert_eq!(
+            (job["scale"].as_f64(), job["turn"].as_i64()),
+            (Some(0.5), Some(-90))
+        );
+        // the shrunk picture stays the copy, the model is still the original
+        let originals = job["originals"].as_object().unwrap();
+        assert_eq!(originals.len(), 1);
+        assert_eq!(originals.values().next().unwrap().as_str(), model.to_str());
+        stage.remove();
+
+        wanted.side = 0;
+        let mut stage = Stage::make(std::slice::from_ref(&model)).unwrap();
+        fs::write(&stage.files[0], "v 0 0 2\n").unwrap();
+        let notes = preset::apply(&mut stage, &wanted, true, true);
+        assert_eq!(notes, [""; 0]);
+        assert_eq!(fs::read_to_string(&stage.files[0]).unwrap(), "v 0 1 -0\n");
+        assert!(stage.entries().is_empty());
+        assert_eq!(fs::read_to_string(&model).unwrap(), "x");
+        stage.remove();
+        fs::remove_dir_all(temp).unwrap();
+        fs::remove_dir_all(library).unwrap();
+    }
+
+    #[test]
     fn painter_takes_one_model() {
         let files = [r"C:\a.fbx", r"C:\b.obj", r"C:\c.png"].map(PathBuf::from);
-        let error = App::Painter.send(&files).unwrap_err();
+        let error = App::Painter.send(&files, None).unwrap_err();
         assert!(error.contains("one model at a time"), "{error}");
-        let error = App::Maya.send(&[r"C:\a.zip".into()]).unwrap_err();
+        let error = App::Maya.send(&[r"C:\a.zip".into()], None).unwrap_err();
         assert_eq!(error, "Maya cannot import any of the selected files");
     }
 

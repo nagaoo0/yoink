@@ -35,7 +35,7 @@ const AGAIN: Duration = Duration::from_secs(600);
 /// after this long without a search the memory for it is given back
 const IDLE: Duration = Duration::from_secs(180);
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub enum Mode {
     #[default]
     Off,

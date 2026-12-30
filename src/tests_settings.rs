@@ -229,6 +229,24 @@ fn a_mistake_in_the_settings_keeps_the_window_open_and_nothing_is_saved() {
 }
 
 #[test]
+fn previews_under_the_pointer_can_be_turned_off() {
+    let (mut rt, base, data) = open_with("settings-hover");
+    assert!(rt.state.tag_settings.as_ref().unwrap().hover);
+    rt.update(|_, tx| tx.scroll_into_view("set-hover"));
+    settle(&mut rt);
+    rt.click_by_role("checkbox", "Preview files under the pointer");
+    settle(&mut rt);
+    click(&mut rt, "Save");
+    assert!(rt.state.settings.hover_off);
+    assert!(crate::settings::Settings::load(&data).hover_off);
+    click(&mut rt, "Settings");
+    assert!(!rt.state.tag_settings.as_ref().unwrap().hover);
+
+    drop(rt);
+    let _ = fs::remove_dir_all(base);
+}
+
+#[test]
 fn the_connection_test_lists_the_models_ollama_has() {
     // long enough to be sent chunked, as Go's http server may do
     let (port, server) = fake_ollama(

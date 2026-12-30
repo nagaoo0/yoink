@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use rune::{AudioClip, AudioClipError, AudioClipPlayer, AudioOutputError, AudioOutputState, Waker};
 
+use crate::packed;
 use crate::thumbs::audio;
 
 // how often the ui is woken while playing, to move the play head.
@@ -247,6 +248,8 @@ fn publish(
 }
 
 fn load(path: &Path, open: Open) -> Result<AudioClipPlayer, String> {
+    let real = packed::open(path).map_err(|e| e.to_string())?;
+    let path = real.path();
     let size = std::fs::metadata(path)
         .map_err(|_| "cannot read the file")?
         .len();

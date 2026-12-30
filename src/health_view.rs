@@ -207,10 +207,13 @@ impl State {
     fn in_scope(&self, scope: Scope) -> Box<dyn Iterator<Item = &Arc<File>> + '_> {
         let files: Box<dyn Iterator<Item = &Arc<File>>> = match scope {
             Scope::Selected => Box::new(self.selection.iter()),
-            Scope::Shown => Box::new(self.hits.iter()),
+            Scope::Shown => Box::new(self.shown_files()),
             Scope::All => Box::new(self.lib.files.iter()),
         };
-        Box::new(files.filter(|f| health::can_check(f)))
+        let listed = &self.lib.files;
+        Box::new(files.filter(move |f| {
+            health::can_check(f) && yoink::packed::zip_in(listed, &f.path).is_none()
+        }))
     }
 
     pub fn open_health(&mut self) {

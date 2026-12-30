@@ -59,6 +59,17 @@ def import_model(cmds, path, kind):
         raise ValueError("nothing was imported")
 
 
+# the new top nodes go under one that holds the scale and turn
+def place(cmds, path, before, scale, turn):
+    new = [node for node in cmds.ls(assemblies=True, long=True) if node not in before]
+    if not new:
+        return
+    holder = cmds.createNode("transform", name=yoink_name(path))
+    cmds.parent(new, holder)
+    cmds.setAttr(f"{holder}.scale", scale, scale, scale)
+    cmds.setAttr(f"{holder}.rotateX", turn)
+
+
 def add_picture(cmds, path):
     node = cmds.shadingNode("file", asTexture=True, isColorManaged=True, name=yoink_name(path))
     place = cmds.shadingNode("place2dTexture", asUtility=True)
@@ -142,7 +153,10 @@ def run(job):
             if kind in PICTURES:
                 add_picture(cmds, path)
             else:
+                before = set(cmds.ls(assemblies=True, long=True))
                 import_model(cmds, path, kind)
+                if job["scale"] != 1 or job["turn"]:
+                    place(cmds, path, before, job["scale"], job["turn"])
         except Exception as error:
             lines = str(error).strip().splitlines() or [type(error).__name__]
             failed.append((path, lines[-1]))

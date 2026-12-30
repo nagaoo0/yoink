@@ -3,6 +3,8 @@
 mod about;
 mod agent;
 mod browse;
+mod commands;
+mod compare;
 mod context;
 mod demo;
 mod demo_grid;
@@ -16,10 +18,16 @@ mod format;
 mod git;
 mod grid;
 mod health_view;
+mod hover;
+mod inbox_view;
 mod intro;
 mod list;
 mod looking;
+mod marking;
 mod material_view;
+mod model_tools;
+mod origin_view;
+mod presets;
 mod preview;
 mod queued;
 mod quick;
@@ -29,13 +37,20 @@ mod selection;
 mod settings;
 mod sidebar;
 mod sources;
+mod stacking;
 mod state;
+mod tabs;
 mod tag_settings;
 mod tags;
+mod team_view;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod tests_about;
+#[cfg(test)]
+mod tests_commands;
+#[cfg(test)]
+mod tests_compare;
 #[cfg(test)]
 mod tests_duplicates;
 #[cfg(test)]
@@ -47,11 +62,21 @@ mod tests_grid;
 #[cfg(test)]
 mod tests_health;
 #[cfg(test)]
+mod tests_hover;
+#[cfg(test)]
+mod tests_inbox;
+#[cfg(test)]
 mod tests_intro;
 #[cfg(test)]
 mod tests_looking;
 #[cfg(test)]
+mod tests_marks;
+#[cfg(test)]
 mod tests_materials;
+#[cfg(test)]
+mod tests_origins;
+#[cfg(test)]
+mod tests_presets;
 #[cfg(test)]
 mod tests_preview;
 #[cfg(test)]
@@ -61,6 +86,14 @@ mod tests_related;
 #[cfg(test)]
 mod tests_settings;
 #[cfg(test)]
+mod tests_stacks;
+#[cfg(test)]
+mod tests_tabs;
+#[cfg(test)]
+mod tests_team;
+#[cfg(test)]
+mod tests_tour;
+#[cfg(test)]
 mod tests_unreal_ui;
 #[cfg(test)]
 mod tests_video;
@@ -68,6 +101,7 @@ mod tests_video;
 mod tests_views;
 mod theme;
 mod toolbar;
+mod tour;
 mod tray;
 mod ui;
 mod undo;

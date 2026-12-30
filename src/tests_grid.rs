@@ -384,3 +384,56 @@ fn everything_selected_stays_quick() {
     state.selection.refresh(&state.lib.files, None);
     time("refresh", start);
 }
+
+#[test]
+fn a_zip_opens_as_a_folder() {
+    let mut rt = scene(demo_grid::zip);
+    let zip = r"D:\Library\Packs\props.zip";
+    rt.update(|s, _| s.set_place(Place::Folder(r"D:\Library\Packs".into())));
+    settle(&mut rt);
+    pick(&mut rt, "props.zip", false, false);
+    press(&mut rt, Key::Enter);
+    assert!(rt.state.place == Place::Folder(zip.into()));
+    wait(&mut rt, "open", |s| s.hits.len() == 4);
+}
+
+#[test]
+fn a_packed_file_is_shown_as_its_zip_and_dragged_as_a_real_one() {
+    let folder = std::env::temp_dir().join(format!("yoink-ui-zip-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let zip = folder.join("props.zip");
+    let mut out = zip::ZipWriter::new(std::fs::File::create(&zip).unwrap());
+    let options = zip::write::SimpleFileOptions::default();
+    out.start_file("wood.png", options).unwrap();
+    out.finish().unwrap();
+    let file =
+        |path: &std::path::Path| Arc::new(File::new(path.to_str().unwrap().to_owned(), 0, 1));
+    let packed = zip.join("wood.png");
+    let lib = Library::new(
+        vec![folder.to_str().unwrap().to_owned()],
+        vec![file(&zip), file(&packed)],
+    );
+    let mut rt = app();
+    rt.update(|s, _| s.apply(Update::Library(Arc::new(lib))));
+    settle(&mut rt);
+    pick(&mut rt, "wood.png", false, false);
+    rt.take_path_requests();
+    rt.update(|s, tx| s.reveal_selected(tx));
+    assert_eq!(rt.take_path_requests()[0].path, zip);
+
+    let path = packed.to_str().unwrap();
+    let dragged = rt.state.drag_item(path).paths().to_vec();
+    assert_ne!(dragged, std::slice::from_ref(&packed));
+    assert!(dragged[0].is_file());
+    // our own collections take the packed file, not the copy
+    rt.update(|s, _| {
+        s.collect(1, &dragged);
+        assert!(s.error.is_some());
+        s.error = None;
+        s.browse.dragging = Some(path.to_owned());
+        s.collect(1, &dragged);
+    });
+    assert_eq!(rt.state.error, None);
+    std::fs::remove_dir_all(dragged[0].parent().unwrap()).unwrap();
+    std::fs::remove_dir_all(folder).unwrap();
+}

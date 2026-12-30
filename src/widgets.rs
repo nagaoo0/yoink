@@ -44,6 +44,15 @@ pub fn filled_button(key: impl Into<String>, label: &str) -> El {
     )
 }
 
+/// the one thing to do here, in the highlight colour
+pub fn accent_button(key: &'static str, name: &str) -> El {
+    button(key, name)
+        .h(theme::EXPORT_H)
+        .fill(theme::accent())
+        .hover_fill(theme::accent_hover())
+        .press_fill(theme::accent_press())
+}
+
 pub fn icon_button(key: &'static str, name: &str, glyph: &'static Icon, turn: f32) -> El {
     button(key, name)
         .w(theme::BUTTON_H)
@@ -128,6 +137,42 @@ pub fn vhandle(
             }
             *height = (drag.data + sign * drag.dy).clamp(min, max);
         })
+}
+
+/// one choice of a few in a row, `set` takes the index of the picked one
+pub fn radios(
+    key: &'static str,
+    label: &str,
+    names: &[&str],
+    on: usize,
+    set: fn(&mut State, usize),
+) -> El {
+    let mut group = row()
+        .key(key)
+        .role("radiogroup")
+        .label(label.to_owned())
+        .radius(theme::RADIUS)
+        .fill(theme::control())
+        .focus_group();
+    for (i, &name) in names.iter().enumerate() {
+        let on = on == i;
+        let choice = button(name, name)
+            .role("radio")
+            .checked(on)
+            .child(text(name).font(theme::LABEL).color(if on {
+                theme::window()
+            } else {
+                theme::text()
+            }))
+            .on_press(move |s: &mut State| set(s, i));
+        // white when on, as the filter chips are
+        group = group.child(if on {
+            choice.fill(theme::text()).hover_fill(theme::text())
+        } else {
+            choice
+        });
+    }
+    group
 }
 
 // two squares by two, drawn large behind see-through pictures

@@ -9,8 +9,31 @@ use rusqlite::{Connection, OpenFlags, Result, ToSql};
 
 use crate::indexer::{Collection, Links, Lists, Tag};
 use crate::library::File;
+use crate::marks::{Label, Mark, Marks};
+use crate::origins::{Origin, Records, Sell};
 
 pub struct Store(Connection);
+
+const PUT_ORIGIN: &str = "insert or replace into origins values (?1, ?2, ?3, ?4)";
+const PUT_SENT: &str = "insert or replace into sent values (?1, ?2, ?3)";
+
+fn sell_number(sell: Sell) -> i64 {
+    match sell {
+        Sell::Unknown => 0,
+        Sell::Yes => 1,
+        Sell::Credit => 2,
+        Sell::No => 3,
+    }
+}
+
+fn sell_from(number: i64) -> Sell {
+    match number {
+        1 => Sell::Yes,
+        2 => Sell::Credit,
+        3 => Sell::No,
+        _ => Sell::Unknown,
+    }
+}
 
 #[derive(Default)]
 pub struct Changes {
@@ -24,6 +47,23 @@ impl Changes {
     pub fn is_empty(&self) -> bool {
         self.roots.is_none() && self.put.is_empty() && self.remove.is_empty()
     }
+}
+
+/// what arrived from a team, saved at once
+#[derive(Default)]
+pub struct Rows {
+    /// name, path, on
+    pub tags: Vec<(String, String, bool)>,
+    pub members: Vec<(i64, String, bool)>,
+    /// none takes the pair out
+    pub links: Vec<(String, String, Option<bool>)>,
+    /// id, name, folder, id in the log
+    pub collections: Vec<(i64, String, String, String)>,
+    /// collections deleted
+    pub gone: Vec<i64>,
+    pub marks: Vec<(String, Mark)>,
+    /// none takes the entry out
+    pub origins: Vec<(String, Option<Origin>)>,
 }
 
 impl Store {
@@ -59,6 +99,20 @@ impl Store {
              ) without rowid;
              create table if not exists smart (
                  id integer primary key, query text not null
+             );
+             create table if not exists marks (
+                 path text primary key, stars integer not null, label text
+             ) without rowid;
+             create table if not exists origins (
+                 path text primary key, source text not null, licence text not null,
+                 sell integer not null
+             ) without rowid;
+             create table if not exists sent (
+                 path text not null, target text not null, at integer not null,
+                 primary key (path, target)
+             ) without rowid;
+             create table if not exists team_collections (
+                 id integer primary key, folder text not null, cid text not null
              );",
         )?;
         Ok(Store(db))
@@ -158,6 +212,7 @@ impl Store {
                     name: row.get(1)?,
                     files: Arc::new(files),
                     query,
+                    shared: false,
                 })
             })?
             .collect::<Result<_>>()?;
@@ -203,13 +258,142 @@ impl Store {
             }
         }
 
-        Ok(Lists {
+        let mut marks = Marks::new();
+        // nor marks
+        if let Ok(mut statement) = self.0.prepare("select path, stars, label from marks") {
+            let mut rows = statement.query(())?;
+            while let Some(row) = rows.next()? {
+                let label: Option<String> = row.get(2)?;
+                let named = |name: String| {
+                    let mut all = Label::ALL.into_iter();
+                    all.find(|l| l.name().eq_ignore_ascii_case(&name))
+                };
+                let mark = Mark {
+                    stars: row.get::<_, u8>(1)?.min(5),
+                    label: label.and_then(named),
+                };
+                marks.insert(row.get(0)?, mark);
+            }
+        }
+
+        let mut records = Records::default();
+        // older index files have neither table
+        if let Ok(mut statement) = self
+            .0
+            .prepare("select path, source, licence, sell from origins")
+        {
+            let mut rows = statement.query(())?;
+            while let Some(row) = rows.next()? {
+                let origin = Origin {
+                    source: row.get(1)?,
+                    licence: row.get(2)?,
+                    sell: sell_from(row.get(3)?),
+                };
+                records.origins.insert(row.get(0)?, origin);
+            }
+        }
+        if let Ok(mut statement) = self.0.prepare("select path, target, at from sent") {
+            let mut rows = statement.query(())?;
+            while let Some(row) = rows.next()? {
+                let (path, to): (String, String) = (row.get(0)?, row.get(1)?);
+                records.add_sent(&path, &to, row.get(2)?);
+            }
+        }
+
+        let mut lists = Lists {
+            marks: Arc::new(marks),
             favourites,
             collections,
             tags,
             links: Arc::new(links),
             queued,
-        })
+            records: Arc::new(records),
+            ..Lists::default()
+        };
+        for (id, ..) in self.team_collections()? {
+            if let Some(c) = lists.collections.iter_mut().find(|c| c.id == id) {
+                c.shared = true;
+            }
+        }
+        Ok(lists)
+    }
+
+    /// id, folder and id in the log of each shared collection
+    pub fn team_collections(&self) -> Result<Vec<(i64, String, String)>> {
+        // older index files have none
+        let Ok(mut statement) = self
+            .0
+            .prepare("select id, folder, cid from team_collections")
+        else {
+            return Ok(Vec::new());
+        };
+        let rows = statement.query_map((), |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+        rows.collect()
+    }
+
+    pub fn share_collection(&mut self, id: i64, folder: &str, cid: &str) -> Result<()> {
+        let sql = "insert or replace into team_collections values (?1, ?2, ?3)";
+        self.0.execute(sql, (id, folder, cid))?;
+        Ok(())
+    }
+
+    /// the collections of a team that was left are private again
+    pub fn leave_team(&mut self, folder: &str) -> Result<()> {
+        self.0
+            .execute("delete from team_collections where folder = ?1", [folder])?;
+        Ok(())
+    }
+
+    pub fn merge(&mut self, rows: &Rows) -> Result<()> {
+        let tx = self.0.transaction()?;
+        {
+            let mut add = tx.prepare("insert or ignore into tags values (?1, ?2)")?;
+            let mut remove = tx.prepare("delete from tags where name = ?1 and path = ?2")?;
+            for (name, path, on) in &rows.tags {
+                let statement = if *on { &mut add } else { &mut remove };
+                statement.execute((name, path))?;
+            }
+            for (id, name, folder, cid) in &rows.collections {
+                // the name is new or changed
+                if tx.execute("update collections set name = ?2 where id = ?1", (id, name))? == 0 {
+                    tx.execute("insert into collections values (?1, ?2)", (id, name))?;
+                }
+                let sql = "insert or replace into team_collections values (?1, ?2, ?3)";
+                tx.execute(sql, (id, folder, cid))?;
+            }
+            let mut add = tx.prepare("insert or ignore into members values (?1, ?2)")?;
+            let mut remove =
+                tx.prepare("delete from members where collection = ?1 and path = ?2")?;
+            for (id, path, on) in &rows.members {
+                let statement = if *on { &mut add } else { &mut remove };
+                statement.execute((id, path))?;
+            }
+            let mut set = tx.prepare("insert or replace into links values (?1, ?2, ?3)")?;
+            let mut unset = tx.prepare("delete from links where a = ?1 and b = ?2")?;
+            for (a, b, linked) in &rows.links {
+                for (a, b) in [(a, b), (b, a)] {
+                    match linked {
+                        Some(linked) => set.execute((a, b, linked))?,
+                        None => unset.execute((a, b))?,
+                    };
+                }
+            }
+            for id in &rows.gone {
+                tx.execute("delete from members where collection = ?1", [id])?;
+                tx.execute("delete from collections where id = ?1", [id])?;
+                tx.execute("delete from team_collections where id = ?1", [id])?;
+            }
+            put_marks(&tx, &rows.marks)?;
+            let mut put = tx.prepare(PUT_ORIGIN)?;
+            let mut remove = tx.prepare("delete from origins where path = ?1")?;
+            for (path, origin) in &rows.origins {
+                match origin {
+                    Some(o) => put.execute((path, &o.source, &o.licence, sell_number(o.sell)))?,
+                    None => remove.execute([path])?,
+                };
+            }
+        }
+        tx.commit()
     }
 
     pub fn set_favourite(&mut self, folder: &str, on: bool) -> Result<()> {
@@ -254,6 +438,7 @@ impl Store {
         let tx = self.0.transaction()?;
         tx.execute("delete from members where collection = ?1", [id])?;
         tx.execute("delete from smart where id = ?1", [id])?;
+        tx.execute("delete from team_collections where id = ?1", [id])?;
         tx.execute("delete from collections where id = ?1", [id])?;
         tx.commit()
     }
@@ -274,6 +459,13 @@ impl Store {
     pub fn untag(&mut self, name: &str, files: &[String]) -> Result<()> {
         let sql = "delete from tags where name = ?1 and path = ?2";
         self.each_file(sql, name, files)
+    }
+
+    /// a default mark takes its row away
+    pub fn set_marks(&mut self, marks: &[(String, Mark)]) -> Result<()> {
+        let tx = self.0.transaction()?;
+        put_marks(&tx, marks)?;
+        tx.commit()
     }
 
     fn each_file(&mut self, sql: &str, key: impl ToSql, files: &[String]) -> Result<()> {
@@ -299,12 +491,51 @@ impl Store {
         tx.commit()
     }
 
+    /// saves what the records now say about these paths
+    pub fn set_origins(&mut self, paths: &[String], records: &Records) -> Result<()> {
+        let tx = self.0.transaction()?;
+        {
+            let mut put = tx.prepare(PUT_ORIGIN)?;
+            let mut remove = tx.prepare("delete from origins where path = ?1")?;
+            for path in paths {
+                match records.origins.get(path) {
+                    Some(o) => put.execute((path, &o.source, &o.licence, sell_number(o.sell)))?,
+                    None => remove.execute([path])?,
+                };
+            }
+        }
+        tx.commit()
+    }
+
+    pub fn add_sent(&mut self, files: &[String], to: &str, at: i64) -> Result<()> {
+        let tx = self.0.transaction()?;
+        {
+            let mut put = tx.prepare(PUT_SENT)?;
+            for file in files {
+                put.execute((file, to, at))?;
+            }
+        }
+        tx.commit()
+    }
+
+    pub fn forget_sent(&mut self, files: &[String], to: &str) -> Result<()> {
+        let tx = self.0.transaction()?;
+        {
+            let mut remove = tx.prepare("delete from sent where path = ?1 and target = ?2")?;
+            for file in files {
+                remove.execute((file, to))?;
+            }
+        }
+        tx.commit()
+    }
+
     /// writes every path of the lists anew, after files were renamed
     pub fn rewrite_lists(&mut self, lists: &Lists) -> Result<()> {
         let tx = self.0.transaction()?;
         tx.execute_batch(
             "delete from favourites; delete from members; delete from tags; delete from links;
-             delete from queued; delete from smart;",
+             delete from queued; delete from smart; delete from marks; delete from origins;
+             delete from sent;",
         )?;
         {
             let mut favourite = tx.prepare("insert into favourites values (?1)")?;
@@ -332,10 +563,24 @@ impl Store {
             for (a, b, linked) in lists.links.pairs() {
                 link.execute((a, b, linked))?;
             }
+            let mut marked = tx.prepare("insert into marks values (?1, ?2, ?3)")?;
+            for (path, mark) in lists.marks.iter() {
+                marked.execute((path, mark.stars, stored(mark.label)))?;
+            }
             let mut queue = tx.prepare("insert into queued values (?1, ?2, ?3, ?4, ?5)")?;
             for q in &lists.queued {
                 let used_by = serde_json::to_string(&q.used_by).unwrap_or_else(|_| "[]".into());
                 queue.execute((&q.path, &q.reason, q.size as i64, q.modified, &used_by))?;
+            }
+            let mut origin = tx.prepare(PUT_ORIGIN)?;
+            for (path, o) in &lists.records.origins {
+                origin.execute((path, &o.source, &o.licence, sell_number(o.sell)))?;
+            }
+            let mut sent = tx.prepare(PUT_SENT)?;
+            for (path, targets) in &lists.records.sent {
+                for (to, at) in targets {
+                    sent.execute((path, to, at))?;
+                }
             }
         }
         tx.commit()
@@ -367,4 +612,21 @@ impl Store {
         }
         tx.commit()
     }
+}
+
+fn put_marks(db: &Connection, marks: &[(String, Mark)]) -> Result<()> {
+    let mut put = db.prepare("insert or replace into marks values (?1, ?2, ?3)")?;
+    let mut remove = db.prepare("delete from marks where path = ?1")?;
+    for (path, mark) in marks {
+        if *mark == Mark::default() {
+            remove.execute([path])?;
+        } else {
+            put.execute((path, mark.stars, stored(mark.label)))?;
+        }
+    }
+    Ok(())
+}
+
+fn stored(label: Option<Label>) -> Option<String> {
+    label.map(|l| l.name().to_ascii_lowercase())
 }

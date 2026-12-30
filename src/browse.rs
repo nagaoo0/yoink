@@ -1,10 +1,12 @@
 //! state of the grid and sidebar extras: sorting, dragging onto collections, offline folders
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use rune::{DragItem, Tx};
 use yoink::library::{Sort, SortBy};
+use yoink::stacks::Stacks;
 
 use crate::drag_picture;
 use crate::settings::Settings;
@@ -33,6 +35,12 @@ pub struct Browse {
     pub drop_over: Option<i64>,
     // where the cursor was in the hits, which saves looking for it
     pub cursor_at: usize,
+    // of the hits shown
+    pub stacks: Stacks,
+    // the keys of the stacks that are open
+    pub open_stacks: HashSet<u64>,
+    // how many files the search found, those inside stacks too
+    pub found: usize,
 }
 
 /// in the order of the menu. the names are what settings.json keeps
@@ -43,6 +51,7 @@ pub const SORTS: &[(SortBy, &str)] = &[
     (SortBy::Extension, "Extension"),
     (SortBy::Size, "Size"),
     (SortBy::Modified, "Date modified"),
+    (SortBy::Rating, "Rating"),
 ];
 
 /// seconds after the pointer has moved in which changed files wait, so that a click hits
@@ -93,8 +102,8 @@ impl State {
         let descending = if sort.by == by {
             !sort.descending
         } else {
-            // the largest and the newest come first
-            matches!(by, SortBy::Size | SortBy::Modified)
+            // the largest, the newest and the best come first
+            matches!(by, SortBy::Size | SortBy::Modified | SortBy::Rating)
         };
         self.set_sort(Sort { by, descending });
     }
@@ -139,6 +148,16 @@ impl State {
     /// files dropped on a collection; only those in the index can be kept in one
     pub fn collect(&mut self, id: i64, paths: &[PathBuf]) {
         self.browse.drop_over = None;
+        // a drag of ours carries temporary copies of packed files, so take the files dragged
+        let own: Option<Vec<PathBuf>> = self.browse.dragging.as_deref().map(|origin| {
+            let dragged = if self.selection.contains(origin) {
+                self.selection.present_paths()
+            } else {
+                vec![origin.to_owned()]
+            };
+            dragged.into_iter().map(PathBuf::from).collect()
+        });
+        let paths = own.as_deref().unwrap_or(paths);
         let files = &self.lib.files;
         let known: Vec<String> = paths
             .iter()
@@ -172,6 +191,9 @@ impl State {
         self.chips.contains(&true)
             || !self.tagged.is_empty()
             || !self.views.extensions.on.is_empty()
+            || self.stars > 0
+            || !self.labels.is_empty()
+            || self.origin_filter.is_some()
     }
 
     pub fn copy_paths(&mut self, tx: &mut Tx) {

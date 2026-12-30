@@ -41,12 +41,14 @@ bytes 1.12.2  |  MIT  |  https://github.com/tokio-rs/bytes
 cfg-if 1.0.5  |  MIT OR Apache-2.0  |  https://github.com/rust-lang/cfg-if
 color_quant 1.1.0  |  MIT  |  https://github.com/image-rs/color_quant.git
 const-oid 0.10.3  |  Apache-2.0 OR MIT  |  https://github.com/RustCrypto/formats
+constant_time_eq 0.6.2  |  CC0-1.0 OR MIT-0 OR Apache-2.0  |  https://codeberg.org/cesarb/constant_time_eq
 cpufeatures 0.3.2  |  MIT OR Apache-2.0  |  https://github.com/RustCrypto/utils
 crc32fast 1.5.6  |  MIT OR Apache-2.0  |  https://github.com/srijs/rust-crc32fast
 crossbeam-deque 0.8.8  |  MIT OR Apache-2.0  |  https://github.com/crossbeam-rs/crossbeam
 crossbeam-epoch 0.9.21  |  MIT OR Apache-2.0  |  https://github.com/crossbeam-rs/crossbeam
 crossbeam-utils 0.8.23  |  MIT OR Apache-2.0  |  https://github.com/crossbeam-rs/crossbeam
 crypto-common 0.2.2  |  MIT OR Apache-2.0  |  https://github.com/RustCrypto/traits
+deflate64 0.1.12  |  MIT  |  https://github.com/anatawa12/deflate64-rs
 digest 0.11.3  |  MIT OR Apache-2.0  |  https://github.com/RustCrypto/traits
 dyn-clone 1.0.20  |  MIT OR Apache-2.0  |  https://github.com/dtolnay/dyn-clone
 either 1.19.0  |  MIT OR Apache-2.0  |  https://github.com/rayon-rs/either
@@ -217,6 +219,7 @@ tracing 0.1.45  |  MIT  |  https://github.com/tokio-rs/tracing
 tracing-core 0.1.37  |  MIT  |  https://github.com/tokio-rs/tracing
 transpose 0.2.3  |  MIT OR Apache-2.0  |  https://github.com/ejmahler/transpose
 twox-hash 2.1.5  |  MIT  |  https://github.com/shepmaster/twox-hash
+typed-path 0.13.0  |  MIT OR Apache-2.0  |  https://github.com/chipsenkbeil/typed-path
 typeid 1.0.3  |  MIT OR Apache-2.0  |  https://github.com/dtolnay/typeid
 typenum 1.20.1  |  MIT OR Apache-2.0  |  https://github.com/paholg/typenum
 ufbx 0.11.8  |  MIT OR Unlicense  |  https://github.com/ufbx/ufbx-rust
@@ -232,6 +235,8 @@ windows-sys 0.101.0  |  MIT OR Apache-2.0  |  https://github.com/microsoft/windo
 windows-sys 0.61.2  |  MIT OR Apache-2.0  |  https://github.com/microsoft/windows-rs
 xxhash-rust 0.8.21  |  BSL-1.0  |  https://github.com/DoumanAsh/xxhash-rust
 zerocopy 0.8.66  |  BSD-2-Clause OR Apache-2.0 OR MIT  |  https://github.com/google/zerocopy
+zeroize 1.9.2  |  Apache-2.0 OR MIT  |  https://github.com/RustCrypto/utils
+zip 9.10.1  |  MIT  |  https://github.com/zip-rs/zip2
 zmij 1.0.23  |  MIT  |  https://github.com/dtolnay/zmij
 zune-core 0.5.6  |  MIT OR Apache-2.0 OR Zlib  |  https://github.com/etemesi254/zune-image
 zune-inflate 0.2.56  |  MIT OR Apache-2.0 OR Zlib  |  https://github.com/etemesi254/zune-image/tree/dev/crates/zune-inflate
@@ -281,6 +286,9 @@ Applies to:
       Copyright (c) 2019 The Crossbeam Project Developers
   - crypto-common 0.2.2
       Copyright (c) 2021-2026 RustCrypto Developers
+  - deflate64 0.1.12
+      Copyright (c) .NET Foundation and Contributors
+      Copyright (c) anatawa12 2023
   - digest 0.11.3
       Copyright (c) 2017-2025 RustCrypto Developers
       Copyright (c) 2017 Artyom Pavlov
@@ -572,6 +580,7 @@ Applies to:
       Copyright (c) 2022 The transpose Developers
   - twox-hash 2.1.5
       Copyright (c) 2015 Jake Goulding
+  - typed-path 0.13.0
   - typeid 1.0.3
   - typenum 1.20.1
       Copyright (c) 2014 Paho Lurie-Gregg
@@ -596,6 +605,10 @@ Applies to:
       Copyright (c) Microsoft Corporation.
   - zerocopy 0.8.66
       Copyright 2023 The Fuchsia Authors
+  - zeroize 1.9.2
+      Copyright (c) 2018-2026 The RustCrypto Project Developers
+  - zip 9.10.1
+      Copyright (c) 2014 Mathijs van de Nes
   - zmij 1.0.23
   - zune-core 0.5.6
       Copyright (c) zune-image developers
@@ -2571,3 +2584,23 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 
+==============================================================================
+LICENCE TEXT 22
+
+Applies to:
+  - constant_time_eq 0.6.2
+
+Permission is hereby granted, free of charge, to any person obtaining a
+copy of this software and associated documentation files (the
+"Software"), to deal in the Software without restriction, including
+without limitation the rights to use, copy, modify, merge, publish,
+distribute, sublicense, and/or sell copies of the Software, and to
+permit persons to whom the Software is furnished to do so.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
+OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
+SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
