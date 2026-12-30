@@ -976,9 +976,9 @@ impl State {
         }
     }
 
-    /// whether this is a zip with files listed below it
+    /// whether this is an archive with files listed below it
     pub fn holds_files(&self, path: &str) -> bool {
-        packed::is_zip(path)
+        packed::is_archive(path)
             && self
                 .lib
                 .dirs
@@ -991,21 +991,29 @@ impl State {
     pub fn drag_files(&self, paths: &[String]) -> Vec<PathBuf> {
         let files: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
         let listed = &self.lib.files;
-        let sizes: Vec<u64> = paths
+        let packed: Vec<&str> = paths
             .iter()
-            .filter(|p| packed::zip_in(listed, p).is_some())
-            .filter_map(|p| {
-                let at = listed.binary_search_by(|f| f.path.as_str().cmp(p));
-                at.ok().map(|i| listed[i].size)
-            })
+            .filter_map(|p| packed::zip_in(listed, p))
             .collect();
-        if sizes.is_empty() {
+        let Some(first) = packed.first() else {
             return files;
-        }
-        let kept = if sizes.len() > DRAG_FILES || sizes.iter().sum::<u64>() > DRAG_BYTES {
-            Err("Too much to drag out of a ZIP. Use Copy to folder instead.".into())
+        };
+        let format = packed::format(first);
+        // rar and 7z unpack several times slower
+        let zips = packed.iter().all(|a| packed::format(a) == "ZIP");
+        let most = if zips { DRAG_BYTES } else { DRAG_BYTES / 4 };
+        let too_much =
+            || format!("Too much to drag out of a {format}. Use Copy to folder instead.");
+        let kept = if packed.len() > DRAG_FILES {
+            Err(too_much())
         } else {
-            packed::keep(&files).map_err(|e| format!("Cannot drag out of the ZIP: {e}"))
+            packed::keep(&files, most).map_err(|e| {
+                if e.to_string() == packed::TOO_MUCH {
+                    too_much()
+                } else {
+                    format!("Cannot drag out of the {format}: {e}")
+                }
+            })
         };
         kept.unwrap_or_else(|e| {
             self.drag_refused.set(Some(e));

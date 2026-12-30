@@ -163,7 +163,7 @@ impl<'a> Folders<'a> {
                 || below(dir, downloads).is_some()
                 || dir.to_lowercase() == downloads_lower;
             zipped[i] = up.is_some_and(|up| zipped[up])
-                || (packed::is_zip(dir)
+                || (packed::is_archive(dir)
                     && lib
                         .files
                         .binary_search_by(|f| f.path.as_str().cmp(dir))
@@ -296,8 +296,8 @@ fn places(download: &Download, group: Group, lib: &Library, tags: &[String]) -> 
             )
         } else {
             let name = folders.dirs[i].rsplit('\\').next().unwrap_or_default();
-            let zip = if packed::is_zip(name) { 4 } else { 0 };
-            format!("Next to {}", &name[..name.len() - zip])
+            let ending = name.rfind('.').filter(|_| packed::is_archive(name));
+            format!("Next to {}", &name[..ending.unwrap_or(name.len())])
         };
         if found.get(&folder).is_none_or(|m| m.score < score) {
             found.insert(folder, Match { score, folder, why });
@@ -467,7 +467,7 @@ mod tests {
                 r"Sounds\Barrel Hits\hit.wav",
             ],
         );
-        let pack = download(What::Zip, "Old Barrels 2", &["barrel_01.fbx"]);
+        let pack = download(What::Archive, "Old Barrels 2", &["barrel_01.fbx"]);
         let advice = advise(&pack, &lib, &[], &[]);
         let fallback = (r"D:\Lib\Vehicles\Cars", "Most of your models are here");
         assert_eq!(
@@ -540,7 +540,7 @@ mod tests {
         ];
         let own = ["Wooden".to_owned(), "Science Fiction".to_owned()];
         let pack = download(
-            What::Zip,
+            What::Archive,
             "SciFi Casks",
             &[
                 r"metal\a.png",
@@ -551,7 +551,7 @@ mod tests {
         );
         let advice = advise(&pack, &Library::default(), &vocab, &own);
         assert_eq!(advice.tags, ["sci-fi", "barrel", "metal"]);
-        let pack = download(What::Zip, "Science Fiction Woods", &[r"rocket.png"]);
+        let pack = download(What::Archive, "Science Fiction Woods", &[r"rocket.png"]);
         let advice = advise(&pack, &Library::default(), &vocab, &own);
         assert_eq!(advice.tags, ["wood", "sci-fi", "Science Fiction"]);
     }
@@ -571,7 +571,7 @@ mod tests {
             .collect();
         let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
         let lib = library(r"D:\Lib", &paths);
-        let pack = download(What::Zip, "Barrels", &[r"barrel.fbx"]);
+        let pack = download(What::Archive, "Barrels", &[r"barrel.fbx"]);
         let start = Instant::now();
         let advice = advise(&pack, &lib, &[], &[]);
         println!("{} folders, {:?}", lib.dirs.len(), start.elapsed());

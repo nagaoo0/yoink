@@ -273,7 +273,7 @@ fn tile(s: &State, i: usize, width: f32, height: f32, scale: f32) -> El {
     }
     if let Some(zip) = packed::zip_in(&s.lib.files, &file.path) {
         thumb = thumb.child(
-            text("ZIP".to_owned())
+            text(packed::format(zip).to_owned())
                 .pin(Some(theme::GAP_TIGHT), Some(theme::GAP_TIGHT), None, None)
                 .px(theme::GAP_TIGHT)
                 .radius(theme::RADIUS)

@@ -14,6 +14,7 @@ use yoink::indexer::AgentHandle;
 use yoink::library::File;
 
 use crate::format::{date_label, grouped, size_label};
+use crate::list::small_thumbnail;
 use crate::state::{State, folder_name, parent_folder};
 use crate::theme;
 use crate::widgets::{button, filled_button, hline, thumbnail};
@@ -431,7 +432,7 @@ fn set_row(s: &State, i: usize, scale: f32) -> El {
         } else {
             theme::panel()
         })
-        .child(picture(s, first, theme::DUPLICATE_THUMB, scale))
+        .child(small_thumbnail(s, first, theme::DUPLICATE_THUMB, scale))
         .child(
             col()
                 .w(0.0)

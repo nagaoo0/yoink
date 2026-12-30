@@ -96,15 +96,19 @@ end;
 // helper processes run yoink.exe too, so wait until the file is free
 function CloseYoink: Boolean;
 var
-  Path: String;
+  Path, Name: String;
   Event: THandle;
   Tries: Integer;
 begin
   Path := ExpandConstant('{app}\yoink.exe');
+  // the same name as in src/tray.rs
+  Name := Path;
+  StringChangeEx(Name, '\', '/', True);
+  Name := 'Local\yoink-quit ' + Lowercase(Name);
   Tries := 0;
   while Locked(Path) and (Tries < 60) do
   begin
-    Event := OpenEvent(EVENT_MODIFY_STATE, False, 'Local\yoink-quit');
+    Event := OpenEvent(EVENT_MODIFY_STATE, False, Name);
     if Event <> 0 then
     begin
       SetEvent(Event);

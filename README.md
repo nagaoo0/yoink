@@ -18,12 +18,12 @@ It is written in Rust, with the user interface built on [Rune](https://github.co
 - Compare two pictures or two 3D models, side by side or with a slider. Both views move together, and the facts that differ stand out. Select two files and press Compare.
 - Keep favourite folders, collections and tags.
 - Rate files with stars and give them colour labels, then filter or sort by them. With files selected, Ctrl+1 to Ctrl+5 rate, Ctrl+0 clears the rating, and Ctrl+6 to Ctrl+9 give a red, yellow, green or blue label (the same again takes it off), as in Adobe Bridge.
-- Note where an asset came from, its licence and whether work made with it can be sold, on a file, a folder or a ZIP, and see which projects it was sent to. Filter by either.
+- Note where an asset came from, its licence and whether work made with it can be sold, on a file, a folder or an archive, and see which projects it was sent to. Filter by either.
 - Find duplicates: files with the same content in all your folders, biggest first. You pick the copies to queue for deletion, and see which are used by a model or sit in an Unreal project or git repository.
 - Check models: finds models with missing textures or material files, very many triangles or no UVs, and makes a collection of them. It only reads your files. FBX, OBJ, glTF, STL, PLY, DAE and Blender files are checked (Blender files for missing files only), Unreal packages, USD and Alembic are not.
 - Settings window for AI tagging: the local Ollama connection (address, model, test connection), the tagging rules and the tag vocabulary, saved for `scripts/tag_library.py`.
 - Show files linked to the selected one: paths written inside it (FBX, OBJ and MTL, glTF, blend, Unreal packages) and files with a matching name. You can also link two files yourself.
-- See inside ZIP files without unpacking them: the files in a .zip are listed, searched and previewed like any other, and "Copy out of the ZIP" takes one out. Double-click a .zip to open it as a folder. "Look inside ZIP files" in Settings turns this off. RAR and 7z are not read.
+- See inside ZIP, RAR and 7z files without unpacking them: the files in them are listed, searched and previewed like any other, and "Copy out of the ZIP" (or RAR, or 7z) takes one out. Double-click an archive to open it as a folder. "Look inside ZIP, RAR and 7z files" in Settings turns this off. Files with a password, files packed with RAR 7's newest compression, and RAR 2 and solid RAR 4 files are not unpacked, though their names are still listed. In a solid RAR or 7z only the first 256 MB can be previewed. Archives inside archives are not looked into.
 - Drag files out to other programs.
 - Find a file from inside any program with quick search.
 - Copy files to a folder, open them in a program you add, or send them to Blender, a running Unreal Editor, Houdini, Maya or Substance Painter. These use temporary copies and stay on your PC. For Unreal, Python remote execution has to be enabled in the editor. Houdini, Maya and Substance Painter open in a new window each time, and nothing is installed into them. Houdini and Maya scenes then point at your original files. Copies that a scene or Painter project still needs stay in `%TEMP%\yoink-export`. A preset in the export menu remembers where to send and how to change the copies first: texture size and format, scale and a quarter turn. Unreal stands FBX and GLB files up by itself, so there "Y up to Z up" turns only OBJ files.
@@ -111,13 +111,13 @@ Press Ctrl+K or Ctrl+Shift+P, or the Commands button, and type part of what you 
 
 The inbox is off at first. Open "Downloads inbox" in the sidebar and choose "Start watching" to have Yoink look at your Downloads folder, or choose another folder first. It goes on watching from the tray.
 
-New files, folders and ZIP files are listed with what is in them, a suggested library folder and suggested tags. Nothing is moved until you press the button for it: then the download is moved into the folder you picked, or a ZIP is unpacked there, and the tags are given. You can rename it first. Afterwards the ZIP goes to the Recycle Bin, unless you turn that off. RAR and 7z files are not unpacked. "Leave in Downloads" takes a download off the list and leaves it where it is.
+New files, folders and ZIP, RAR and 7z files are listed with what is in them, a suggested library folder and suggested tags. Nothing is moved until you press the button for it: then the download is moved into the folder you picked, or an archive is unpacked there, and the tags are given. You can rename it first. Afterwards the archive goes to the Recycle Bin, unless you turn that off. RAR files in several parts, archives that only have files with a password, and RAR or 7z files with anything packed in a way Yoink cannot read are not unpacked. "Leave in Downloads" takes a download off the list and leaves it where it is.
 
 ## Blender plugin
 
 Search the library inside Blender 4.2 or newer. In Blender, open Edit > Preferences > Get Extensions, choose "Install from Disk" in the menu at the top right and pick `yoink-blender.zip`. To make that file yourself, zip what is in `plugins/blender`. Start Yoink once so that the plugin can find it.
 
-Press N in the 3D view and open the "Yoink" tab. "Add" puts a model, `.blend` file, picture or sound into the open scene, models at the 3D cursor. On a texture, the material button takes the maps that belong with it and gives the material to the selected objects, or shows it on a ball when nothing is selected. Blender gets copies, your files are never opened directly. Thumbnails are the ones Yoink has already made.
+Press N in the 3D view and open the "Yoink" tab. "Add" puts a model, `.blend` file, picture or sound into the open scene, models at the 3D cursor. On a texture, the material button takes the maps that belong with it and gives the material to the selected objects, or shows it on a ball when nothing is selected. `.hdr` and `.exr` files also have a world button, which lights the scene with the picture. Your earlier world stays in the file. Blender gets copies, your files are never opened directly. Thumbnails are the ones Yoink has already made.
 
 ## Unreal plugin
 
@@ -131,7 +131,9 @@ Engine\Build\BatchFiles\RunUAT.bat BuildPlugin -Plugin=<this repository>\plugins
 
 Copy the `Yoink` folder it makes into the `Plugins` folder of your project, open the project, and choose Yoink in the Window menu.
 
-The plugin asks `yoink-cli.exe`, which it finds once Yoink has been started. Yoink doesn't have to stay open, but thumbnails are only shown when Yoink has already made them. Unreal packages (`.uasset`) and files Unreal can't import are not listed.
+The plugin asks `yoink-cli.exe`, which it finds once Yoink has been started. Yoink doesn't have to stay open, but thumbnails are only shown when Yoink has already made them. Files Unreal can't import are not listed.
+
+Unreal packages (`.uasset`) are copied into your project with the packages they need. They are put at the same place under `Content` as in the project they come from, or in `/Game/Yoink` when Yoink can't tell. Files the project already has are never replaced, so an older file of the same name stays. Packages saved by a newer Unreal are not copied, and you are told about them and about needed ones that were not found. Levels (`.umap`) are not listed.
 
 ## Coding agents and the command line
 
@@ -221,6 +223,7 @@ The index, settings, AI tagging settings and thumbnail cache are in `%LOCALAPPDA
 - Typed search looks at paths and tags; only search by look goes by the thumbnail, and nothing reads the text inside files.
 - Videos play only when Windows can decode them; some codecs need a Windows extension, and ProRes is not supported.
 - Cooked or encrypted Unreal packages cannot be read.
+- An Unreal package that is damaged inside but looks whole can crash Unreal when it is imported.
 - Sending to Maya has never been tried in a real Maya. In Houdini 22 the import was tried without a window, and in Substance Painter 12 only with an OBJ, PNG, HDR and SBSAR.
 - Tested on a library of about 47,000 files. Much larger libraries have not been tried.
 - The maps of a material have to be in one folder, and each UDIM tile is a material of its own.

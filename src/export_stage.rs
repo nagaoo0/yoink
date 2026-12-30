@@ -31,10 +31,11 @@ impl Stage {
         let mut copies = Vec::new();
         let mut entries = Vec::new();
         // packed ones are unpacked first, and held until everything is copied
-        let real = sources
-            .iter()
-            .map(|source| {
-                packed::open_whole(source).map_err(|e| {
+        let real = packed::open_all(sources, true)
+            .into_iter()
+            .zip(sources)
+            .map(|(real, source)| {
+                real.map_err(|e| {
                     format!("Cannot copy {} for the export: {e}", super::name_of(source))
                 })
             })

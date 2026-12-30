@@ -31,6 +31,8 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 base64 = "0.22"
 exr = { version = "1", default-features = false }
 zip = { version = "9", default-features = false, features = ["deflate-flate2", "deflate64"] }
+rar-reader = "=0.1.0"
+sevenz-rust2 = { version = "0.30", default-features = false, features = ["bzip2", "ppmd"] }
 rten = "0.28"
 rten-tensor = "0.28"
 instant-clip-tokenizer = "0.1"
@@ -47,3 +49,7 @@ opt-level = 1
 [profile.dev.package."*"]
 opt-level = 2
 debug = false
+
+[dev-dependencies]
+# the tests write 7z files, the app only reads them
+sevenz-rust2 = { version = "0.30", default-features = false, features = ["compress"] }

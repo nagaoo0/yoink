@@ -170,7 +170,7 @@ fn carry(
     if stop.load(Ordering::Relaxed) {
         return Err("Stopped. Nothing was moved.".into());
     }
-    if download.what == What::Zip {
+    if download.what == What::Archive {
         return unpack(from, &folder, name, *recycle, made, done, stop);
     }
     let moved = claim(&folder, name, meta.is_file(), |to| {
@@ -203,6 +203,7 @@ fn unpack(
     stop: &AtomicBool,
 ) -> Result<Moved, String> {
     let failed = |e: io::Error| format!("Cannot unpack it. {}", why(&e));
+    let format = packed::format(zip);
     let inside = packed::list(&File::new(zip.to_owned(), 0, 0)).map_err(failed)?;
     room(
         folder,
@@ -222,16 +223,16 @@ fn unpack(
         format!("Not unpacked: {}.", list.join(", "))
     });
     if made.files.is_empty() {
-        let note = note.unwrap_or_else(|| "The ZIP holds no files.".into());
+        let note = note.unwrap_or_else(|| format!("The {format} holds no files."));
         return Err(format!("Nothing was unpacked. {note}"));
     }
     let files = made.files.iter().map(|f| text(f)).collect();
     made.keep();
     match &mut note {
-        Some(note) => note.push_str(" The ZIP is still in Downloads."),
+        Some(note) => *note += &format!(" The {format} is still in Downloads."),
         None if recycle => {
             if let Err(e) = recycle::delete_to_recycle_bin(zip) {
-                note = Some(format!("The ZIP is still in Downloads: {e}."));
+                note = Some(format!("The {format} is still in Downloads: {e}."));
             }
         }
         None => {}
@@ -359,6 +360,7 @@ mod tests {
     use super::*;
     use crate::inbox::Download;
     use crate::inbox::testing::Temp;
+    use crate::packed::testing;
 
     fn order(temp: &Temp, path: &str, what: What, name: &str) -> (Order, Vec<String>) {
         let library = temp.path("Lib");
@@ -410,7 +412,7 @@ mod tests {
         );
         fs::write(format!("{zip}:Zone.Identifier"), "[ZoneTransfer]\r\n").ok();
         temp.file("Lib\\Barrels\\mine.txt", "mine");
-        let order = order(&temp, &zip, What::Zip, "Barrels");
+        let order = order(&temp, &zip, What::Archive, "Barrels");
         let moved = run(&order).unwrap();
         assert_eq!(moved.path, temp.path("Lib\\Barrels (2)"));
         let wood = format!("{}\\Textures\\wood.png", moved.path);
@@ -432,13 +434,31 @@ mod tests {
     }
 
     #[test]
+    fn a_rar_and_a_7z_are_unpacked_like_a_zip() {
+        let temp = Temp::new();
+        let files = [("Pack/a.png", "first"), ("Pack/sub/b.png", "second")];
+        let rar = temp.path("a.rar");
+        fs::write(&rar, testing::rar(&files, false, None)).unwrap();
+        let seven = temp.path("a.7z");
+        testing::seven(Path::new(&seven), &files);
+        for (archive, name) in [(rar, "Rar"), (seven, "Seven")] {
+            let order = order(&temp, &archive, What::Archive, name);
+            let moved = run(&order).unwrap();
+            assert_eq!(moved.note, None);
+            let b = format!("{}\\sub\\b.png", moved.path);
+            assert_eq!(fs::read_to_string(b).unwrap(), "second");
+            assert_eq!(moved.files.len(), 2);
+        }
+    }
+
+    #[test]
     fn a_damaged_zip_or_a_stop_leaves_nothing_behind() {
         let temp = Temp::new();
         let zip = temp.zip(
             "a.zip",
             &[("sub/a.png", "first"), ("sub/deeper/b.png", "second")],
         );
-        let order = order(&temp, &zip, What::Zip, "Pack");
+        let order = order(&temp, &zip, What::Archive, "Pack");
         let stopped = {
             let (done, stop) = (AtomicU64::new(0), AtomicBool::new(true));
             carry_out(&order.0, &order.1, &done, &stop)

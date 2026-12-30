@@ -1,5 +1,6 @@
 //! closing the window leaves yoink in the tray, where it goes on making thumbnails
 
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use rune::{AppHandle, El, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, Tx, row, text};
@@ -150,9 +151,20 @@ fn open(app: &AppHandle<State>) {
     app.open();
 }
 
+/// one for each copy of the program, so the installer leaves the others open. the same is in
+/// installer/yoink.iss
+fn quit_name(exe: &Path) -> String {
+    // a backslash is not allowed in the name of an event
+    let exe = exe.to_string_lossy().replace('\\', "/");
+    format!("Local\\yoink-quit {}", exe.to_ascii_lowercase())
+}
+
 /// the installer sets this event to have yoink quit, from the tray too
 pub fn quit_on_request(app: AppHandle<State>) {
-    let name: Vec<u16> = "Local\\yoink-quit\0".encode_utf16().collect();
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let name: Vec<u16> = quit_name(&exe).encode_utf16().chain([0]).collect();
     // SAFETY: a terminated name that lives for the call; an auto reset event, not yet set
     let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, name.as_ptr()) };
     if event.is_null() {
@@ -265,6 +277,14 @@ mod tests {
         );
         assert!(tooltip(Some((1, 2)), true).starts_with("Yoink: paused, "));
         assert_eq!(tooltip(None, true), "Yoink: thumbnails paused");
+    }
+
+    #[test]
+    fn each_copy_quits_on_its_own() {
+        assert_eq!(
+            quit_name(Path::new(r"C:\Users\M\Yoink\yoink.exe")),
+            r"Local\yoink-quit c:/users/m/yoink/yoink.exe"
+        );
     }
 
     #[test]

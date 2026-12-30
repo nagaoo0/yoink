@@ -19,6 +19,12 @@ BLENDER_TYPES = (
     "png jpg jpeg tga bmp tif tiff exr hdr webp dds psd wav mp3 ogg flac aif aiff"
 ).split()
 PAGE = 24
+# what a tile's buttons do, and their tooltips
+USES = {
+    "add": "Add to the scene",
+    "material": "Make a material of the texture set",
+    "world": "Use as world lighting",
+}
 
 
 # what the panel shows. made anew each time the add-on is enabled
@@ -169,7 +175,7 @@ def run_script(script, job):
 
 
 # `meshes` are the names of the objects that get the material, instead of a sphere
-def import_staged(staged, meshes):
+def import_staged(staged, use, meshes):
     if bpy.context.mode != "OBJECT":
         raise RuntimeError("Switch to object mode to import")
     targets = [bpy.data.objects[name] for name in meshes if name in bpy.data.objects]
@@ -178,6 +184,8 @@ def import_staged(staged, meshes):
     job["at"] = list(bpy.context.scene.cursor.location)
     if targets:
         job["sphere"] = False
+    if use == "world":
+        job["world"] = True
     with open(staged["job"], "w", encoding="utf-8") as handle:
         json.dump(job, handle)
     objects = set(bpy.data.objects)
@@ -212,6 +220,12 @@ def import_staged(staged, meshes):
     ]
     if missing:
         problems.append("Textures not found: " + ", ".join(sorted(missing)))
+    if use == "world" and not failed and bpy.context.space_data:
+        # material preview shows a light of its own unless told otherwise
+        shading = bpy.context.space_data.shading
+        shading.use_scene_world = shading.use_scene_world_render = True
+        if shading.type not in {"MATERIAL", "RENDERED"}:
+            problems.append("World lighting set. Switch to Material Preview to see it")
     return "; ".join(problems)
 
 
@@ -227,7 +241,7 @@ def clean_up(staged):
         shutil.rmtree(staged["copies"], ignore_errors=True)
 
 
-def start_import(path, material, window, area, meshes):
+def start_import(path, use, window, area, meshes):
     name = os.path.basename(path)
     state.importing = True
     state.status = f"Importing {name}..."
@@ -237,7 +251,7 @@ def start_import(path, material, window, area, meshes):
         if staged:
             try:
                 with view(window, area):
-                    error = import_staged(staged, meshes)
+                    error = import_staged(staged, use, meshes)
             except Exception as why:
                 error = str(why)
             finally:
@@ -245,7 +259,7 @@ def start_import(path, material, window, area, meshes):
         state.status = error or ""
 
     arguments = ["stage", path, "--to", "blender"]
-    ask(arguments + ["--material"] if material else arguments, done)
+    ask(arguments + ["--material"] if use == "material" else arguments, done)
 
 
 def drain():
@@ -296,12 +310,11 @@ class YOINK_OT_add(bpy.types.Operator):
     bl_label = "Add"
 
     path: bpy.props.StringProperty()
-    material: bpy.props.BoolProperty()
+    use: bpy.props.EnumProperty(items=[(use, tip, "") for use, tip in USES.items()])
 
     @classmethod
     def description(cls, context, properties):
-        what = "Make a material of the texture set" if properties.material else "Add to the scene"
-        return f"{what}\n{properties.path}"
+        return f"{USES[properties.use]}\n{properties.path}"
 
     @classmethod
     def poll(cls, context):
@@ -312,9 +325,9 @@ class YOINK_OT_add(bpy.types.Operator):
 
     def execute(self, context):
         meshes = []
-        if self.material:
+        if self.use == "material":
             meshes = [o.name for o in context.selected_objects if o.type == "MESH"]
-        start_import(self.path, self.material, context.window, context.area, meshes)
+        start_import(self.path, self.use, context.window, context.area, meshes)
         return {"FINISHED"}
 
 
@@ -364,13 +377,15 @@ class YOINK_PT_panel(bpy.types.Panel):
             tile.label(text=file["name"])
             buttons = tile.row(align=True)
             if file["kind"] == "Texture":
-                choices = (("", "IMAGE_REFERENCE", False), ("", "MATERIAL", True))
+                choices = [("", "IMAGE_REFERENCE", "add"), ("", "MATERIAL", "material")]
+                if file["extension"] in {"hdr", "exr"}:
+                    choices.append(("", "WORLD", "world"))
             else:
-                choices = (("Add", "NONE", False),)
-            for text, icon, material in choices:
+                choices = [("Add", "NONE", "add")]
+            for text, icon, use in choices:
                 button = buttons.operator("yoink.add", text=text, icon=icon)
                 button.path = file["path"]
-                button.material = material
+                button.use = use
 
         if state.total:
             row = layout.row(align=True)

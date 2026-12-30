@@ -15,6 +15,7 @@ pub mod materials;
 pub mod moves;
 pub mod origins;
 pub mod packed;
+mod pairs;
 pub mod player;
 pub mod recycle;
 pub mod repo;

@@ -81,6 +81,35 @@ def add_image(path):
     bpy.context.scene.collection.objects.link(empty)
 
 
+# lights the scene with an hdri, in a world of its own
+def add_world(path):
+    image = bpy.data.images.load(path, check_existing=True)
+    if not image.size[0]:
+        bpy.data.images.remove(image)
+        raise ValueError("not a picture Blender can read")
+    scene = bpy.context.scene
+    # the user's own world stays in the file, one of these goes with the next save
+    if scene.world and not scene.world.get("yoink"):
+        scene.world.use_fake_user = True
+    world = bpy.data.worlds.new(os.path.splitext(os.path.basename(path))[0])
+    world["yoink"] = True
+    if not world.node_tree:
+        world.use_nodes = True
+    nodes = world.node_tree.nodes
+    nodes.clear()
+    chain = [
+        nodes.new("ShaderNode" + kind)
+        for kind in ("TexCoord", "Mapping", "TexEnvironment", "Background", "OutputWorld")
+    ]
+    for column, node in enumerate(chain):
+        node.location.x = 250 * column
+    chain[2].image = image
+    sockets = ("Generated", "Vector"), ("Vector", "Vector"), ("Color", "Color"), (0, 0)
+    for left, right, (out, into) in zip(chain, chain[1:], sockets):
+        world.node_tree.links.new(left.outputs[out], right.inputs[into])
+    scene.world = world
+
+
 def add_sound(path):
     scene = bpy.context.scene
     editor = scene.sequence_editor_create()
@@ -310,8 +339,8 @@ def add_material(spec, number, failed, sphere):
         add_sphere(material, number)
 
 
-# the plugin adds `at` and `sphere` to the job
-def run(files, materials, scale=1.0, turn=0, at=(0, 0, 0), sphere=True):
+# the plugin adds `at`, `sphere` and `world` to the job
+def run(files, materials, scale=1.0, turn=0, at=(0, 0, 0), sphere=True, world=False):
     if fresh:
         remove_default_cube()
     failed = []
@@ -333,7 +362,7 @@ def run(files, materials, scale=1.0, turn=0, at=(0, 0, 0), sphere=True):
             if kind == "blend":
                 append_blend(path)
             elif kind in IMAGES:
-                add_image(path)
+                (add_world if world else add_image)(path)
             elif kind in SOUNDS:
                 add_sound(path)
             else:

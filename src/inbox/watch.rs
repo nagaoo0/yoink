@@ -21,7 +21,8 @@ use windows_sys::Win32::System::Threading::{
 
 use super::{Download, What, asset, check_name};
 use crate::library::{File, Kind};
-use crate::{jsonfile, origins, packed, scan};
+use crate::packed::{self, Refused};
+use crate::{jsonfile, origins, scan};
 
 const INTERVAL: Duration = Duration::from_secs(5);
 /// endings of files a browser or download program is still writing
@@ -329,39 +330,47 @@ fn folder(path: &str, name: &str, files: Vec<File>) -> Option<Download> {
     })
 }
 
-/// a file, which may be a zip or another archive
+/// a file, which may be an archive
 fn single(path: &str, name: &str, meta: &Metadata) -> Option<Download> {
     let itself = scan::file(path.to_owned(), meta);
     let mut what = What::File;
     let mut note = None;
     let mut files = Vec::new();
-    if packed::is_zip(name) {
-        // the zip crate should not panic, but the thread must not die if it does
+    if packed::is_archive(name) {
+        let format = packed::format(name);
+        // the crates should not panic, but the thread must not die if one does
         let packed = std::panic::catch_unwind(|| packed::look(&itself));
-        match packed.unwrap_or_else(|_| Err(std::io::Error::other("damaged ZIP"))) {
-            Ok((_, true)) => {
-                note = Some(
-                    "Everything in this ZIP has a password. Unpack it yourself and the folder shows up here, or move it as it is."
+        let later = packed::part(name).is_some_and(|n| n > 1);
+        match packed.unwrap_or_else(|_| Err(std::io::Error::other(format!("damaged {format}")))) {
+            // a later part of a rar, which goes with its first one
+            Ok((_, Some(_))) | Err(_) if later => return None,
+            Ok((_, Some(refused))) => {
+                let or_move =
+                    "Unpack it yourself and the folder shows up here, or move it as it is.";
+                note = Some(match refused {
+                    Refused::Password => {
+                        format!("Everything in this {format} has a password. {or_move}")
+                    }
+                    Refused::Unreadable => {
+                        format!("This {format} is packed in a way Yoink cannot read. {or_move}")
+                    }
+                    Refused::Parts => "This RAR comes in several parts. Unpack it yourself and \
+                        the folder shows up here. Moving it takes only the first part."
                         .to_owned(),
-                );
+                });
             }
-            Ok((inside, false)) => {
-                what = What::Zip;
+            Ok((inside, None)) => {
+                what = What::Archive;
                 files = inside;
             }
             Err(e) => {
                 note = Some(format!(
-                    "Yoink can't read this ZIP ({e}). Download it again, or move it as it is."
+                    "Yoink can't read this {format} ({e}). Download it again, or move it as it is."
                 ));
             }
         }
     } else if itself.kind == Kind::Archive {
-        let ending = itself.extension();
-        let format = if ending == "7z" {
-            ending.to_owned()
-        } else {
-            ending.to_uppercase()
-        };
+        let format = itself.extension().to_uppercase();
         note = Some(format!(
             "Yoink can't unpack {format} files. Unpack it yourself and the folder shows up here, or move it as it is."
         ));
@@ -383,15 +392,15 @@ fn single(path: &str, name: &str, meta: &Metadata) -> Option<Download> {
     })
 }
 
-/// without the .zip of what gets unpacked and the " (1)" a browser adds
+/// without the ending of what gets unpacked and the " (1)" a browser adds
 fn library_name(name: &str, what: What) -> String {
     let (mut stem, mut ending) = (name, "");
     if what == What::File {
         if let Some(at) = name.rfind('.').filter(|&at| at > 0) {
             (stem, ending) = name.split_at(at);
         }
-    } else if packed::is_zip(name) {
-        stem = &name[..name.len() - 4];
+    } else if packed::is_archive(name) {
+        stem = &name[..name.rfind('.').unwrap_or(name.len())];
     }
     if let Some((before, number)) = stem.strip_suffix(')').and_then(|s| s.rsplit_once(" ("))
         // longer is more likely a year
@@ -421,6 +430,7 @@ mod tests {
 
     use super::*;
     use crate::inbox::testing::Temp;
+    use crate::packed::testing;
 
     const QUICK: Duration = Duration::from_millis(100);
 
@@ -470,12 +480,12 @@ mod tests {
         assert_eq!(next(&rx), ["Barrels", "Kit"]);
         quiet(&rx);
 
-        temp.file("Downloads\\Rocks.rar", "rar");
+        temp.file("Downloads\\Rocks.tar", "tar");
         let list = rx.recv_timeout(Duration::from_secs(10)).unwrap();
-        let rar = list.iter().find(|d| d.name == "Rocks.rar").unwrap();
-        assert!(rar.note.as_ref().unwrap().contains("unpack RAR files"));
+        let rar = list.iter().find(|d| d.name == "Rocks.tar").unwrap();
+        assert!(rar.note.as_ref().unwrap().contains("unpack TAR files"));
         assert_eq!(list.len(), 3);
-        let zip = list.iter().find(|d| d.what == What::Zip).unwrap();
+        let zip = list.iter().find(|d| d.what == What::Archive).unwrap();
         assert_eq!(
             zip.files[0].path,
             format!("{}\\Barrels\\barrel.fbx", zip.path)
@@ -491,7 +501,33 @@ mod tests {
         quiet(&rx);
         watcher.show_all();
         let all = next(&rx);
-        assert_eq!(all, ["Barrels", "Kit", "Rocks.rar", "old.fbx"]);
+        assert_eq!(all, ["Barrels", "Kit", "Rocks.tar", "old.fbx"]);
+    }
+
+    #[test]
+    fn a_rar_in_parts_gets_a_note_and_only_its_first_part_is_listed() {
+        let temp = Temp::new();
+        for n in 0..2 {
+            let part = temp.path(&format!("Downloads\\Kit.part{}.rar", n + 1));
+            fs::create_dir_all(temp.0.join("Downloads")).unwrap();
+            fs::write(part, testing::rar(&[("a.fbx", "a")], false, Some(n))).unwrap();
+        }
+        let (watcher, rx) = watch(&temp);
+        watcher.show_all();
+        let list = loop {
+            let list = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            if !list.is_empty() {
+                break list;
+            }
+        };
+        assert_eq!(list.len(), 1);
+        assert!(list[0].path.ends_with("Kit.part1.rar"));
+        assert_eq!(list[0].what, What::File);
+        let note = list[0].note.as_ref().unwrap();
+        assert!(
+            note.starts_with("This RAR comes in several parts."),
+            "{note}"
+        );
     }
 
     #[test]
@@ -516,11 +552,16 @@ mod tests {
 
     #[test]
     fn names_lose_what_the_browser_and_the_zip_add() {
-        assert_eq!(library_name("Barrels (12).ZIP", What::Zip), "Barrels");
+        assert_eq!(library_name("Barrels (12).ZIP", What::Archive), "Barrels");
         assert_eq!(library_name("rock (1).fbx", What::File), "rock.fbx");
-        assert_eq!(library_name("Town (2019).zip", What::Zip), "Town (2019)");
-        assert_eq!(library_name("a. .zip", What::Zip), "a");
-        assert_eq!(library_name("con.zip", What::Zip), "con_");
-        assert_eq!(library_name(" (1).zip", What::Zip), "Download");
+        assert_eq!(
+            library_name("Town (2019).zip", What::Archive),
+            "Town (2019)"
+        );
+        assert_eq!(library_name("a. .zip", What::Archive), "a");
+        assert_eq!(library_name("con.zip", What::Archive), "con_");
+        assert_eq!(library_name("Rocks (2).7z", What::Archive), "Rocks");
+        assert_eq!(library_name("Rocks.RAR", What::Archive), "Rocks");
+        assert_eq!(library_name(" (1).zip", What::Archive), "Download");
     }
 }

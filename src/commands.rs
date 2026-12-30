@@ -318,9 +318,8 @@ fn selected(s: &State, list: &mut List) {
     if let Some(file) = single {
         if s.holds_files(&file.path) {
             let zip = Place::Folder(file.path.clone());
-            list.add("Look inside ZIP", "Enter", move |s, _| {
-                s.set_place(zip.clone())
-            });
+            let name = format!("Look inside {}", yoink::packed::format(&file.path));
+            list.add(name, "Enter", move |s, _| s.set_place(zip.clone()));
         }
         if has_maker(&file.path) {
             let file = file.clone();

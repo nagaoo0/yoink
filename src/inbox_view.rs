@@ -21,6 +21,7 @@ use yoink::thumbs::has_maker;
 
 use crate::duplicates_view::{picture, tool_row, words};
 use crate::format::{grouped, size_label};
+use crate::list::small_thumbnail;
 use crate::state::{Place, State, parent_folder};
 use crate::tag_settings::check_row;
 use crate::theme;
@@ -273,9 +274,9 @@ fn run(job: Job, roots: Vec<String>, handle: Option<AgentHandle>, waker: Option<
     let stop = Arc::new(AtomicBool::new(false));
     let path = job.order.download.path.clone();
     let download = &job.order.download;
-    // a zip is written out at its unpacked size
+    // an archive is written out at its unpacked size
     let size = match download.what {
-        What::Zip => download.files.iter().map(|f| f.size).sum(),
+        What::Archive => download.files.iter().map(|f| f.size).sum(),
         _ => download.size,
     };
     let (moved_so_far, asked_to_stop) = (done.clone(), stop.clone());
@@ -516,7 +517,7 @@ impl State {
         draft.error = None;
         let on = draft.tags.iter().filter(|t| t.1);
         let tags = on.map(|t| t.0.clone()).collect();
-        let recycle = download.what == What::Zip && !keep;
+        let recycle = download.what == What::Archive && !keep;
         let order = Order {
             download,
             folder,
@@ -693,7 +694,7 @@ fn download_row(s: &State, i: usize, scale: f32) -> El {
         }
     };
     let thumb = match item.pictures.first().or(download.files.first()) {
-        Some(file) => picture(s, file, theme::DUPLICATE_THUMB, scale),
+        Some(file) => small_thumbnail(s, file, theme::DUPLICATE_THUMB, scale),
         None => el()
             .w(theme::DUPLICATE_THUMB)
             .h(theme::DUPLICATE_THUMB)
@@ -949,10 +950,10 @@ fn about_download(s: &State, item: &Item, draft: &Draft, scale: f32) -> El {
         .child(section("Name").child(name))
         .child(places(&download.path, draft))
         .child(tags(draft));
-    if download.what == What::Zip {
+    if download.what == What::Archive {
         content = content.child(row().child(check_row(
             "inbox-recycle",
-            "Put the ZIP in the Recycle Bin afterwards",
+            "Put the ZIP, RAR or 7z file in the Recycle Bin afterwards",
             !s.settings.inbox_keep_zips,
             |s| {
                 s.settings.inbox_keep_zips = !s.settings.inbox_keep_zips;
@@ -979,7 +980,7 @@ fn actions(s: &State, download: &Download, draft: &Draft) -> El {
                     .on_press(move |s: &mut State| s.stop_move(&path)),
             );
     }
-    let label = if download.what == What::Zip {
+    let label = if download.what == What::Archive {
         "Unpack and move"
     } else {
         "Move"
@@ -1225,7 +1226,7 @@ fn demo_download(
         size: files.iter().map(|f| f.size).sum(),
         files,
         name: match what {
-            What::Zip => name.trim_end_matches(".zip").to_owned(),
+            What::Archive => name.trim_end_matches(".zip").to_owned(),
             _ => name.to_owned(),
         },
         from: from.map(str::to_owned),
@@ -1238,7 +1239,7 @@ pub fn scene(s: &mut State) {
     crate::demo::demo(s);
     let kit = demo_download(
         "castle_modular_kit.zip",
-        What::Zip,
+        What::Archive,
         &[
             (r"Models\wall_straight.fbx", 24_000_000),
             (r"Models\wall_corner.fbx", 18_000_000),

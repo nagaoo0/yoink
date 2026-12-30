@@ -37,7 +37,7 @@ static const TCHAR* UnrealTypes[] = {
 	TEXT("fbx"), TEXT("obj"), TEXT("gltf"), TEXT("glb"), TEXT("usd"), TEXT("usda"), TEXT("usdc"), TEXT("usdz"),
 	TEXT("abc"), TEXT("png"), TEXT("jpg"), TEXT("jpeg"), TEXT("tga"), TEXT("bmp"), TEXT("psd"), TEXT("exr"),
 	TEXT("hdr"), TEXT("tif"), TEXT("tiff"), TEXT("dds"), TEXT("wav"), TEXT("ogg"), TEXT("flac"), TEXT("aif"),
-	TEXT("aiff"), TEXT("mp3")
+	TEXT("aiff"), TEXT("mp3"), TEXT("uasset")
 };
 
 static void Notify(const FString& Message, bool bSuccess)
@@ -101,7 +101,9 @@ static void ImportStaged(const FString& Json)
 
 	int32 Done = 0;
 	TArray<FString> There;
+	TArray<FString> Incomplete;
 	TArray<FString> Failed;
+	TArray<FString> Folders;
 	for (const TSharedPtr<FJsonValue>& Row : Rows)
 	{
 		// name, state, why
@@ -117,17 +119,30 @@ static void ImportStaged(const FString& Json)
 		{
 			There.Add(Name);
 		}
-		// a material can arrive and still have a map that did not
-		if (State == TEXT("failed") || !Reason.IsEmpty())
+		if (State == TEXT("done") || State == TEXT("there"))
+		{
+			// a package is named by its path, the rest went to /Game/Yoink
+			Folders.AddUnique(Name.StartsWith(TEXT("/Game/")) ? FPaths::GetPath(Name) : FString(TEXT("/Game/Yoink")));
+		}
+		if (State == TEXT("failed"))
 		{
 			Failed.Add(FString::Printf(TEXT("%s (%s)"), *Name, *Reason));
 		}
+		// a material or package can arrive and still lack something
+		else if (!Reason.IsEmpty())
+		{
+			Incomplete.Add(FString::Printf(TEXT("%s (%s)"), *Name, *Reason));
+		}
 	}
 
-	FString Message = FString::Printf(TEXT("%d imported to /Game/Yoink"), Done);
+	FString Message = FString::Printf(TEXT("%d imported"), Done);
 	if (There.Num())
 	{
-		Message += TEXT(". Already in /Game/Yoink, left as is: ") + FString::Join(There, TEXT(", "));
+		Message += TEXT(". Already there, left as is: ") + FString::Join(There, TEXT(", "));
+	}
+	if (Incomplete.Num())
+	{
+		Message += TEXT(". Incomplete: ") + FString::Join(Incomplete, TEXT(", "));
 	}
 	if (Failed.Num())
 	{
@@ -137,12 +152,12 @@ static void ImportStaged(const FString& Json)
 	{
 		Message += TEXT(". ") + Note->AsString();
 	}
-	Notify(Message, Done > 0 || Failed.IsEmpty());
+	Notify(Message, Failed.IsEmpty() && Incomplete.IsEmpty());
 
-	if (Done > 0 || There.Num())
+	if (Folders.Num())
 	{
 		FContentBrowserModule& Browser = FModuleManager::LoadModuleChecked<FContentBrowserModule>(TEXT("ContentBrowser"));
-		Browser.Get().SyncBrowserToFolders({ TEXT("/Game/Yoink") });
+		Browser.Get().SyncBrowserToFolders(Folders);
 	}
 }
 

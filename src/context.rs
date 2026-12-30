@@ -151,10 +151,9 @@ pub fn menu(s: &State, kit: &Kit, layer: &mut Vec<El>) {
             s.set_place(Place::Folder(zip.clone()))
         }));
     }
-    if packed::zip_in(&s.lib.files, &menu.path).is_some() {
-        list = list.item(item("Copy out of the ZIP...", |s, tx| {
-            s.export_to(Target::Folder, tx)
-        }));
+    if let Some(archive) = packed::zip_in(&s.lib.files, &menu.path) {
+        let label = format!("Copy out of the {}...", packed::format(archive));
+        list = list.item(item(&label, |s, tx| s.export_to(Target::Folder, tx)));
     }
     let now = counted(s).mark;
     let give = |name: &str, give: Give| {

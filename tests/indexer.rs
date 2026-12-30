@@ -1127,7 +1127,7 @@ fn several_sources_are_scanned_searched_and_watched() {
     for (i, root) in roots.iter().enumerate() {
         fs::write(root.join(format!("new{i}.png")), "x").unwrap();
     }
-    app.until(|app| app.names("new").len() == 3);
+    app.loaded_count(6);
 
     // a rescan of one of them finds nothing to complain about
     app.indexer.rescan(&expected[1]);
@@ -1168,6 +1168,201 @@ fn a_parent_keeps_tags_favourites_and_collections() {
     assert!(app.lists.tags[0].files.contains(&one));
     assert!(app.lists.collections[0].files.contains(&one));
     assert_eq!(app.lists.favourites, [folder]);
+    app.stop();
+}
+
+/// moves by way of a place outside the library, so that it is reported as removed and
+/// added, never as renamed (wine reports a plain rename where windows does not)
+fn carry(temp: &Temp, from: &str, to: &str) {
+    fs::rename(temp.path("lib").join(from), temp.path("spare")).unwrap();
+    fs::rename(temp.path("spare"), temp.path("lib").join(to)).unwrap();
+}
+
+/// gives a file a tag, stars, a collection and a link to `other`
+fn keep_lists(app: &mut App, path: &str, other: &str) {
+    let handle = app.indexer.agent_handle();
+    handle.tag("kept", vec![path.to_owned()]).unwrap();
+    handle
+        .collect("Props", vec![path.to_owned()], Vec::new())
+        .unwrap();
+    handle.link(path, other, true).unwrap();
+    app.indexer.mark(Give::Stars(4), vec![path.to_owned()]);
+    app.until(|a| a.lists.marks.contains_key(path));
+}
+
+fn lists_followed(lists: &Lists, old: &str, new: &str, other: &str) -> bool {
+    let only_new = |files: &BTreeSet<String>| files.iter().eq([new]);
+    lists.tags.iter().all(|t| only_new(&t.files))
+        && lists.collections.iter().all(|c| only_new(&c.files))
+        && lists.marks.keys().eq([new])
+        && lists.marks[new].stars == 4
+        && lists.links.of(new).eq([(other, true)])
+        && lists.links.of(old).next().is_none()
+}
+
+#[test]
+fn a_file_moved_and_renamed_at_once_keeps_its_lists() {
+    let (temp, mut app, lib) = sorting_app(
+        "renamed-move",
+        &[("pack/a.png", "a"), ("b.png", "bb"), ("out/c.png", "ccc")],
+    );
+    let at = |rel: &str| format!(r"{lib}\{rel}");
+    let (old, new, other) = (at(r"pack\a.png"), at(r"out\z.png"), at("b.png"));
+    app.indexer.set_origin(vec![at("pack")], cc0());
+    keep_lists(&mut app, &old, &other);
+    carry(&temp, r"pack\a.png", r"out\z.png");
+    app.until(|a| lists_followed(&a.lists, &old, &new, &other));
+    app.until(|a| set_on(&a.lists, &new) == Some(new.as_str()));
+    app.stop();
+}
+
+#[test]
+fn a_file_moved_and_renamed_into_another_source_keeps_its_lists() {
+    let temp = Temp::new("renamed-across", &[]);
+    temp.write("a/one.png", "a");
+    temp.write("b/two.png", "bb");
+    let mut app = App::start(&temp);
+    app.add(&temp.path("lib/a"));
+    app.add(&temp.path("lib/b"));
+    let (old, other) = (app.path("one.png"), app.path("two.png"));
+    let new = text(temp.path("lib/b/uno.png"));
+    keep_lists(&mut app, &old, &other);
+    fs::rename(temp.path("lib/a/one.png"), temp.path("lib/b/uno.png")).unwrap();
+    app.until(|a| lists_followed(&a.lists, &old, &new, &other));
+    app.stop();
+}
+
+#[test]
+fn a_copy_takes_the_lists_when_the_original_is_deleted_later() {
+    let (temp, mut app, lib) = sorting_app(
+        "copied-away",
+        &[("a.png", "a"), ("b.png", "bb"), ("out/c.png", "ccc")],
+    );
+    let at = |rel: &str| format!(r"{lib}\{rel}");
+    let (old, new, other) = (at("a.png"), at(r"out\z.png"), at("b.png"));
+    keep_lists(&mut app, &old, &other);
+    fs::copy(temp.path("lib/a.png"), temp.path("lib/out/z.png")).unwrap();
+    app.until(|a| indexed(a, &new));
+    fs::remove_file(temp.path("lib/a.png")).unwrap();
+    app.until(|a| lists_followed(&a.lists, &old, &new, &other));
+    app.stop();
+}
+
+#[test]
+fn a_folder_moved_and_renamed_at_once_keeps_its_lists() {
+    let (temp, mut app, lib) = sorting_app(
+        "renamed-folder",
+        &[
+            ("A/Kit/sub/a.png", "a"),
+            ("A/Kit/b.png", "bb"),
+            ("B/c.png", "ccc"),
+        ],
+    );
+    let at = |rel: &str| format!(r"{lib}\{rel}");
+    let (old, other) = (at(r"A\Kit\sub\a.png"), at(r"A\Kit\b.png"));
+    let (new, moved) = (at(r"B\Set\sub\a.png"), at(r"B\Set\b.png"));
+    keep_lists(&mut app, &old, &other);
+    carry(&temp, r"A\Kit", r"B\Set");
+    app.until(|a| lists_followed(&a.lists, &old, &new, &moved));
+    app.stop();
+}
+
+#[test]
+fn a_file_moved_and_renamed_while_closed_keeps_its_lists() {
+    let (temp, mut app, lib) = sorting_app(
+        "closed-move",
+        &[("pack/a.png", "a"), ("b.png", "bb"), ("out/c.png", "ccc")],
+    );
+    let at = |rel: &str| format!(r"{lib}\{rel}");
+    let (old, new, other) = (at(r"pack\a.png"), at(r"out\z.png"), at("b.png"));
+    app.indexer.set_origin(vec![at("pack")], cc0());
+    keep_lists(&mut app, &old, &other);
+    app.stop();
+    fs::rename(temp.path("lib/pack/a.png"), temp.path("lib/out/z.png")).unwrap();
+    let mut app = App::start(&temp);
+    app.until(|a| lists_followed(&a.lists, &old, &new, &other));
+    app.until(|a| set_on(&a.lists, &new) == Some(new.as_str()));
+    app.stop();
+}
+
+/// two drives have a watcher each, so the end of a copy can be seen after the delete
+#[test]
+fn a_copy_that_is_finished_after_the_original_went_takes_the_lists() {
+    let (temp, mut app, lib) = sorting_app("late-copy", &[("a.png", "aaaa"), ("b.png", "bb")]);
+    let at = |rel: &str| format!(r"{lib}\{rel}");
+    let (old, new, other) = (at("a.png"), at("z.png"), at("b.png"));
+    date(&temp.path("lib/a.png"), 1_000_000);
+    app.until(|a| a.library.files.iter().any(|f| f.modified == 1_000_000));
+    keep_lists(&mut app, &old, &other);
+    temp.write("z.png", "a");
+    app.until(|a| indexed(a, &new));
+    fs::remove_file(temp.path("lib/a.png")).unwrap();
+    app.until(|a| !indexed(a, &old));
+    temp.write("z.png", "aaaa");
+    date(&temp.path("lib/z.png"), 1_000_000);
+    app.until(|a| lists_followed(&a.lists, &old, &new, &other));
+    app.stop();
+}
+
+fn date(path: &Path, seconds: u64) {
+    let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+    let time = std::time::UNIX_EPOCH + Duration::from_secs(seconds);
+    file.set_modified(time).unwrap();
+}
+
+#[test]
+fn moved_files_that_could_be_others_are_left_alone() {
+    let temp = Temp::new("unsure", &[]);
+    // the contents, and the name each gets as it leaves for `out`
+    let files = [
+        ("two1.png", "22", Some("x1.png")),
+        ("two2.png", "22", Some("x2.png")),
+        ("live.png", "333", Some("y.png")),
+        ("stays.png", "333", None),
+        ("empty.png", "", Some("e.png")),
+        ("kind.png", "4444", Some("f.jpg")),
+        ("time.png", "55555", Some("g.png")),
+    ];
+    for (name, content, _) in files {
+        temp.write(name, content);
+        date(&temp.path("lib").join(name), 1_000_000);
+    }
+    temp.write("out/keep.png", "666666");
+    let mut app = App::start(&temp);
+    app.add(&temp.path("lib"));
+    app.loaded_count(files.len() + 1);
+    let lib = text(temp.path("lib"));
+    let old: BTreeSet<String> = files
+        .iter()
+        .filter(|(.., to)| to.is_some())
+        .map(|(name, ..)| format!(r"{lib}\{name}"))
+        .collect();
+    let handle = app.indexer.agent_handle();
+    handle.tag("kept", old.iter().cloned().collect()).unwrap();
+
+    for (name, _, to) in files {
+        if let Some(to) = to {
+            fs::rename(temp.path("lib").join(name), temp.path(to)).unwrap();
+        }
+    }
+    date(&temp.path("g.png"), 2_000_000);
+    for to in files.iter().filter_map(|(.., to)| *to) {
+        fs::rename(temp.path(to), temp.path("lib/out").join(to)).unwrap();
+    }
+    let new: Vec<String> = files
+        .iter()
+        .filter_map(|(.., to)| Some(format!(r"{lib}\out\{}", (*to)?)))
+        .collect();
+    app.until(|a| {
+        new.iter().all(|path| indexed(a, path)) && old.iter().all(|path| !indexed(a, path))
+    });
+    // answered after everything before it, so the lists are settled
+    handle
+        .tag("done", vec![format!(r"{lib}\stays.png")])
+        .unwrap();
+    app.until(|a| a.lists.tags.len() == 2);
+    let kept = app.lists.tags.iter().find(|t| t.name == "kept").unwrap();
+    assert_eq!(*kept.files, old);
     app.stop();
 }
 

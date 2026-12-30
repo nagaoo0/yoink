@@ -43,7 +43,7 @@ fn inbox() -> Runtime<State> {
         s.inbox.folder = Some(DOWNLOADS.into());
         s.settings.inbox_on = true;
         s.inbox_found(vec![
-            download("kit", What::Zip),
+            download("kit", What::Archive),
             download("b.wav", What::File),
         ]);
     });
@@ -140,7 +140,7 @@ fn choices_stay_through_other_rows_and_late_advice() {
     rt.update(|s, _| {
         s.inbox_found(vec![
             download("new", What::Folder),
-            download("kit", What::Zip),
+            download("kit", What::Archive),
         ])
     });
     settle(&mut rt);

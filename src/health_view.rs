@@ -14,6 +14,7 @@ use yoink::library::File;
 
 use crate::duplicates_view::{picture, tool_row, words};
 use crate::format::grouped;
+use crate::list::small_thumbnail;
 use crate::state::{State, parent_folder};
 use crate::theme;
 use crate::widgets::{button, filled_button, hline};
@@ -500,7 +501,7 @@ fn model_row(s: &State, at: usize, scale: f32) -> El {
         } else {
             theme::panel()
         })
-        .child(picture(s, file, theme::DUPLICATE_THUMB, scale))
+        .child(small_thumbnail(s, file, theme::DUPLICATE_THUMB, scale))
         .child(
             col()
                 .w(0.0)

@@ -2,6 +2,7 @@
 import json
 import os
 import re
+import shutil
 
 import unreal
 
@@ -191,6 +192,79 @@ def make_material(spec, taken):
     return "done", ", ".join(failed)
 
 
+def project_file(name):
+    content = unreal.Paths.convert_relative_path_to_full(unreal.Paths.project_content_dir())
+    return content + name.removeprefix("/Game/") + ".uasset"
+
+
+def version(text):
+    return tuple(int(number) for number in re.findall(r"\d+", text)[:2])
+
+
+def newer(package):
+    engine = package["engine"]
+    return bool(engine) and version(engine) > version(unreal.SystemLibrary.get_engine_version())
+
+
+# what an imported package is still without, for its row
+def lacking(package):
+    assets = unreal.get_editor_subsystem(unreal.EditorAssetSubsystem)
+    texts = [
+        f"needs {name}, which was not found"
+        for name in package["missing"]
+        if not assets.does_asset_exist(name)
+    ]
+    texts += [
+        f"needs {need['name']}, saved by a newer Unreal"
+        for need in package["needs"]
+        if newer(need) and not os.path.isfile(project_file(need["name"]))
+    ]
+    if len(texts) > 3:
+        texts[3:] = [f"and {len(texts) - 3} more"]
+    return ", ".join(texts)
+
+
+# copies a package and what it needs to the same places under Content, never over a file
+def bring_package(package):
+    if os.path.isfile(project_file(package["name"])):
+        return "there", ""
+    if newer(package):
+        why = f"saved by Unreal {package['engine']}, which is newer than this one"
+        return "failed", why
+    copied = {}
+    held = []
+    loaded = False
+    try:
+        for source in [*package["needs"], package]:
+            target = project_file(source["name"])
+            if newer(source) or os.path.isfile(target):
+                continue
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            copied[target] = source["name"]
+            shutil.copyfile(source["file"], target)
+        registry = unreal.AssetRegistryHelpers.get_asset_registry()
+        registry.scan_files_synchronous(list(copied), True)
+        assets = unreal.get_editor_subsystem(unreal.EditorAssetSubsystem)
+        loaded = assets.load_asset(package["name"])
+    finally:
+        if not loaded:
+            # unreal has the files of a failed load open until they are unloaded
+            packages = [unreal.find_package(name) for name in copied.values()]
+            unreal.EditorLoadingAndSavingUtils.unload_packages([p for p in packages if p])
+            for target, name in copied.items():
+                try:
+                    if os.path.isfile(target):
+                        os.remove(target)
+                except OSError:
+                    held.append(name)
+    if not loaded:
+        why = "Unreal could not open it, see the Output Log"
+        if held:
+            why += f". Still in use, delete after a restart: {', '.join(held)}"
+        return "failed", why
+    return "done", lacking(package)
+
+
 with open(JOB_FILE, encoding="utf-8") as handle:
     job = json.load(handle)
 results = []
@@ -207,5 +281,13 @@ for spec in job["materials"]:
     except Exception as error:
         state, why = "failed", str(error)
     results.append([spec["name"], state, why])
+for package in job.get("packages", []):
+    try:
+        state, why = bring_package(package)
+    except Exception as error:
+        state, why = "failed", str(error)
+    results.append([package["name"], state, why])
+for name, why in job.get("refused", []):
+    results.append([name, "failed", why])
 with open(job["report"], "w", encoding="utf-8") as handle:
     json.dump(results, handle)

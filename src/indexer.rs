@@ -17,6 +17,7 @@ use crate::library::{File, Library, Query, Sort, prefix};
 use crate::marks::{Give, Marks};
 use crate::origins::{Origin, Records};
 use crate::packed;
+use crate::pairs::{self, Recent};
 use crate::scan::{self, Scan};
 use crate::store::{Changes, Store};
 use crate::team::{self, Team, TeamFolder};
@@ -486,6 +487,7 @@ impl Indexer {
                 probe_at: None,
                 events,
                 team: Team::default(),
+                recent: Recent::default(),
                 publish: Box::new(publish),
             }
             .run(&data_dir, &rx);
@@ -681,6 +683,7 @@ struct Worker {
     probe_at: Option<Instant>,
     events: Sender<Msg>,
     team: Team,
+    recent: Recent,
     publish: Box<dyn Fn(Update) + Send>,
 }
 
@@ -763,6 +766,10 @@ impl Worker {
                 Ok(Msg::Scanned(dir, found)) => {
                     self.jobs.pop_front();
                     self.scanned(&dir, found);
+                    // else the flush to come does it, knowing more
+                    if deadline.is_none() {
+                        self.follow_pairs();
+                    }
                     self.publish_scanning();
                 }
                 Ok(Msg::Probed(root, readable, offered)) => self.probed(root, readable, offered),
@@ -815,7 +822,7 @@ impl Worker {
                 // those with something listed below them have not changed
                 self.files
                     .values()
-                    .filter(|f| packed::is_zip(&f.path) && !self.has_below(&f.path))
+                    .filter(|f| packed::is_archive(&f.path) && !self.has_below(&f.path))
                     .for_each(|f| self.ask_zip(f));
             }
             Err(e) => self.error(format!(
@@ -861,13 +868,13 @@ impl Worker {
     }
 
     fn ask_zip(&self, file: &Arc<File>) {
-        // zips in zips are not looked into
-        if packed::on() && packed::is_zip(&file.path) && self.zip_of(&file.path).is_none() {
+        // archives in archives are not looked into
+        if packed::on() && packed::is_archive(&file.path) && self.zip_of(&file.path).is_none() {
             let _ = self.lister.send(file.clone());
         }
     }
 
-    /// the indexed zip this path is packed in
+    /// the indexed archive this path is packed in
     fn zip_of<'a>(&self, path: &'a str) -> Option<&'a str> {
         packed::find(path, |zip| self.files.contains_key(zip)).map(|(zip, _)| zip)
     }
@@ -1129,9 +1136,13 @@ impl Worker {
                 unknown.push(raw);
             }
         }
-        if let Some((path, ..)) = targets.iter().find(|t| self.zip_of(&t.0).is_some()) {
+        let packed = targets
+            .iter()
+            .find_map(|t| Some((&t.0, self.zip_of(&t.0)?)));
+        if let Some((path, archive)) = packed {
+            let format = packed::format(archive);
             return Err(format!(
-                "{path} is inside a ZIP, which Yoink never changes. Queue the ZIP instead"
+                "{path} is inside a {format}, which Yoink never changes. Queue the {format} instead"
             ));
         }
         let mut new: Vec<(String, bool)> = Vec::new();
@@ -2110,8 +2121,14 @@ impl Worker {
     /// brings the index below a folder in line with a fresh scan of it
     fn sync(&mut self, dir: &str, found: Scan, changes: &mut Changes) {
         let mut gone: HashSet<String> = self.below(dir).into_iter().collect();
+        // the first look at a new source folder says nothing about what just came
+        let keep = !gone.is_empty() || !self.roots.iter().any(|r| r == dir);
+        let mut fresh = Vec::new();
         for file in found.files {
             gone.remove(&file.path);
+            if keep && !self.files.contains_key(&file.path) {
+                fresh.push(file.path.clone());
+            }
             self.put(file, changes);
         }
         if let Some(first) = found.failed.first() {
@@ -2142,10 +2159,13 @@ impl Worker {
             .iter()
             .filter_map(|path| self.files.get(path).cloned())
             .collect();
+        let loose = dropped.iter().filter(|f| self.zip_of(&f.path).is_none());
+        let loose = loose.cloned().collect();
         for path in gone {
             self.drop_file(&path, changes);
         }
         self.recased(&dropped, changes);
+        self.recent.add(loose, fresh);
     }
 
     /// a path found under other capitals than the index has was renamed while nothing
@@ -2205,8 +2225,8 @@ impl Worker {
         let old = self.files.get(&file.path);
         let same = old.is_some_and(|old| old.size == file.size && old.modified == file.modified);
         if !same {
-            // a changed zip is listed again
-            if old.is_some() && packed::is_zip(&file.path) {
+            // a changed archive is listed again
+            if old.is_some() && packed::is_archive(&file.path) {
                 for path in self.below(&file.path) {
                     self.drop_file(&path, changes);
                 }
@@ -2292,14 +2312,25 @@ impl Worker {
         for (root, old, new) in &pending.renames {
             listed |= self.follow(root, old, new, &mut changes);
         }
-        let mut moves = self.moved_across(&pending.paths);
-        moves.extend(self.moved_folders(&pending.paths));
-        for (root, old, new) in moves {
+        for (root, old, new) in self.moved_folders(&pending.paths) {
             listed |= self.follow(&root, &old, &new, &mut changes);
         }
         if listed {
             let _ = self.save_moved();
         }
+        // noted before the index forgets what went and takes in what came
+        let (mut gone, mut fresh) = (Vec::new(), Vec::new());
+        for path in pending.paths.keys().filter_map(|path| path.to_str()) {
+            if !self.files.contains_key(path) {
+                fresh.push(path.to_owned());
+            }
+            if missing(path) {
+                gone.extend(self.files.get(path).cloned());
+                gone.extend(self.below(path).iter().map(|p| self.files[p].clone()));
+            }
+        }
+        // what is packed in a zip follows its zip
+        gone.retain(|file| self.zip_of(&file.path).is_none());
         let mut scanned: Option<PathBuf> = None;
         for (path, deep) in pending.paths {
             // sorted, so the content of a scanned folder follows right after it
@@ -2309,51 +2340,79 @@ impl Worker {
                 scanned = Some(path);
             }
         }
+        // a copy may reach its full size after the original went, on another drive's watcher
+        self.recent.added |= !changes.is_empty();
         self.commit(changes);
+        fresh.retain(|path| self.files.contains_key(path));
+        self.recent.add(gone, fresh);
+        self.follow_pairs();
     }
 
-    /// a move between two source folders comes as a removal on one root and a new file on the
-    /// other; pairs those with the same name, size and time
-    fn moved_across(&self, paths: &BTreeMap<PathBuf, bool>) -> Vec<(String, PathBuf, PathBuf)> {
-        let mut gone: Vec<(&str, &Arc<File>)> = Vec::new();
-        let mut fresh: Vec<&Path> = Vec::new();
-        for path in paths.keys() {
-            let Some(text) = path.to_str() else {
-                continue;
-            };
-            if let Some(file) = self.files.get(text) {
-                let missing =
-                    fs::symlink_metadata(path).is_err_and(|e| e.kind() == ErrorKind::NotFound);
-                if missing {
-                    gone.push((text, file));
-                }
-            } else if fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
-                fresh.push(path);
-            }
+    /// takes the lists along with files that went and came under other paths, also in
+    /// different batches or scans
+    fn follow_pairs(&mut self) {
+        // a scan still to come may find another file like one of them
+        if !self.jobs.is_empty() || !std::mem::take(&mut self.recent.added) {
+            return;
         }
-        let mut pairs = Vec::new();
-        for path in fresh {
-            let Some(text) = path.to_str() else {
-                continue;
-            };
-            let Ok(meta) = fs::symlink_metadata(path) else {
-                continue;
-            };
-            let candidate = scan::file(text.to_owned(), &meta);
-            let same = |(old_text, old): &(&str, &Arc<File>)| {
-                Path::new(old_text).file_name() == path.file_name()
-                    && old.size == candidate.size
-                    && old.modified == candidate.modified
-            };
-            let Some(i) = gone.iter().position(same) else {
-                continue;
-            };
-            let (old, _) = gone.remove(i);
-            if let Some(root) = self.roots.iter().find(|r| text.starts_with(&prefix(r))) {
-                pairs.push((root.clone(), PathBuf::from(old), path.to_path_buf()));
-            }
+        self.recent.forget_old();
+        let came = self.recent.came.iter();
+        let came = came.filter_map(|(_, path)| self.files.get(path));
+        let mut new: HashMap<&str, &Arc<File>> =
+            came.map(|file| (file.path.as_str(), file)).collect();
+        // only what could be paired is looked up on disk
+        let like: HashSet<_> = new.values().map(|f| (f.size, f.modified)).collect();
+        // an unplugged or renamed root makes everything look gone
+        let mut readable = HashMap::new();
+        let went = self.recent.went.iter().map(|(_, file)| file);
+        let old: HashMap<&str, &Arc<File>> = went
+            .filter(|file| {
+                let mut roots = self.roots.iter();
+                like.contains(&(file.size, file.modified))
+                    && missing(&file.path)
+                    && roots
+                        .find(|r| file.path.starts_with(&prefix(r)))
+                        .is_some_and(|r| {
+                            *readable.entry(r).or_insert_with(|| fs::read_dir(r).is_ok())
+                        })
+            })
+            .map(|file| (file.path.as_str(), file))
+            .collect();
+        if old.is_empty() {
+            return;
         }
-        pairs
+        new.retain(|path, _| !old.contains_key(path));
+        let old: Vec<_> = old.into_values().cloned().collect();
+        let new: Vec<_> = new.into_values().cloned().collect();
+        let entries: Vec<crate::moves::Entry> = pairs::pair(&old, &new, self.files.values())
+            .into_iter()
+            .map(|(from, to)| crate::moves::Entry {
+                from,
+                to,
+                created: None,
+            })
+            .collect();
+        if entries.is_empty() {
+            return;
+        }
+        self.recent.forget(&entries);
+        // not `origin_before`: the old path has left the index and the new one is in it
+        let origins: Vec<_> = entries
+            .iter()
+            .map(|e| {
+                let was = self.lists.records.origin(&e.from);
+                (e.to.as_str(), was.map(|(_, origin)| origin.clone()))
+            })
+            .collect();
+        let map = crate::moves::Moved::new(&entries);
+        let mut changed = self.move_lists(|path| map.get(path));
+        for (to, was) in origins {
+            changed |= self.keep_origin(to, was);
+        }
+        if changed {
+            // a failed save is reported where it happens
+            let _ = self.save_moved();
+        }
     }
 
     /// a folder moved to another parent comes as one removed and one added folder. they
@@ -2461,10 +2520,11 @@ impl Worker {
         // moved in the index at once, so that nothing disappears while a folder is scanned
         let name = new.file_name().and_then(|n| n.to_str()).unwrap_or_default();
         if new.exists() && !renamed_case(new, root) && !scan::skipped(name) {
-            // what was packed goes when the new name is no zip any more
-            let unzipped =
-                self.files.contains_key(from) && packed::is_zip(from) && !packed::is_zip(to);
-            // a zip goes before what is packed in it, which it would otherwise drop
+            // what was packed goes when the new name is no archive any more
+            let unzipped = self.files.contains_key(from)
+                && packed::is_archive(from)
+                && !packed::is_archive(to);
+            // an archive goes before what is packed in it, which it would otherwise drop
             let mut paths = vec![from.to_owned()];
             paths.extend(self.below(from));
             for path in paths {
@@ -2515,8 +2575,8 @@ impl Worker {
                 deep
             }
             Some(meta) => {
-                // what is packed in a zip is left to `put`
-                if !(packed::is_zip(&text) && self.files.contains_key(&text)) {
+                // what is packed in an archive is left to `put`
+                if !(packed::is_archive(&text) && self.files.contains_key(&text)) {
                     for old in self.below(&text) {
                         self.drop_file(&old, changes);
                     }
@@ -2536,6 +2596,10 @@ impl Worker {
             }
         }
     }
+}
+
+fn missing(path: &str) -> bool {
+    fs::symlink_metadata(path).is_err_and(|e| e.kind() == ErrorKind::NotFound)
 }
 
 /// the path with its leading folders spelled as in `root`
@@ -2686,6 +2750,7 @@ mod tests {
             probe_at: None,
             events: mpsc::channel().0,
             team: Team::default(),
+            recent: Recent::default(),
             publish: Box::new(|_| {}),
         }
     }

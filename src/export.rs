@@ -33,6 +33,9 @@ pub use apps::App;
 #[path = "export_model.rs"]
 mod model;
 
+#[path = "export_packages.rs"]
+mod packages;
+
 #[path = "export_preset.rs"]
 mod preset;
 pub use preset::{Format, Preset, Turn};
@@ -622,14 +625,19 @@ pub fn send_to_unreal(editor: &Editor, sending: &Sending) -> Result<String, Stri
 }
 
 /// copies of the files, a temp folder with the script and the job it imports, and notes
-fn stage_unreal_job(sending: &Sending) -> Result<(Stage, PathBuf, Vec<String>), String> {
+fn stage_unreal_job(
+    sending: &Sending,
+    found: packages::Found,
+) -> Result<(Stage, PathBuf, Vec<String>), String> {
     let known: Vec<PathBuf> = sending
         .files
         .iter()
         .filter(|f| UNREAL_TYPES.contains(&extension(f).as_str()))
         .cloned()
         .collect();
-    if known.is_empty() && sending.materials.is_empty() {
+    // a refused package still makes a job, to say why
+    let packages = !found.packages.is_empty() || !found.refused.is_empty();
+    if known.is_empty() && sending.materials.is_empty() && !packages {
         return Err("Unreal cannot import any of the selected files".into());
     }
     let preset = sending.preset.as_ref();
@@ -647,6 +655,8 @@ fn stage_unreal_job(sending: &Sending) -> Result<(Stage, PathBuf, Vec<String>), 
     let text = json!({
         "files": files,
         "materials": materials,
+        "packages": found.packages,
+        "refused": found.refused,
         "report": folder.join("report.json").to_string_lossy(),
         "scale": scale,
         "turn": turn,
@@ -664,7 +674,8 @@ fn send_on(group: SocketAddrV4, editor: &Editor, sending: &Sending) -> Result<St
         .iter()
         .filter(|f| UNREAL_TYPES.contains(&extension(f).as_str()))
         .count();
-    let (stage, folder, notes) = stage_unreal_job(sending)?;
+    // only a plugin's `stage` brings packages
+    let (stage, folder, notes) = stage_unreal_job(sending, Default::default())?;
     let report = folder.join("report.json");
     let job = folder.join("job.json");
     let script = folder.join("import.py");
@@ -777,9 +788,14 @@ pub fn stage(sending: &Sending, unreal: bool) -> Result<Staged, String> {
         .iter()
         .filter(|f| !takes.contains(&extension(f).as_str()));
     let (stage, folder, notes) = if unreal {
-        let (stage, folder, mut notes) = stage_unreal_job(sending)?;
+        let found = packages::find(&sending.files);
+        let (stage, folder, mut notes) = stage_unreal_job(sending, found)?;
         // blender's script lists these itself
-        notes.extend(unknown.map(|f| format!("{} (not supported)", name_of(f))));
+        notes.extend(
+            unknown
+                .filter(|f| extension(f) != "uasset")
+                .map(|f| format!("{} (not supported)", name_of(f))),
+        );
         (stage, folder, notes)
     } else {
         if unknown.count() == sending.files.len() && sending.materials.is_empty() {
@@ -840,8 +856,8 @@ pub fn open_in(program: &Program, files: &[PathBuf]) -> Result<String, String> {
             "Choose the program itself for {name}, not a script"
         ));
     }
-    // a program cannot reach into a zip
-    let real = packed::keep(files).map_err(|e| format!("Cannot open in {name}: {e}"))?;
+    // a program cannot reach into an archive
+    let real = packed::keep(files, u64::MAX).map_err(|e| format!("Cannot open in {name}: {e}"))?;
     for batch in batches(&program.exe, &real) {
         Command::new(&program.exe)
             .args(batch)
@@ -853,7 +869,7 @@ pub fn open_in(program: &Program, files: &[PathBuf]) -> Result<String, String> {
     }
     let mut message = format!("{} opened in {name}", files_text(files.len()));
     if real != files {
-        message += ". Files from a ZIP were opened as temporary copies";
+        message += ". Files from an archive were opened as temporary copies";
     }
     Ok(message)
 }
@@ -968,13 +984,14 @@ enum Copied {
 fn copy_one(
     folder: &Path,
     source: &Path,
+    real: io::Result<packed::Real>,
     on_conflict: OnConflict,
     taken: &mut HashSet<String>,
 ) -> io::Result<Copied> {
     let name = source
         .file_name()
         .ok_or_else(|| io::Error::other("not a file"))?;
-    let real = packed::open_alone(source)?;
+    let real = real?;
     if !real.path().metadata()?.is_file() {
         return Err(io::Error::other("not a file"));
     }
@@ -1059,15 +1076,23 @@ pub fn copy_to(
     let (mut copied, mut replaced, mut skipped) = (0, 0, 0);
     let mut failed = Vec::new();
     let mut taken = HashSet::new();
-    for source in files {
-        match copy_one(folder, source, on_conflict, &mut taken) {
-            Ok(Copied::New) => copied += 1,
-            Ok(Copied::Replaced) => {
-                copied += 1;
-                replaced += 1;
+    // files of one rar or 7z are unpacked together. a zip gives one at a time, so that
+    // the temp drive holds one at a time
+    let together = |a: &PathBuf, b: &PathBuf| {
+        let archive = packed::solid_kind(a);
+        archive.is_some() && archive == packed::solid_kind(b)
+    };
+    for group in files.chunk_by(together) {
+        for (source, real) in group.iter().zip(packed::open_all(group, false)) {
+            match copy_one(folder, source, real, on_conflict, &mut taken) {
+                Ok(Copied::New) => copied += 1,
+                Ok(Copied::Replaced) => {
+                    copied += 1;
+                    replaced += 1;
+                }
+                Ok(Copied::Skipped) => skipped += 1,
+                Err(e) => failed.push(format!("{} ({e})", name_of(source))),
             }
-            Ok(Copied::Skipped) => skipped += 1,
-            Err(e) => failed.push(format!("{} ({e})", name_of(source))),
         }
     }
     let mut message = format!("{} copied to {}", files_text(copied), name_of(folder));

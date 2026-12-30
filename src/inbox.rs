@@ -23,7 +23,8 @@ pub use watch::Watch;
 pub enum What {
     File,
     Folder,
-    Zip,
+    /// a zip, rar or 7z, which is unpacked
+    Archive,
 }
 
 /// one file or folder at the top of the downloads folder
@@ -31,9 +32,9 @@ pub enum What {
 pub struct Download {
     pub path: String,
     pub what: What,
-    /// itself, or what is in it. in a zip as the library names packed files
+    /// itself, or what is in it. in an archive as the library names packed files
     pub files: Vec<Arc<File>>,
-    /// on disk, so a zip counts as packed
+    /// on disk, so an archive counts as packed
     pub size: u64,
     /// what to call it in the library, for a file with its extension
     pub name: String,

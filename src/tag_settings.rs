@@ -690,7 +690,7 @@ pub fn overlay(s: &State) -> Option<El> {
     );
     let zips = check_row(
         "set-zips",
-        "Look inside ZIP files",
+        "Look inside ZIP, RAR and 7z files",
         draft.zips,
         toggle_draft_zips,
     );

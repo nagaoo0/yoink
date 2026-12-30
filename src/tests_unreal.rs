@@ -52,6 +52,10 @@ const NAMES: [&str; 6] = [
 ];
 
 fn package(ue4: i32, ue5: i32, picture: &[u8]) -> Vec<u8> {
+    package_naming(NAMES, ue4, ue5, picture)
+}
+
+fn package_naming(names_used: [&str; 6], ue4: i32, ue5: i32, picture: &[u8]) -> Vec<u8> {
     let mut w = Writer(Vec::new());
     w.0.extend(0x9E2A_83C1u32.to_le_bytes());
     w.i32(if ue5 > 0 { -9 } else { -7 });
@@ -134,9 +138,9 @@ fn package(ue4: i32, ue5: i32, picture: &[u8]) -> Vec<u8> {
     }
 
     let at = w.here();
-    w.patch(names, NAMES.len() as i32);
+    w.patch(names, names_used.len() as i32);
     w.patch(names + 4, at);
-    for name in NAMES {
+    for name in names_used {
         w.string(name);
         if ue4 >= 504 {
             w.i32(0);
@@ -201,7 +205,7 @@ fn package(ue4: i32, ue5: i32, picture: &[u8]) -> Vec<u8> {
             w.string(if ue4 < 484 {
                 "/Game/Far/Soft.Soft"
             } else {
-                NAMES[5]
+                names_used[5]
             });
         }
     }
@@ -233,6 +237,7 @@ fn package(ue4: i32, ue5: i32, picture: &[u8]) -> Vec<u8> {
     let end = w.here();
     w.patch(header_size, end);
     w.zeros(64); // object data, never needed
+    w.0.extend(0x9E2A_83C1u32.to_le_bytes());
     w.0
 }
 
@@ -533,5 +538,67 @@ fn a_pack_without_a_content_folder_is_not_split() {
     let problems = crate::moves::plan(&library, &apart).problems.join("; ");
     assert!(problems.contains("folder that holds both"), "{problems}");
     assert!(problems.contains("SM.uasset") && problems.contains("M_Stone.uasset"));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn stage_takes_packages_and_what_they_need() {
+    let root = std::env::temp_dir().join(format!("yoink-stage-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let put = |path: &str, needs: &str, soft: &str| {
+        let file = root.join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let mut names = NAMES;
+        (names[1], names[5]) = (needs, soft);
+        std::fs::write(&file, package_naming(names, 522, 1009, &[])).unwrap();
+        file
+    };
+    let none = "/Script/Engine";
+    // no Content folder: found by what it needs
+    let mesh = put("Pack\\Meshes\\SM.uasset", "/Game/Mats/M", "/Game/../Out");
+    put("Pack\\Mats\\M.uasset", "/Game/Tex/T", "/Game/Meshes/SM");
+    put("Pack\\Tex\\T.uasset", "/Game/Tex/Gone", none);
+    put("Out.uasset", none, none);
+    let alone = put("Proj\\content\\A\\B.uasset", none, none);
+    let loose = put("loose\\L.uasset", "/Game/Old/N", none);
+    put("loose\\N.uasset", none, none);
+    let broken = root.join("broken.uasset");
+    std::fs::write(&broken, "not a package").unwrap();
+    // half a download: the header reads fine
+    let cut = put("cut.uasset", none, none);
+    let whole = std::fs::read(&cut).unwrap();
+    std::fs::write(&cut, &whole[..whole.len() - 4]).unwrap();
+    let picked = vec![mesh, alone, loose, broken.clone(), cut];
+
+    let job = |files: Vec<std::path::PathBuf>| -> (serde_json::Value, Vec<String>) {
+        let staged = crate::export::stage(&files.into(), true).unwrap();
+        let job = serde_json::from_slice(&std::fs::read(&staged.job).unwrap()).unwrap();
+        std::fs::remove_dir_all(&staged.folder).unwrap();
+        std::fs::remove_dir_all(&staged.copies).unwrap();
+        (job, staged.notes)
+    };
+    let (all, notes) = job(picked);
+    assert!(notes.is_empty(), "{notes:?}");
+    let mesh = &all["packages"][0];
+    assert_eq!(mesh["name"], "/Game/Meshes/SM");
+    assert_eq!(mesh["engine"], "5.3");
+    let needs: Vec<_> = mesh["needs"].as_array().unwrap().iter().collect();
+    let names: Vec<_> = needs.iter().map(|n| &n["name"]).collect();
+    assert_eq!(names, ["/Game/Mats/M", "/Game/Tex/T"]);
+    let found = root.join("Pack\\Tex\\T.uasset");
+    assert_eq!(needs[1]["file"], found.to_str().unwrap());
+    let missing = serde_json::json!(["/Game/../Out", "/Game/Tex/Gone"]);
+    assert_eq!(mesh["missing"], missing);
+    assert_eq!(all["packages"][1]["name"], "/Game/A/B");
+    assert_eq!(all["packages"][2]["name"], "/Game/Yoink/L");
+    assert_eq!(all["packages"][2]["needs"][0]["name"], "/Game/Old/N");
+    assert_eq!(all["refused"][0][0], "broken.uasset");
+    assert!(all["refused"][0][1].as_str().unwrap().contains("package"));
+    assert!(all["refused"][1][1].as_str().unwrap().contains("damaged"));
+
+    // a job even when every pick is refused, to say why
+    let (only, _) = job(vec![broken]);
+    assert_eq!(only["refused"].as_array().unwrap().len(), 1);
+    assert_eq!(only["files"], serde_json::json!([]));
     std::fs::remove_dir_all(root).unwrap();
 }
