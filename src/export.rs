@@ -621,12 +621,14 @@ pub fn send_to_unreal(editor: &Editor, sending: &Sending) -> Result<String, Stri
     send_on(GROUP, editor, sending)
 }
 
-fn send_on(group: SocketAddrV4, editor: &Editor, sending: &Sending) -> Result<String, String> {
-    let (known, unknown): (Vec<PathBuf>, Vec<PathBuf>) = sending
+/// copies of the files, a temp folder with the script and the job it imports, and notes
+fn stage_unreal_job(sending: &Sending) -> Result<(Stage, PathBuf, Vec<String>), String> {
+    let known: Vec<PathBuf> = sending
         .files
         .iter()
+        .filter(|f| UNREAL_TYPES.contains(&extension(f).as_str()))
         .cloned()
-        .partition(|f| UNREAL_TYPES.contains(&extension(f).as_str()));
+        .collect();
     if known.is_empty() && sending.materials.is_empty() {
         return Err("Unreal cannot import any of the selected files".into());
     }
@@ -641,21 +643,31 @@ fn send_on(group: SocketAddrV4, editor: &Editor, sending: &Sending) -> Result<St
         notes.extend(plain.map(|f| format!("{} (scale and turn not applied)", name_of(f))));
     }
     let folder = temp_folder()?;
-    let report = folder.join("report.json");
-    let job = folder.join("job.json");
     let files = as_text(&stage.files[..known.len()])?;
     let text = json!({
         "files": files,
         "materials": materials,
-        "report": report.to_string_lossy(),
+        "report": folder.join("report.json").to_string_lossy(),
         "scale": scale,
         "turn": turn,
     })
     .to_string();
-    let script = folder.join("import.py");
-    fs::write(&job, text)
-        .and_then(|()| fs::write(&script, UNREAL_SCRIPT))
+    fs::write(folder.join("job.json"), text)
+        .and_then(|()| fs::write(folder.join("import.py"), UNREAL_SCRIPT))
         .map_err(|e| format!("Cannot write to the temp folder: {e}"))?;
+    Ok((stage, folder, notes))
+}
+
+fn send_on(group: SocketAddrV4, editor: &Editor, sending: &Sending) -> Result<String, String> {
+    let known = sending
+        .files
+        .iter()
+        .filter(|f| UNREAL_TYPES.contains(&extension(f).as_str()))
+        .count();
+    let (stage, folder, notes) = stage_unreal_job(sending)?;
+    let report = folder.join("report.json");
+    let job = folder.join("job.json");
+    let script = folder.join("import.py");
     // the editor reads the command in one go and drops one that arrives in pieces, so the script
     // and the list of files stay on disk. paths travel as base64, never read as python
     let quoted = |path: &Path| {
@@ -683,7 +695,8 @@ fn send_on(group: SocketAddrV4, editor: &Editor, sending: &Sending) -> Result<St
         let why = answer["result"].as_str().unwrap_or("no reason given");
         return Err(format!("Unreal could not run the import: {why}"));
     };
-    let message = summary(&editor.project, &results, known.len(), unknown.len())?;
+    let unknown = sending.files.len() - known;
+    let message = summary(&editor.project, &results, known, unknown)?;
     Ok(message + &preset::after(&notes))
 }
 
@@ -740,6 +753,48 @@ fn base64(bytes: &[u8]) -> String {
         }
     }
     out
+}
+
+// --- for plugins ---
+
+/// an import that a plugin runs itself. it removes `folder` and `copies` when done
+#[derive(Serialize)]
+pub struct Staged {
+    pub folder: PathBuf,
+    pub script: PathBuf,
+    pub job: PathBuf,
+    /// where the unreal script writes its report
+    pub report: Option<PathBuf>,
+    pub copies: PathBuf,
+    pub notes: Vec<String>,
+}
+
+/// the copies and the script that sending makes, without running anything
+pub fn stage(sending: &Sending, unreal: bool) -> Result<Staged, String> {
+    let takes = if unreal { UNREAL_TYPES } else { BLENDER_TYPES };
+    let unknown = sending
+        .files
+        .iter()
+        .filter(|f| !takes.contains(&extension(f).as_str()));
+    let (stage, folder, notes) = if unreal {
+        let (stage, folder, mut notes) = stage_unreal_job(sending)?;
+        // blender's script lists these itself
+        notes.extend(unknown.map(|f| format!("{} (not supported)", name_of(f))));
+        (stage, folder, notes)
+    } else {
+        if unknown.count() == sending.files.len() && sending.materials.is_empty() {
+            return Err("Blender cannot import any of the selected files".into());
+        }
+        stage_blender_job(sending)?
+    };
+    Ok(Staged {
+        script: folder.join("import.py"),
+        job: folder.join("job.json"),
+        report: unreal.then(|| folder.join("report.json")),
+        copies: stage.root().to_path_buf(),
+        notes,
+        folder,
+    })
 }
 
 // --- other programs ---

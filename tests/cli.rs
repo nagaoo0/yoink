@@ -10,6 +10,7 @@ use image::{Rgba, RgbaImage};
 use serde_json::{Value, json};
 use yoink::library::File;
 use yoink::store::{Changes, Store};
+use yoink::thumbs::cache::{Cache, Row};
 
 const CLI: &str = env!("CARGO_BIN_EXE_yoink-cli");
 
@@ -132,6 +133,22 @@ fn search_filters_and_matches_the_library() {
         .map(|f| f["name"].as_str().unwrap())
         .collect();
     assert_eq!(names, ["rock.png", "wood.png"]);
+
+    // the plugins name every type they can open
+    let some = ["search", "--ext", "PNG", "--ext", ".obj", "--json"];
+    let all = fixture.json(&["search", "--json"]);
+    let wanted = |f: &&Value| {
+        let name = f["name"].as_str().unwrap();
+        name.ends_with(".png") || name.ends_with(".obj")
+    };
+    let picked: Vec<&Value> = all["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(wanted)
+        .collect();
+    assert!(!picked.is_empty() && picked.len() < all["files"].as_array().unwrap().len());
+    assert_eq!(fixture.json(&some)["files"], json!(picked));
 
     let tagged = fixture.json(&["search", "--tag", "stone", "--json"]);
     assert_eq!(tagged["total"], 2);
@@ -487,4 +504,122 @@ fn mcp_server_lists_and_searches_over_stdio() {
 
     drop(stdin);
     let _ = child.wait();
+}
+
+#[test]
+fn search_saves_the_ready_thumbnails() {
+    let fixture = Fixture::new("thumbs");
+    let folder = fixture.base.join("thumbs");
+    let search = || {
+        let to = folder.to_str().unwrap();
+        fixture.json(&["search", "rock", "--thumbs", to, "--json"])["files"][0].clone()
+    };
+    // none yet: no picture is made, and no database appears
+    let found = search();
+    assert!(found.get("thumb").is_none());
+    assert!(!fixture.data.join("thumbs.db").exists());
+
+    let file = File::new(
+        fixture.rock.clone(),
+        found["size"].as_u64().unwrap(),
+        found["modified"].as_i64().unwrap(),
+    );
+    let cache = Cache::open(&fixture.data).unwrap();
+    cache.put(&file, &Row::Failed("damaged".into())).unwrap();
+    assert!(search().get("thumb").is_none());
+
+    cache.put(&file, &Row::Picture(b"a jpeg".into())).unwrap();
+    let thumb = search()["thumb"].as_str().unwrap().to_owned();
+    assert!(thumb.ends_with(".jpg"));
+    assert_eq!(fs::read(&thumb).unwrap(), b"a jpeg");
+    // not written again
+    fs::write(&thumb, "kept").unwrap();
+    assert_eq!(search()["thumb"], thumb.as_str());
+    assert_eq!(fs::read(&thumb).unwrap(), b"kept");
+}
+
+/// reads the job of a stage and removes what it made
+fn take_job(staged: &Value) -> Value {
+    let job = fs::read(staged["job"].as_str().unwrap()).unwrap();
+    for folder in ["folder", "copies"] {
+        fs::remove_dir_all(staged[folder].as_str().unwrap()).unwrap();
+    }
+    serde_json::from_slice(&job).unwrap()
+}
+
+#[test]
+fn stage_makes_copies_and_a_job_and_runs_nothing() {
+    let fixture = Fixture::new("stage");
+    let mtl = fixture.library.join("Props/barrel.mtl");
+    let before = [fs::read(&fixture.barrel).unwrap(), fs::read(&mtl).unwrap()];
+    let staged = fixture.json(&["stage", &fixture.barrel, "--to", "blender", "--json"]);
+    let keys: Vec<&str> = staged
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        keys,
+        ["copies", "folder", "job", "notes", "report", "script"]
+    );
+    assert!(staged["report"].is_null());
+    assert!(Path::new(staged["script"].as_str().unwrap()).is_file());
+    let copies = Path::new(staged["copies"].as_str().unwrap());
+    let copy = copies.join("0").join("barrel.obj");
+    assert_eq!(fs::read(&copy).unwrap(), before[0]);
+    assert!(copies.join("0/textures/wood.png").is_file());
+    let job = take_job(&staged);
+    assert_eq!(job["files"][0][0], copy.to_string_lossy().as_ref());
+    assert_eq!(
+        [fs::read(&fixture.barrel).unwrap(), fs::read(&mtl).unwrap()],
+        before
+    );
+
+    let staged = fixture.json(&["stage", &fixture.barrel, "--to", "unreal", "--json"]);
+    let report = Path::new(staged["folder"].as_str().unwrap()).join("report.json");
+    assert_eq!(staged["report"], report.to_string_lossy().as_ref());
+    let job = take_job(&staged);
+    assert_eq!(job["report"], report.to_string_lossy().as_ref());
+    assert_eq!(job["files"].as_array().unwrap().len(), 1);
+
+    let readme = fixture.library.join("Notes/readme.txt");
+    for to in ["blender", "unreal"] {
+        let refused = fixture.run(&["stage", readme.to_str().unwrap(), "--to", to]);
+        assert!(!refused.status.success());
+        assert!(String::from_utf8_lossy(&refused.stderr).contains("cannot import any"));
+    }
+}
+
+#[test]
+fn stage_sends_the_materials_of_a_texture_set() {
+    let fixture = Fixture::new("material");
+    let put: Vec<_> = ["brick_basecolor.png", "brick_roughness.png"]
+        .iter()
+        .map(|name| {
+            let path = fixture.library.join("Props").join(name);
+            RgbaImage::new(8, 8).save(&path).unwrap();
+            let size = fs::metadata(&path).unwrap().len();
+            let path = path.to_string_lossy().into_owned();
+            std::sync::Arc::new(File::new(path, size, 1))
+        })
+        .collect();
+    let brick = put[0].path.clone();
+    Store::open(&fixture.data)
+        .unwrap()
+        .apply(&Changes {
+            roots: None,
+            put,
+            remove: Vec::new(),
+        })
+        .unwrap();
+    let args = ["stage", &brick, "--to", "blender", "--material", "--json"];
+    let job = take_job(&fixture.json(&args));
+    assert_eq!(job["files"], json!([]));
+    assert_eq!(job["materials"][0]["maps"].as_array().unwrap().len(), 2);
+
+    let args = ["stage", &fixture.rock, "--to", "blender", "--material"];
+    let refused = fixture.run(&args);
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("no texture set found"));
 }

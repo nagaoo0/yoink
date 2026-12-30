@@ -50,9 +50,9 @@ def import_model(path, kind):
         raise ValueError("Blender cannot import this type")
 
 
-# scale and turn what an import brought, by its topmost objects
-def place(new, name, scale, turn):
-    matrix = Matrix.Rotation(math.radians(turn), 4, "X") @ Matrix.Scale(scale, 4)
+# scale, turn and move what an import brought, by its topmost objects
+def place(new, name, scale, turn, at):
+    matrix = Matrix.Translation(at) @ Matrix.Rotation(math.radians(turn), 4, "X") @ Matrix.Scale(scale, 4)
     holder = None
     for obj in [o for o in new if o.parent not in new]:
         # keys and constraints would overwrite the object's own place, so a parent has it
@@ -297,7 +297,7 @@ def add_sphere(material, number):
     bpy.context.scene.collection.objects.link(ball)
 
 
-def add_material(spec, number, failed):
+def add_material(spec, number, failed, sphere):
     images = {}
     for entry in spec["maps"]:
         try:
@@ -305,10 +305,13 @@ def add_material(spec, number, failed):
         except Exception as error:
             why = str(error).strip().splitlines()[-1]
             failed.append((entry["path"], f"{why} (left out of {spec['name']})"))
-    add_sphere(build_material(spec["name"], images, spec["directx"]), number)
+    material = build_material(spec["name"], images, spec["directx"])
+    if sphere:
+        add_sphere(material, number)
 
 
-def run(files, materials, scale=1.0, turn=0):
+# the plugin adds `at` and `sphere` to the job
+def run(files, materials, scale=1.0, turn=0, at=(0, 0, 0), sphere=True):
     if fresh:
         remove_default_cube()
     failed = []
@@ -337,8 +340,10 @@ def run(files, materials, scale=1.0, turn=0):
                 import_model(path, kind)
                 if set(bpy.data.objects) == before:
                     raise ValueError("nothing was imported")
-            if kind not in IMAGES | SOUNDS and (scale != 1 or turn):
-                place(set(bpy.data.objects) - before, os.path.basename(path), scale, turn)
+            # a picture is only moved
+            size, angle = (1, 0) if kind in IMAGES else (scale, turn)
+            if kind not in SOUNDS and (size != 1 or angle or any(at)):
+                place(set(bpy.data.objects) - before, os.path.basename(path), size, angle, at)
         except Exception as error:
             lines = str(error).strip().splitlines() or [type(error).__name__]
             failed.append((path, lines[-1]))
@@ -357,7 +362,7 @@ def run(files, materials, scale=1.0, turn=0):
     # after keep, which would move their unpack paths
     for number, spec in enumerate(materials):
         try:
-            add_material(spec, number, failed)
+            add_material(spec, number, failed, sphere)
         except Exception as error:
             failed.append((spec["name"], str(error).strip()))
         print("yoink: material", spec["name"], flush=True)
@@ -417,6 +422,8 @@ else:
     with bpy.context.temp_override(window=bpy.context.window_manager.windows[0]):
         failed = run(**wanted)
         # one step, so that ctrl z takes the import back
-        bpy.ops.ed.undo_push(message="Yoink import")
+        # without the ball the plugin still has to use the material, and pushes after that
+        if wanted.get("sphere", True):
+            bpy.ops.ed.undo_push(message="Yoink import")
 if failed:
     show(failed)

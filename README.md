@@ -113,6 +113,26 @@ The inbox is off at first. Open "Downloads inbox" in the sidebar and choose "Sta
 
 New files, folders and ZIP files are listed with what is in them, a suggested library folder and suggested tags. Nothing is moved until you press the button for it: then the download is moved into the folder you picked, or a ZIP is unpacked there, and the tags are given. You can rename it first. Afterwards the ZIP goes to the Recycle Bin, unless you turn that off. RAR and 7z files are not unpacked. "Leave in Downloads" takes a download off the list and leaves it where it is.
 
+## Blender plugin
+
+Search the library inside Blender 4.2 or newer. In Blender, open Edit > Preferences > Get Extensions, choose "Install from Disk" in the menu at the top right and pick `yoink-blender.zip`. To make that file yourself, zip what is in `plugins/blender`. Start Yoink once so that the plugin can find it.
+
+Press N in the 3D view and open the "Yoink" tab. "Add" puts a model, `.blend` file, picture or sound into the open scene, models at the 3D cursor. On a texture, the material button takes the maps that belong with it and gives the material to the selected objects, or shows it on a ball when nothing is selected. Blender gets copies, your files are never opened directly. Thumbnails are the ones Yoink has already made.
+
+## Unreal plugin
+
+`plugins/unreal/Yoink` adds a Yoink panel to the Unreal editor, tried with Unreal 5.9. It searches your library with thumbnails, filters by models, textures or audio, and imports the files you pick into `/Game/Yoink`. "Import as material" makes a material of the texture set you selected. Your library files are not touched: Unreal gets temporary copies, so "Reimport" finds no file.
+
+It has to be built once, which needs Visual Studio with the C++ workload. In the folder of your Unreal installation, run:
+
+```
+Engine\Build\BatchFiles\RunUAT.bat BuildPlugin -Plugin=<this repository>\plugins\unreal\Yoink\Yoink.uplugin -Package=<output folder>\Yoink -TargetPlatforms=Win64
+```
+
+Copy the `Yoink` folder it makes into the `Plugins` folder of your project, open the project, and choose Yoink in the Window menu.
+
+The plugin asks `yoink-cli.exe`, which it finds once Yoink has been started. Yoink doesn't have to stay open, but thumbnails are only shown when Yoink has already made them. Unreal packages (`.uasset`) and files Unreal can't import are not listed.
+
 ## Coding agents and the command line
 
 ![Yoink CLI and MCP server for coding agents](assets/readme-agents.png)
@@ -130,6 +150,8 @@ yoink-cli copy "D:\Library\Props\barrel.fbx" --to D:\MyGame\Import
 Add `--json` to any command for output a script can read. `yoink-cli mcp` runs the same actions as an MCP server over stdio for coding agents: `search`, `show`, `preview`, `lists`, `copy`, `send`, `tag`, `untag`, `collect`, `link`, `unlink`, `move` and `undo`.
 
 Changing tags, collections and links, moving files, and copying into the library needs Yoink running with "Let coding agents make changes" turned on in the About panel, which opens a listener on this PC only. `move` first gives a trial run with how many files would move, name clashes and models that would lose a texture, and only moves after the same list is sent again with its code; `undo --id N` puts move number N back, and without a number it only says which move was last. Agents cannot delete files, and nothing ever replaces an existing file. `queue-delete` only adds suggestions to the "Queued for deletion" list in Yoink, where the person at the window chooses Delete, which asks once more and uses the Windows Recycle Bin, or Keep.
+
+`yoink-cli search ... --thumbs FOLDER` also writes the ready thumbnails of the files it lists into a folder, for plugins to show. `yoink-cli stage PATH... --to blender|unreal` makes the same copies and import script as `send` but runs nothing, so a plugin inside Blender or Unreal can do the import itself; add `--material` to get the materials made from the files' texture maps instead.
 
 `yoink-cli export` writes the whole library as JSON Lines, one object per file on disk with its path, folder, type, size and existing tags; add `--links` to include the files each one is linked to (this reads model, work and engine files, so it takes longer). It works with Yoink closed.
 

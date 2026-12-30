@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::time::Duration;
 
-use rusqlite::{Connection, OptionalExtension, Result};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Result};
 
 use super::VERSION;
 use crate::library::File;
@@ -34,6 +34,16 @@ impl Cache {
                  version integer not null, picture blob, failure text
              );",
         )?;
+        Ok(Cache(db))
+    }
+
+    /// for reading beside the app; fails when there is none yet and never makes one
+    pub fn open_read_only(data_dir: &Path) -> Result<Cache> {
+        let db = Connection::open_with_flags(
+            data_dir.join("thumbs.db"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        db.busy_timeout(Duration::from_secs(1))?;
         Ok(Cache(db))
     }
 

@@ -1,0 +1,16 @@
+schema_version = "1.0.0"
+
+id = "yoink"
+name = "Yoink"
+version = "0.1.0"
+type = "add-on"
+tagline = "Find and import assets from your Yoink library"
+maintainer = "Mihajlo Ciric"
+website = "https://mihajlociric.com"
+license = ["SPDX:GPL-3.0-only"]
+blender_version_min = "4.2.0"
+platforms = ["windows-x64"]
+tags = ["Import-Export", "3D View"]
+
+[permissions]
+files = "Find and import assets from your Yoink library"

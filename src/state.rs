@@ -299,6 +299,7 @@ impl State {
         let wake = waker.clone();
         // without its own path there is nothing to make thumbnails with
         if let Ok(exe) = std::env::current_exe() {
+            note_cli(&data_dir, &exe);
             self.thumbs = Some(Thumbs::start(&data_dir, exe.clone(), move || wake()));
             self.previews = Some(Previews::new(exe, waker.clone()));
         }
@@ -1133,6 +1134,19 @@ pub(crate) fn free_later(old: impl Send + 'static) {
         std::thread::sleep(std::time::Duration::from_secs(1));
         drop(old);
     });
+}
+
+// tells the blender and unreal plugins where yoink-cli is
+fn note_cli(data_dir: &std::path::Path, exe: &std::path::Path) {
+    let cli = exe.with_file_name("yoink-cli.exe");
+    let note = data_dir.join("cli-path.txt");
+    if let Some(path) = cli.to_str()
+        && cli.is_file()
+        && std::fs::read_to_string(&note).ok().as_deref() != Some(path)
+    {
+        let _ = std::fs::create_dir_all(data_dir);
+        let _ = std::fs::write(note, path);
+    }
 }
 
 // `typed` is lower case. nothing is allocated: there may be a million names to go through

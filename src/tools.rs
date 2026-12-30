@@ -1,6 +1,7 @@
 //! the actions the command line and the MCP server share
 
 use std::collections::{BTreeMap, HashMap};
+use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
@@ -8,14 +9,17 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 
+use crate::export::{self, Sending, Staged};
 use crate::format::{date_label, size_label};
 use crate::indexer::Lists;
 use crate::library::{File, Kind, Library, Query, Sort, SortBy, Synonyms};
 use crate::origins::Sell;
 use crate::store::Store;
 use crate::tagging::Tagging;
-use crate::{duplicates, links, packed, thumbs};
+use crate::thumbs::cache::{Cache, Row};
+use crate::{duplicates, links, materials, packed, thumbs};
 
 /// the index and the lists as they were when read
 pub struct Snapshot {
@@ -30,6 +34,11 @@ impl Snapshot {
     }
 
     pub fn load_from(dir: &Path) -> Result<Snapshot, String> {
+        Snapshot::load_only(dir, &[])
+    }
+
+    /// leaves out files with other extensions, which makes one search of a big library faster
+    pub fn load_only(dir: &Path, extensions: &[String]) -> Result<Snapshot, String> {
         if !dir.join("index.db").is_file() {
             return Err(format!(
                 "Yoink has no index yet in {}. Open Yoink and add a folder first.",
@@ -39,7 +48,7 @@ impl Snapshot {
         let store = Store::open_read_only(dir)
             .map_err(|e| format!("cannot open {}: {e}", dir.join("index.db").display()))?;
         let (roots, files) = store
-            .load()
+            .load_only(extensions)
             .map_err(|e| format!("cannot read the index: {e}"))?;
         let lists = store
             .load_lists()
@@ -113,6 +122,19 @@ pub struct SearchRequest {
     pub show_code: bool,
 }
 
+impl SearchRequest {
+    pub fn wanted_extensions(&self) -> Vec<String> {
+        let mut extensions: Vec<String> = self
+            .extensions
+            .iter()
+            .map(|e| e.trim_start_matches('.').to_ascii_lowercase())
+            .collect();
+        extensions.retain(|e| !e.is_empty());
+        extensions.dedup();
+        extensions
+    }
+}
+
 #[derive(Serialize)]
 pub struct FileInfo {
     pub path: String,
@@ -122,6 +144,9 @@ pub struct FileInfo {
     pub size: u64,
     pub modified: i64,
     pub exists: bool,
+    /// where `save_thumbs` put the picture
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thumb: Option<String>,
 }
 
 impl FileInfo {
@@ -134,6 +159,7 @@ impl FileInfo {
             size: file.size,
             modified: file.modified,
             exists,
+            thumb: None,
         }
     }
 }
@@ -148,6 +174,49 @@ pub struct SearchResult {
     pub files: Vec<FileInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub collection: Option<String>,
+}
+
+/// writes the ready thumbnails of the files found into `folder`, for plugins to show.
+/// makes none: a file without one keeps an empty `thumb`
+pub fn save_thumbs(found: &mut SearchResult, data_dir: &Path, folder: &Path) -> Result<(), String> {
+    let failed = |e| format!("cannot write to {}: {e}", folder.display());
+    fs::create_dir_all(folder).map_err(failed)?;
+    let folder = std::path::absolute(folder).map_err(failed)?;
+    let Ok(cache) = Cache::open_read_only(data_dir) else {
+        return Ok(());
+    };
+    for info in &mut found.files {
+        let file = File::new(info.path.clone(), info.size, info.modified);
+        let Some(Row::Picture(bytes)) = cache.get(&file) else {
+            continue;
+        };
+        let kind = if bytes.starts_with(b"\x89PNG") {
+            "png"
+        } else {
+            "jpg"
+        };
+        let key = format!(
+            "{}|{}|{}|{}",
+            file.path,
+            file.size,
+            file.modified,
+            thumbs::VERSION
+        );
+        let name: String = Sha256::digest(key)[..16]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let path = folder.join(format!("{name}.{kind}"));
+        if !path.is_file() {
+            // a plugin may stop us halfway, and half a picture would stay for good
+            let half = folder.join(format!("{name}.{}", std::process::id()));
+            fs::write(&half, bytes)
+                .and_then(|_| fs::rename(&half, &path))
+                .map_err(failed)?;
+        }
+        info.thumb = Some(path.to_string_lossy().into_owned());
+    }
+    Ok(())
 }
 
 pub fn search(snapshot: &Snapshot, request: &SearchRequest) -> Result<SearchResult, String> {
@@ -165,13 +234,7 @@ pub fn search(snapshot: &Snapshot, request: &SearchRequest) -> Result<SearchResu
         })?;
         kinds.push(kind);
     }
-    let mut extensions: Vec<String> = request
-        .extensions
-        .iter()
-        .map(|e| e.trim_start_matches('.').to_ascii_lowercase())
-        .collect();
-    extensions.retain(|e| !e.is_empty());
-    extensions.dedup();
+    let extensions = request.wanted_extensions();
 
     let mut tagged = Vec::new();
     for name in &request.tags {
@@ -921,4 +984,41 @@ pub fn send_assets(files: &[String], to: &str) -> Result<String, String> {
             "unknown send target '{other}'; use blender, unreal, houdini, maya or painter"
         )),
     }
+}
+
+/// what `send` would import, for a plugin to run. `materials_from` sends the materials
+/// found in the files instead of the files
+pub fn stage(
+    files: &[String],
+    to: &str,
+    materials_from: Option<&Snapshot>,
+) -> Result<Staged, String> {
+    let unreal = match to.to_ascii_lowercase().as_str() {
+        "blender" => false,
+        "unreal" => true,
+        other => {
+            return Err(format!(
+                "unknown stage target '{other}'; use blender or unreal"
+            ));
+        }
+    };
+    let sending = match materials_from {
+        None => Sending::from(files.iter().map(PathBuf::from).collect::<Vec<_>>()),
+        Some(snapshot) => {
+            let picked = known_files(snapshot, files)?;
+            let picked: Vec<_> = picked
+                .iter()
+                .filter_map(|path| resolve(&snapshot.library, path).cloned())
+                .collect();
+            let materials = materials::for_files(&snapshot.library, &picked);
+            if materials.is_empty() {
+                return Err("no texture set found for the picked files".into());
+            }
+            Sending {
+                materials,
+                ..Sending::default()
+            }
+        }
+    };
+    export::stage(&sending, unreal)
 }

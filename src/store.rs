@@ -129,23 +129,41 @@ impl Store {
     }
 
     pub fn load(&self) -> Result<(Vec<String>, Vec<File>)> {
+        self.load_only(&[])
+    }
+
+    /// only files with one of these lowercase extensions, all when none are given
+    pub fn load_only(&self, extensions: &[String]) -> Result<(Vec<String>, Vec<File>)> {
+        let wanted = |path: &str| {
+            let ends =
+                |(_, end): (&str, &str)| extensions.iter().any(|e| end.eq_ignore_ascii_case(e));
+            extensions.is_empty() || path.rsplit_once('.').is_some_and(ends)
+        };
         let roots = self
             .0
             .prepare("select path from roots order by path")?
             .query_map((), |row| row.get(0))?
             .collect::<Result<_>>()?;
-        let mut classes: HashMap<String, (i64, i64, String)> = self
+        let mut classes: HashMap<String, (i64, i64, String)> = HashMap::new();
+        let mut statement = self
             .0
-            .prepare("select path, size, modified, class from classes")?
-            .query_map((), |row| {
-                Ok((row.get(0)?, (row.get(1)?, row.get(2)?, row.get(3)?)))
-            })?
-            .collect::<Result<_>>()?;
-        let mut rows: Vec<(String, i64, i64)> = self
-            .0
-            .prepare("select path, size, modified from files")?
-            .query_map((), |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
-            .collect::<Result<_>>()?;
+            .prepare("select path, size, modified, class from classes")?;
+        let mut found = statement.query(())?;
+        while let Some(row) = found.next()? {
+            let path = row.get_ref(0)?.as_str()?;
+            if wanted(path) {
+                classes.insert(path.to_owned(), (row.get(1)?, row.get(2)?, row.get(3)?));
+            }
+        }
+        let mut rows: Vec<(String, i64, i64)> = Vec::new();
+        let mut statement = self.0.prepare("select path, size, modified from files")?;
+        let mut found = statement.query(())?;
+        while let Some(row) = found.next()? {
+            let path = row.get_ref(0)?.as_str()?;
+            if wanted(path) {
+                rows.push((path.to_owned(), row.get(1)?, row.get(2)?));
+            }
+        }
 
         // splitting a million paths into words is the slow part, so every core takes a share
         let cores = thread::available_parallelism().map_or(1, |n| n.get());

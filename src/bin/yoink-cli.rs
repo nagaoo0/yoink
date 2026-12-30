@@ -40,6 +40,7 @@ fn run(args: &[String]) -> Result<(), String> {
         "export" => export(rest, json),
         "copy" => copy(rest, json),
         "send" => send(rest, json),
+        "stage" => stage(rest, json),
         "tag" => tag(rest, true, json),
         "untag" => tag(rest, false, json),
         "collect" => collect(rest, json),
@@ -61,12 +62,14 @@ fn usage() -> String {
      commands:\n\
        search [words] [--type KIND] [--ext EXT] [--folder PATH] [--tag NAME]\n\
                       [--collection NAME] [--limit N] [--offset N] [--sort BY] [--desc] [--code]\n\
+                      [--thumbs FOLDER]\n\
        show PATH\n\
        preview PATH --out FILE.png\n\
        lists\n\
        export [--links] [--folder PATH]\n\
        copy PATH... --to FOLDER\n\
        send PATH... [--to blender|unreal|houdini|maya|painter]\n\
+       stage PATH... --to blender|unreal [--material]\n\
        tag NAME PATH...\n\
        untag NAME PATH...\n\
        collect NAME PATH... [--remove]\n\
@@ -183,6 +186,7 @@ fn search(args: &[String], json_out: bool) -> Result<(), String> {
             "limit",
             "offset",
             "sort",
+            "thumbs",
         ],
         &["desc", "code"],
         "search",
@@ -200,8 +204,12 @@ fn search(args: &[String], json_out: bool) -> Result<(), String> {
         descending: flags.has("desc"),
         show_code: flags.has("code"),
     };
-    let snapshot = Snapshot::load()?;
-    let result = tools::search(&snapshot, &request).map_err(|e| usage_error("search", &e))?;
+    let data_dir = yoink::indexer::data_dir();
+    let snapshot = Snapshot::load_only(&data_dir, &request.wanted_extensions())?;
+    let mut result = tools::search(&snapshot, &request).map_err(|e| usage_error("search", &e))?;
+    if let Some(folder) = flags.one("thumbs") {
+        tools::save_thumbs(&mut result, &data_dir, Path::new(folder))?;
+    }
     if json_out {
         println!("{}", serde_json::to_string_pretty(&result).unwrap());
         return Ok(());
@@ -394,6 +402,24 @@ fn send(args: &[String], json_out: bool) -> Result<(), String> {
         );
     } else {
         println!("{message}");
+    }
+    Ok(())
+}
+
+fn stage(args: &[String], json_out: bool) -> Result<(), String> {
+    let flags = Flags::parse(args, &["to"], &["material"], "stage")?;
+    if flags.words.is_empty() {
+        return Err(usage_error("stage", "stage needs at least one file path"));
+    }
+    let Some(to) = flags.one("to") else {
+        return Err(usage_error("stage", "--to blender or unreal is needed"));
+    };
+    let snapshot = flags.has("material").then(Snapshot::load).transpose()?;
+    let staged = tools::stage(&flags.words, to, snapshot.as_ref())?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&staged).unwrap());
+    } else {
+        println!("{}\n{}", staged.script.display(), staged.job.display());
     }
     Ok(())
 }

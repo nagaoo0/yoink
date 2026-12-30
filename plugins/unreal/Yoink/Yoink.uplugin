@@ -1,0 +1,25 @@
+{
+	"FileVersion": 3,
+	"Version": 1,
+	"VersionName": "1.0",
+	"FriendlyName": "Yoink",
+	"Description": "Search your Yoink asset library and import into this project.",
+	"Category": "Editor",
+	"CreatedBy": "Mihajlo Ciric",
+	"CreatedByURL": "https://mihajlociric.com",
+	"CanContainContent": false,
+	"Modules": [
+		{
+			"Name": "YoinkEditor",
+			"Type": "Editor",
+			"LoadingPhase": "Default",
+			"PlatformAllowList": ["Win64"]
+		}
+	],
+	"Plugins": [
+		{
+			"Name": "PythonScriptPlugin",
+			"Enabled": true
+		}
+	]
+}
